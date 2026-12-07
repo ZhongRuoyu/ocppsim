@@ -245,9 +245,7 @@ impl Simulator {
     };
 
     if let Some(existing) = self.active_transaction_uid(connector) {
-      let status = if self.has_local_only_transaction(connector)
-        || self.active_transaction_authorized(connector)
-      {
+      let status = if self.active_transaction_authorized(connector) {
         ResponseStatus::Rejected
       } else if let Err(error) =
         self.bind_remote_start_v2_x(connector, &request)
@@ -332,9 +330,9 @@ impl Simulator {
     self.ensure_outbound_queue_capacity("TransactionEvent")?;
 
     let transaction = self
-      .connector_mut(connector)?
+      .connector_ref(connector)?
       .transaction
-      .as_mut()
+      .as_ref()
       .ok_or_else(|| anyhow!("No active transaction on EVSE {connector}."))?;
     if transaction.deauthorized {
       return Err(anyhow!(
@@ -342,12 +340,12 @@ impl Simulator {
         it before starting another transaction."
       ));
     }
+    let local_tx_id = transaction.local_id;
+    self.ensure_transaction_can_queue_event(connector, local_tx_id)?;
+    let transaction = self.transaction_mut(connector, local_tx_id)?;
     transaction.id_token.clone_from(&request.id_token);
     transaction.id_token_type.clone_from(&request.id_token_type);
     transaction.remote_start_id = Some(request.remote_start_id);
-    let local_tx_id = transaction.local_id;
-
-    self.bump_seq_no(connector, local_tx_id)?;
     self.enqueue_transaction_event(&TransactionEventRequest {
       connector,
       local_tx_id,

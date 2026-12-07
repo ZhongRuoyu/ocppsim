@@ -183,7 +183,9 @@ impl Simulator {
       else {
         continue;
       };
-      self.bump_seq_no(connector_id, local_tx_id)?;
+      if self.transaction_end_pending(connector_id, local_tx_id) {
+        continue;
+      }
       self.enqueue_transaction_event(&TransactionEventRequest {
         connector: connector_id,
         local_tx_id,

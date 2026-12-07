@@ -72,6 +72,7 @@ impl Simulator {
       v1_6_transaction_id: None,
       remote_start_id,
       seq_no: 0,
+      highest_attempted_seq_no: 0,
     });
     connector_state.status = status;
 
@@ -122,7 +123,6 @@ impl Simulator {
         }
       }
       OcppVersion::V2_0_1 | OcppVersion::V2_1 => {
-        self.bump_seq_no(connector, local_tx_id)?;
         let trigger_reason = if remote_start {
           TransactionTriggerReason::RemoteStart
         } else {
@@ -172,18 +172,6 @@ impl Simulator {
     let remote_start_id = transaction.remote_start_id;
     let token = transaction.id_token.clone();
 
-    let action = match self.config.protocol {
-      OcppVersion::V1_6 => OutgoingAction::StopTransaction.as_str(),
-      OcppVersion::V2_0_1 | OcppVersion::V2_1 => {
-        OutgoingAction::TransactionEvent.as_str()
-      }
-    };
-    self.ensure_outbound_queue_capacity(action)?;
-
-    if self.config.protocol != OcppVersion::V1_6 {
-      self.bump_seq_no(connector, local_tx_id)?;
-    }
-
     match self.config.protocol {
       OcppVersion::V1_6 => self.stop_transaction_v1_6(
         connector,
@@ -225,6 +213,9 @@ impl Simulator {
     reason: Option<&str>,
     remote_stop: bool,
   ) -> Result<()> {
+    self.ensure_outbound_queue_capacity(
+      OutgoingAction::StopTransaction.as_str(),
+    )?;
     let connector_state = self.connector_ref(connector)?;
     if v1_6_tx_id.is_none()
       && !self.has_pending_v1_6_start(connector, local_tx_id)
@@ -277,54 +268,80 @@ impl Simulator {
     Ok(())
   }
 
-  pub(in crate::simulator) fn has_pending_v1_6_start(
-    &self,
-    connector: u16,
-    local_tx_id: u64,
-  ) -> bool {
+  fn outstanding_calls(&self) -> impl Iterator<Item = &QueuedCall> {
     self
       .pending
       .iter()
       .map(|pending| &pending.call)
       .chain(self.queue.iter())
-      .any(|call| {
-        matches!(
-          call.context,
-          PendingContext::StartTxV1_6 {
-            connector: target,
-            local_tx_id: transaction,
-          } if target == connector && transaction == local_tx_id
-        )
-      })
   }
 
-  /// Resolves a queued OCPP 1.6 stop's CSMS ID before transmission.
-  ///
-  /// Returns false for a stale stop or an unacknowledged start, so an internal
-  /// placeholder can never be sent as a transaction ID.
-  pub(in crate::simulator) fn bind_stop_transaction_id(
+  pub(in crate::simulator) fn has_pending_v1_6_start(
     &self,
-    call: &mut QueuedCall,
+    connector: u16,
+    local_tx_id: u64,
   ) -> bool {
-    let PendingContext::StopTxV1_6 {
-      connector,
-      local_tx_id,
-      ..
-    } = &call.context
-    else {
-      return true;
-    };
-    let Some(transaction_id) = self
-      .connectors
-      .get(connector)
-      .and_then(|state| state.transaction.as_ref())
-      .filter(|transaction| transaction.local_id == *local_tx_id)
-      .and_then(|transaction| transaction.v1_6_transaction_id)
-    else {
-      return false;
-    };
-    call.payload["transactionId"] = transaction_id.into();
-    true
+    self.outstanding_calls().any(|call| {
+      matches!(
+        call.context,
+        PendingContext::StartTxV1_6 {
+          connector: target,
+          local_tx_id: transaction,
+        } if target == connector && transaction == local_tx_id
+      )
+    })
+  }
+
+  /// Includes both a queued end and one already awaiting its response.
+  pub(in crate::simulator) fn transaction_end_pending(
+    &self,
+    connector: u16,
+    local_tx_id: u64,
+  ) -> bool {
+    self.outstanding_calls().any(|call| {
+      matches!(
+        call.context,
+        PendingContext::TxEvent {
+          connector: target,
+          local_tx_id: transaction,
+          event_type: TxEventType::Ended,
+          ..
+        } if target == connector && transaction == local_tx_id
+      )
+    })
+  }
+
+  /// Binds a stop's CSMS ID or records the sequence of an attempted write.
+  pub(in crate::simulator) fn prepare_transaction_write(
+    &mut self,
+    call: &mut QueuedCall,
+  ) -> Result<()> {
+    match call.context {
+      PendingContext::StopTxV1_6 {
+        connector,
+        local_tx_id,
+        ..
+      } => {
+        let tx = self.transaction_mut(connector, local_tx_id)?;
+        call.payload["transactionId"] = tx
+          .v1_6_transaction_id
+          .ok_or_else(|| anyhow!("The transaction has no CSMS ID."))?
+          .into();
+      }
+      PendingContext::TxEvent {
+        connector,
+        local_tx_id,
+        seq_no,
+        ..
+      } => {
+        // A CSMS trigger can pass older events during pending registration.
+        // A partial write also reserves its number across disconnects.
+        let tx = self.transaction_mut(connector, local_tx_id)?;
+        tx.highest_attempted_seq_no = tx.highest_attempted_seq_no.max(seq_no);
+      }
+      _ => {}
+    }
+    Ok(())
   }
 
   fn stop_transaction_v2_x(

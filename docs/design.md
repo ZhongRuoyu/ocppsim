@@ -91,6 +91,13 @@ recovers its previous connector status unless a later change superseded it.
 A stop whose write began can leave the connector finishing while its remote
 outcome is unknown.
 
+An outstanding OCPP 2.x end prevents subsequent transaction events on that
+transaction until its response or failure is processed.
+A CSMS-triggered update waits for its online start even during pending
+registration.
+On disconnect, each transaction can reuse discarded sequence numbers above
+the highest number whose write began.
+
 `ChangeAvailability` requests that make an active connector inoperative are
 stored as scheduled changes so connector transitions can be resolved after the
 active transaction finishes.

@@ -379,7 +379,9 @@ pub(in crate::simulator) struct TransactionState {
   pub(in crate::simulator) deauthorized: bool,
   pub(in crate::simulator) v1_6_transaction_id: Option<i64>,
   pub(in crate::simulator) remote_start_id: Option<i64>,
+  // Last sequence reserved at enqueue and highest sequence possibly delivered.
   pub(in crate::simulator) seq_no: u64,
+  pub(in crate::simulator) highest_attempted_seq_no: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -439,6 +441,7 @@ pub(in crate::simulator) enum PendingContext {
     connector: u16,
     local_tx_id: u64,
     event_type: TxEventType,
+    seq_no: u64,
     // An unsent end can undo its transition to Finishing on disconnect.
     previous_status: ConnectorStatus,
   },

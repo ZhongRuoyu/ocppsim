@@ -181,7 +181,6 @@ impl Simulator {
 
     match (self.config.protocol, local_tx_id) {
       (OcppVersion::V2_0_1 | OcppVersion::V2_1, Some(local_tx_id)) => {
-        self.bump_seq_no(connector, local_tx_id)?;
         self.enqueue_transaction_event_with_readings(
           &TransactionEventRequest {
             connector,

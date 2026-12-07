@@ -1097,27 +1097,40 @@ impl Simulator {
     self.connected = false;
     self.reset_inflight_security_event_notifications();
     self.pending = None;
-    // Unwind queued stops in reverse order. A pending stop already reached
-    // the transport and keeps its local Finishing state.
+    // Later stops may have observed an earlier stop's Finishing status.
+    // A pending call already reached the transport and is excluded here.
     while let Some(call) = self.queue.pop_back() {
       self.restore_unsent_stop(&call.context);
-      if let PendingContext::StartTxV1_6 {
-        connector,
-        local_tx_id,
-      }
-      | PendingContext::TxEvent {
-        connector,
-        local_tx_id,
-        event_type: TxEventType::Started,
-        ..
-      } = call.context
-        && let Err(error) =
-          self.cancel_transaction_start(connector, local_tx_id)
-      {
-        self.log(
-          UiLogLevel::Error,
-          format!("Failed to roll back unsent start: {error}"),
-        );
+      match call.context {
+        PendingContext::StartTxV1_6 {
+          connector,
+          local_tx_id,
+        }
+        | PendingContext::TxEvent {
+          connector,
+          local_tx_id,
+          event_type: TxEventType::Started,
+          ..
+        } => {
+          if let Err(error) =
+            self.cancel_transaction_start(connector, local_tx_id)
+          {
+            self.log(
+              UiLogLevel::Error,
+              format!("Failed to roll back unsent start: {error}"),
+            );
+          }
+        }
+        PendingContext::TxEvent {
+          connector,
+          local_tx_id,
+          ..
+        } => {
+          if let Ok(tx) = self.transaction_mut(connector, local_tx_id) {
+            tx.seq_no = tx.highest_attempted_seq_no;
+          }
+        }
+        _ => {}
       }
     }
     self.log(UiLogLevel::Warn, message);
@@ -1149,12 +1162,12 @@ impl Simulator {
       self.queue.push_front(call);
       return Ok(());
     }
-    if !self.bind_stop_transaction_id(&mut call) {
+    if let Err(error) = self.prepare_transaction_write(&mut call) {
+      self.emit_runtime_state();
       self.log(
         UiLogLevel::Warn,
-        "Discarded queued StopTransaction without an assigned CSMS ID.",
+        format!("Discarded queued {}: {error}", call.action),
       );
-      self.emit_runtime_state();
       return Ok(());
     }
     self.enqueue_pending_security_event_notifications();
@@ -1190,6 +1203,24 @@ impl Simulator {
         ..
       }
     ) {
+      return false;
+    }
+    // A triggered update may bypass registration, but never its online start.
+    if call.triggered_by_csms
+      && let PendingContext::TxEvent {
+        connector,
+        local_tx_id,
+        event_type: TxEventType::Updated,
+        ..
+      } = call.context
+      && let Some(tx) = self
+        .connectors
+        .get(&connector)
+        .and_then(|state| state.transaction.as_ref())
+      && tx.local_id == local_tx_id
+      && tx.started_online
+      && tx.highest_attempted_seq_no == 0
+    {
       return false;
     }
     self.post_boot_ocpp_requests_allowed()

@@ -2,7 +2,7 @@ use super::super::types::{SecurityProfileFallback, SecurityReconnectPlan};
 use super::super::{
   CertificateType, ConfigurationEntry, ConfigurationKey, ConfigurationOrigin,
   ConnectorState, ConnectorStatus, OcppVersion, PendingContext, ResponseStatus,
-  Result, Simulator, TxEventType, anyhow,
+  Result, Simulator, TransactionState, TxEventType, anyhow,
 };
 use super::configuration::validate_configuration_value;
 use crate::ocpp::{
@@ -440,12 +440,28 @@ impl Simulator {
     Ok(default_status)
   }
 
-  /// Increments the transaction sequence number for one active transaction.
-  pub(in crate::simulator) fn bump_seq_no(
-    &mut self,
+  /// Transaction events require an online start and cannot follow an end.
+  pub(in crate::simulator) fn ensure_transaction_can_queue_event(
+    &self,
     connector: u16,
     local_tx_id: u64,
   ) -> Result<()> {
+    let reason = if self.has_local_only_transaction(connector) {
+      "started offline"
+    } else if self.transaction_end_pending(connector, local_tx_id) {
+      "is already ending"
+    } else {
+      return Ok(());
+    };
+    Err(anyhow!("Transaction on connector {connector} {reason}."))
+  }
+
+  /// Finds the same transaction that was active when a call was prepared.
+  pub(in crate::simulator) fn transaction_mut(
+    &mut self,
+    connector: u16,
+    local_tx_id: u64,
+  ) -> Result<&mut TransactionState> {
     let connector_state = self.connector_mut(connector)?;
     let tx = connector_state.transaction.as_mut().ok_or_else(|| {
       anyhow!("No active transaction on connector {connector}.")
@@ -458,13 +474,7 @@ impl Simulator {
         tx.local_id,
       ));
     }
-    if !tx.started_online {
-      return Err(anyhow!(
-        "Transaction on connector {connector} started offline."
-      ));
-    }
-    tx.seq_no = tx.seq_no.saturating_add(1);
-    Ok(())
+    Ok(tx)
   }
 
   /// Stores the transaction ID returned by OCPP 1.6 `StartTransaction`.
@@ -474,18 +484,7 @@ impl Simulator {
     local_tx_id: u64,
     transaction_id: i64,
   ) -> Result<()> {
-    let connector_state = self.connector_mut(connector)?;
-    let tx = connector_state.transaction.as_mut().ok_or_else(|| {
-      anyhow!("No active transaction on connector {connector}.")
-    })?;
-    if tx.local_id != local_tx_id {
-      return Err(anyhow!(
-        "Transaction mismatch on connector {} (expected {}, got {}).",
-        connector,
-        local_tx_id,
-        tx.local_id,
-      ));
-    }
+    let tx = self.transaction_mut(connector, local_tx_id)?;
     tx.v1_6_transaction_id = Some(transaction_id);
     // Bind samples taken during the start while their transaction is known.
     // A queued stop can complete before a later sample reaches the wire.

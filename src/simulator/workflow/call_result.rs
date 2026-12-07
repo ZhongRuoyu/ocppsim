@@ -392,6 +392,9 @@ impl Simulator {
     event_type: TxEventType,
     payload: &Value,
   ) -> Result<bool> {
+    if event_type == TxEventType::Ended {
+      return Ok(false);
+    }
     let Some(status) = parse_v2_x_id_token_status(payload) else {
       return Ok(false);
     };
@@ -408,11 +411,8 @@ impl Simulator {
         status.as_str()
       ),
     );
-    if matches!(event_type, TxEventType::Started | TxEventType::Updated) {
-      self.enqueue_deauthorized_transaction_end(connector, local_tx_id)?;
-      return Ok(true);
-    }
-    Ok(false)
+    self.enqueue_deauthorized_transaction_end(connector, local_tx_id)?;
+    Ok(true)
   }
 
   fn mark_transaction_authorized(&mut self, connector: u16, local_tx_id: u64) {

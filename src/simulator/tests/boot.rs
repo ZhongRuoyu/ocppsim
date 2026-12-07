@@ -191,13 +191,7 @@ async fn triggered_transaction_events_still_obey_registration_state() {
     let (mut write, _read, _server_write, _server_read) =
       in_memory_ws_pair().await;
     let mut simulator = simulator_for_tests_with_protocol(protocol);
-    simulator
-      .start_transaction(1, "TOKEN".to_string(), false, None, true)
-      .expect("online transaction");
-    simulator.try_send_next(&mut write).await.unwrap();
-    let start = simulator.pending.as_ref().unwrap().message_id.clone();
-    simulator.handle_call_result(&start, &json!({})).unwrap();
-    simulator.queue.clear();
+    start_online_transaction(&mut simulator, &mut write).await;
     simulator.boot_registration_status = BootRegistrationStatus::Pending;
     simulator
       .trigger_message_v2_x(
@@ -215,4 +209,58 @@ async fn triggered_transaction_events_still_obey_registration_state() {
       assert!(!simulator.queued_call_allowed(&simulator.queue[0]));
     }
   }
+}
+
+#[tokio::test]
+async fn disconnect_preserves_a_triggered_event_that_passed_a_queued_update() {
+  let (mut write, _read, _server_write, mut server_read) =
+    in_memory_ws_pair().await;
+  let mut simulator = simulator_for_tests_with_protocol(OcppVersion::V2_1);
+  start_online_transaction(&mut simulator, &mut write).await;
+  let OcppFrame::Call { payload, .. } = read_ocpp_frame(&mut server_read).await
+  else {
+    panic!("expected a transaction start");
+  };
+  assert_eq!(payload["eventType"], "Started");
+  let energy = Measurand::EnergyActiveImportRegister;
+  simulator.send_meter_value(1, energy, true).unwrap();
+  simulator.boot_registration_status = BootRegistrationStatus::Pending;
+  let status = simulator
+    .trigger_message_v2_x(
+      crate::ocpp::TriggerMessage_V2_X::TransactionEvent,
+      Some(1),
+    )
+    .unwrap();
+  assert_eq!(status, ResponseStatus::Accepted);
+
+  // Pending registration lets the CSMS-triggered event pass the first update.
+  simulator.try_send_next(&mut write).await.unwrap();
+  simulator.try_send_next(&mut write).await.unwrap();
+  let OcppFrame::Call { payload, .. } = read_ocpp_frame(&mut server_read).await
+  else {
+    panic!("expected a triggered TransactionEvent");
+  };
+  assert_eq!(payload["triggerReason"], "Trigger");
+  assert_eq!(payload["seqNo"], 3);
+  assert_eq!(simulator.queue[0].payload["seqNo"], 2);
+
+  simulator.handle_disconnect("Disconnected.");
+  simulator.connected = true;
+  simulator.boot_registration_status = BootRegistrationStatus::Accepted;
+  simulator.send_meter_value(1, energy, true).unwrap();
+  assert_eq!(simulator.queue[0].payload["seqNo"], 4);
+}
+
+async fn start_online_transaction(
+  simulator: &mut Simulator,
+  write: &mut impl crate::simulator::WsMessageSink,
+) {
+  simulator.connected = true;
+  simulator
+    .start_transaction(1, "TOKEN".into(), false, None, true)
+    .unwrap();
+  simulator.try_send_next(write).await.unwrap();
+  let start = simulator.pending.as_ref().unwrap().message_id.clone();
+  simulator.handle_call_result(&start, &json!({})).unwrap();
+  simulator.queue.clear(); // Discard the automatic status notification.
 }

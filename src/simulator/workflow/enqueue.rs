@@ -398,11 +398,16 @@ impl Simulator {
     request: &TransactionEventRequest,
     readings: &[MeterReading],
   ) -> Result<()> {
-    let state = self.connector_ref(request.connector)?;
-
-    let transaction = state.transaction.as_ref().ok_or_else(|| {
-      anyhow!("No active transaction on connector {}.", request.connector)
-    })?;
+    self.ensure_transaction_can_queue_event(
+      request.connector,
+      request.local_tx_id,
+    )?;
+    let action = OutgoingAction::TransactionEvent.as_str();
+    self.ensure_outbound_queue_capacity(action)?;
+    let protocol = self.config.protocol;
+    let transaction =
+      self.transaction_mut(request.connector, request.local_tx_id)?;
+    transaction.seq_no = transaction.seq_no.saturating_add(1);
 
     let timestamp = now_timestamp();
     let context = match request.event_type {
@@ -412,7 +417,7 @@ impl Simulator {
     };
     let event_type_label = request.event_type.as_str();
 
-    let payload = match self.config.protocol {
+    let payload = match protocol {
       OcppVersion::V1_6 => unreachable!("TransactionEvent is not OCPP 1.6"),
       OcppVersion::V2_0_1 => Self::transaction_event_v2_0_1_payload(
         request,
@@ -434,16 +439,14 @@ impl Simulator {
       ),
     };
 
-    self.try_enqueue_call(
-      OutgoingAction::TransactionEvent.as_str(),
-      payload,
-      PendingContext::TxEvent {
-        connector: request.connector,
-        local_tx_id: request.local_tx_id,
-        event_type: request.event_type,
-        previous_status: state.status,
-      },
-    )
+    let context = PendingContext::TxEvent {
+      connector: request.connector,
+      local_tx_id: request.local_tx_id,
+      event_type: request.event_type,
+      seq_no: transaction.seq_no,
+      previous_status: self.connector_ref(request.connector)?.status,
+    };
+    self.try_enqueue_call(action, payload, context)
   }
 
   fn boot_notification_v1_6_payload(&self) -> Value {
