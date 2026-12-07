@@ -2,7 +2,7 @@ use super::super::types::{SecurityProfileFallback, SecurityReconnectPlan};
 use super::super::{
   CertificateType, ConfigurationEntry, ConfigurationKey, ConfigurationOrigin,
   ConnectorState, ConnectorStatus, OcppVersion, PendingContext, ResponseStatus,
-  Result, Simulator, anyhow,
+  Result, Simulator, TxEventType, anyhow,
 };
 use super::configuration::validate_configuration_value;
 use crate::ocpp::{
@@ -502,6 +502,7 @@ impl Simulator {
         PendingContext::StopTxV1_6 {
           connector: target,
           local_tx_id: transaction,
+          ..
         } if target == connector && transaction == local_tx_id
       )
     });
@@ -546,6 +547,41 @@ impl Simulator {
     connector_state.meter_values.clear_transaction_readings();
     connector_state.status = target_status;
     Ok(())
+  }
+
+  /// Undoes the Finishing transition of a stop discarded before writing.
+  pub(in crate::simulator) fn restore_unsent_stop(
+    &mut self,
+    context: &PendingContext,
+  ) {
+    let (PendingContext::StopTxV1_6 {
+      connector,
+      local_tx_id,
+      previous_status,
+    }
+    | PendingContext::TxEvent {
+      connector,
+      local_tx_id,
+      previous_status,
+      event_type: TxEventType::Ended,
+      ..
+    }) = *context
+    else {
+      return;
+    };
+    if previous_status != ConnectorStatus::Finishing
+      && let Ok(state) = self.connector_mut(connector)
+      && state.status == ConnectorStatus::Finishing
+      && let Some(tx) = &state.transaction
+      && tx.local_id == local_tx_id
+    {
+      // A CSMS deauthorization can reuse an already queued stop.
+      state.status = if tx.deauthorized {
+        ConnectorStatus::SuspendedEvse
+      } else {
+        previous_status
+      };
+    }
   }
 
   /// Restores the active status after a stop/end request fails or times out.

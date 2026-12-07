@@ -428,6 +428,7 @@ pub(in crate::simulator) enum PendingContext {
   StopTxV1_6 {
     connector: u16,
     local_tx_id: u64,
+    previous_status: ConnectorStatus,
   },
   MeterValues {
     connector: u16,
@@ -436,6 +437,8 @@ pub(in crate::simulator) enum PendingContext {
     connector: u16,
     local_tx_id: u64,
     event_type: TxEventType,
+    // An unsent end can undo its transition to Finishing on disconnect.
+    previous_status: ConnectorStatus,
   },
 }
 

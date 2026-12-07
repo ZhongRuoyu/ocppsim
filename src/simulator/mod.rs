@@ -1097,7 +1097,11 @@ impl Simulator {
     self.connected = false;
     self.reset_inflight_security_event_notifications();
     self.pending = None;
-    self.queue.clear();
+    // Unwind queued stops in reverse order. A pending stop already reached
+    // the transport and keeps its local Finishing state.
+    while let Some(call) = self.queue.pop_back() {
+      self.restore_unsent_stop(&call.context);
+    }
     self.log(UiLogLevel::Warn, message);
     self.emit_snapshot();
   }
@@ -1209,6 +1213,7 @@ impl Simulator {
       PendingContext::StopTxV1_6 {
         connector,
         local_tx_id,
+        ..
       } => self
         .restore_active_transaction_status(*connector, *local_tx_id)
         .and_then(|()| self.enqueue_status_notification(*connector)),
@@ -1216,6 +1221,7 @@ impl Simulator {
         connector,
         local_tx_id,
         event_type: TxEventType::Started,
+        ..
       } => self
         .cancel_transaction_start(*connector, *local_tx_id)
         .and_then(|()| self.enqueue_status_notification(*connector)),
@@ -1223,6 +1229,7 @@ impl Simulator {
         connector,
         local_tx_id,
         event_type: TxEventType::Ended,
+        ..
       } => self
         .restore_active_transaction_status(*connector, *local_tx_id)
         .and_then(|()| self.enqueue_status_notification(*connector)),

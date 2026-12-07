@@ -432,6 +432,7 @@ impl Simulator {
         connector: request.connector,
         local_tx_id: request.local_tx_id,
         event_type: request.event_type,
+        previous_status: state.status,
       },
     )
   }

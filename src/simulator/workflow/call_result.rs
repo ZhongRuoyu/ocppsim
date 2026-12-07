@@ -73,6 +73,7 @@ impl Simulator {
       PendingContext::StopTxV1_6 {
         connector,
         local_tx_id,
+        ..
       } => {
         self.apply_stop_transaction_call_result(*connector, *local_tx_id)?;
       }
@@ -83,6 +84,7 @@ impl Simulator {
         connector,
         local_tx_id,
         event_type,
+        ..
       } => {
         self.apply_transaction_event_call_result(
           *connector,
@@ -296,6 +298,7 @@ impl Simulator {
         PendingContext::StopTxV1_6 {
           connector: target,
           local_tx_id: transaction,
+          ..
         } if target == connector && transaction == local_tx_id
       )
     }) {
@@ -454,6 +457,7 @@ impl Simulator {
           connector: target,
           local_tx_id: transaction,
           event_type: TxEventType::Ended,
+          ..
         } if target == connector && transaction == local_tx_id
       )
     }) {

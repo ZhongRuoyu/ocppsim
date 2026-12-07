@@ -262,6 +262,7 @@ impl Simulator {
       PendingContext::StopTxV1_6 {
         connector,
         local_tx_id,
+        previous_status: connector_state.status,
       },
     ) {
       return Err(anyhow!(
@@ -304,6 +305,7 @@ impl Simulator {
     let PendingContext::StopTxV1_6 {
       connector,
       local_tx_id,
+      ..
     } = &call.context
     else {
       return true;

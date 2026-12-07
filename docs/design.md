@@ -82,6 +82,11 @@ An online stop requires an assigned CSMS transaction ID or an outstanding
 `StartTransaction` request.
 Transactions created only while offline are not synchronized to the CSMS.
 
+When a disconnect discards a queued stop, the continuing transaction
+recovers its previous connector status unless a later change superseded it.
+A stop whose write began can leave the connector finishing while its remote
+outcome is unknown.
+
 `ChangeAvailability` requests that make an active connector inoperative are
 stored as scheduled changes so connector transitions can be resolved after the
 active transaction finishes.

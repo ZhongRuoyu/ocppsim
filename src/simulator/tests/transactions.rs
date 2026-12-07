@@ -67,6 +67,65 @@ fn authorize_result_logs_redacted_id_token() {
 }
 
 #[test]
+fn disconnect_restores_only_unsent_stops() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut simulator = simulator_for_tests_with_protocol(protocol);
+    for connector in 1..=2 {
+      simulator
+        .start_transaction(connector, "TOKEN".into(), false, None, true)
+        .unwrap();
+      if protocol == OcppVersion::V1_6 {
+        simulator
+          .set_v1_6_transaction_id(
+            connector,
+            connector.into(),
+            connector.into(),
+          )
+          .unwrap();
+      }
+    }
+    simulator.queue.clear();
+
+    simulator.stop_transaction(1, None, false, true).unwrap();
+    simulator.pending = Some(PendingCall {
+      message_id: "sent-stop".into(),
+      sent_at: Instant::now(),
+      call: simulator.queue.pop_front().unwrap(),
+    });
+    simulator
+      .set_connector_status(2, "SuspendedEV", false)
+      .unwrap();
+    simulator.stop_transaction(2, None, false, true).unwrap();
+    if protocol == OcppVersion::V1_6 {
+      // A second queued stop cannot undo the first one's attempted write.
+      simulator.stop_transaction(1, None, false, true).unwrap();
+    }
+    assert_eq!(simulator.connectors[&2].status, ConnectorStatus::Finishing);
+    simulator.handle_disconnect("connection lost");
+    assert_eq!(simulator.connectors[&1].status, ConnectorStatus::Finishing);
+    assert_eq!(
+      simulator.connectors[&2].status,
+      ConnectorStatus::SuspendedEv
+    );
+    assert_eq!(
+      simulator.connectors[&2]
+        .transaction
+        .as_ref()
+        .unwrap()
+        .local_id,
+      2
+    );
+    assert!(simulator.queue.is_empty());
+
+    // An explicit status change after queueing also survives disconnect.
+    simulator.stop_transaction(2, None, false, true).unwrap();
+    simulator.set_connector_status(2, "Faulted", false).unwrap();
+    simulator.handle_disconnect("connection lost");
+    assert_eq!(simulator.connectors[&2].status, ConnectorStatus::Faulted);
+  }
+}
+
+#[test]
 fn stop_transaction_timeout_restores_v1_6_status() {
   let mut simulator = simulator_for_tests();
   simulator.config.request_timeout = Duration::from_millis(1);
@@ -1046,6 +1105,11 @@ fn v2_x_deauthorization_reuses_queued_end_snapshot() {
       assert!(state.transaction.as_ref().unwrap().deauthorized);
       assert!(!state.transaction.as_ref().unwrap().authorization_accepted);
       assert_eq!(state.status, ConnectorStatus::Finishing);
+      simulator.handle_disconnect("connection lost before the end was sent");
+      assert_eq!(
+        simulator.connectors[&1].status,
+        ConnectorStatus::SuspendedEvse
+      );
     }
   }
 }
