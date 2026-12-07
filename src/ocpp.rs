@@ -1992,7 +1992,7 @@ pub enum OcppFrame {
 /// Parses raw JSON text into a typed OCPP frame.
 ///
 /// Expected input is an OCPP-J array frame. The function validates shape and
-/// basic field types, and normalizes `null` payload objects to `{}`.
+/// basic field types. A null CALLRESULT payload is retained for validation.
 pub fn parse_frame(text: &str) -> Result<OcppFrame, String> {
   let value: Value =
     serde_json::from_str(text).map_err(|err| format!("Invalid JSON: {err}"))?;
@@ -2048,7 +2048,7 @@ pub fn parse_frame(text: &str) -> Result<OcppFrame, String> {
       }
       let parsed_id =
         message_id.ok_or_else(|| "MessageId must be a string.".to_string())?;
-      let payload = parse_payload_object(&array[2])?;
+      let payload = parse_nullable_object(&array[2])?;
       Ok(OcppFrame::CallResult {
         message_id: parsed_id,
         payload,
@@ -2143,17 +2143,20 @@ pub fn build_call_result_error(
   .to_string()
 }
 
-/// Validates and normalizes the payload object field of an OCPP frame.
-///
-/// `null` is accepted and converted to an empty object for convenience.
+/// Accepts a legacy null as an empty request payload or error details.
 fn parse_payload_object(value: &Value) -> Result<Value, String> {
   if value.is_null() {
     return Ok(json!({}));
   }
-  if !value.is_object() {
-    return Err("Payload must be a JSON object.".to_string());
+  parse_nullable_object(value)
+}
+
+/// Keeps a null response intact so its schema can reject it.
+fn parse_nullable_object(value: &Value) -> Result<Value, String> {
+  match value {
+    Value::Object(_) | Value::Null => Ok(value.clone()),
+    _ => Err("Payload must be a JSON object.".to_string()),
   }
-  Ok(value.clone())
 }
 
 fn validate_message_id(value: &str) -> Result<String, String> {
@@ -2545,14 +2548,14 @@ mod tests {
   }
 
   #[test]
-  /// Verifies null payloads are normalized to empty objects.
-  fn parser_normalizes_null_payload_objects() {
+  /// Preserves the response payload type for strict and tracked exchanges.
+  fn parser_preserves_null_response_payloads() {
     let frame = parse_frame(r#"[3,"m1",null]"#).expect("parse call result");
 
     let OcppFrame::CallResult { payload, .. } = frame else {
       panic!("expected CALLRESULT frame");
     };
-    assert_eq!(payload, json!({}));
+    assert_eq!(payload, Value::Null);
   }
 
   #[test]

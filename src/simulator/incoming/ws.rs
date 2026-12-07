@@ -502,7 +502,7 @@ impl Simulator {
     }
   }
 
-  /// Validates an inbound CALLRESULT payload against the response schema.
+  /// Validates an inbound CALLRESULT against its schema and engine limits.
   fn validate_incoming_response_schema(
     &mut self,
     action: &str,
@@ -531,11 +531,19 @@ impl Simulator {
       .take(5)
       .map(|error| error.masked_with("<redacted>").to_string())
       .collect::<Vec<_>>();
-    if errors.is_empty() {
-      return Ok(IncomingResponseSchemaValidation::Valid);
+    if !errors.is_empty() {
+      return Err(anyhow!(errors.join("; ")));
     }
-
-    Err(anyhow!(errors.join("; ")))
+    // The 1.6 schema leaves transactionId unbounded. A start can only
+    // succeed if subsequent messages can reference the assigned ID.
+    if action == crate::ocpp::OutgoingAction::StartTransaction.as_str()
+      && payload["transactionId"].as_i64().is_none()
+    {
+      return Err(anyhow!(
+        "transactionId must fit in a signed 64-bit integer."
+      ));
+    }
+    Ok(IncomingResponseSchemaValidation::Valid)
   }
 }
 

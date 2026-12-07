@@ -2905,3 +2905,27 @@ async fn request_start_existing_transaction_rejects_full_queue() {
     assert_eq!(simulator.queue.len(), 1);
   }
 }
+
+#[tokio::test]
+async fn strict_start_rejects_an_unrepresentable_transaction_id() {
+  let mut station = simulator_for_tests();
+  station.config.strict = true;
+  station
+    .start_transaction(1, "driver".into(), false, None, true)
+    .unwrap();
+  let (mut write, _read, _server_write, _server_read) =
+    in_memory_ws_pair().await;
+  station.try_send_next(&mut write).await.unwrap();
+  let id = station.pending.as_ref().unwrap().message_id.clone();
+  station
+    .handle_ws_text(
+      json!([3, id, {
+        "transactionId": u64::MAX, "idTagInfo": {"status": "Accepted"}
+      }])
+      .to_string(),
+      &mut write,
+    )
+    .await
+    .unwrap();
+  assert!(station.connectors[&1].transaction.is_none());
+}
