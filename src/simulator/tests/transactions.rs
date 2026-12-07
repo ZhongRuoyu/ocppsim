@@ -1277,3 +1277,23 @@ fn assert_deauthorized_end(protocol: OcppVersion, payload: &Value) {
     payload,
   );
 }
+
+#[test]
+fn restarted_stations_use_distinct_wire_transaction_ids() {
+  for protocol in v2_x_protocols() {
+    let start = || {
+      let mut station = simulator_for_tests_with_protocol(protocol);
+      station
+        .start_transaction(1, "driver".into(), false, None, true)
+        .unwrap();
+      let payload = queued_payload(&station, "TransactionEvent");
+      uuid::Uuid::parse_str(
+        payload["transactionInfo"]["transactionId"]
+          .as_str()
+          .unwrap(),
+      )
+      .unwrap()
+    };
+    assert_ne!(start(), start());
+  }
+}

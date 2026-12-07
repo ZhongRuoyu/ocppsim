@@ -71,6 +71,7 @@ Outbound workflow methods translate that state into version-specific OCPP
 payloads at enqueue time.
 OCPP 1.6 uses `StartTransaction` and `StopTransaction`; OCPP 2.0.1 and OCPP
 2.1 use `TransactionEvent`.
+Each OCPP 2.x transaction receives a fresh UUID, including after a restart.
 Transaction workflows keep enough pending context to roll back, finish, or
 advance local state after the corresponding CSMS response, error, or timeout.
 

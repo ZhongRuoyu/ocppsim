@@ -64,7 +64,7 @@ impl Simulator {
       started_online: is_connected,
       start_protocol,
       local_id: local_tx_id,
-      transaction_uid: format!("tx-{local_tx_id}"),
+      transaction_uid: uuid::Uuid::new_v4().to_string(),
       id_token: id_token.clone(),
       id_token_type,
       authorization_accepted: false,

@@ -1671,6 +1671,7 @@ dependencies = [
  "tokio-tungstenite",
  "toml",
  "url",
+ "uuid",
  "webpki-roots 1.0.12",
 ]
 
