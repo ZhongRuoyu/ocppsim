@@ -1297,3 +1297,24 @@ fn restarted_stations_use_distinct_wire_transaction_ids() {
     assert_ne!(start(), start());
   }
 }
+
+#[test]
+fn queued_samples_follow_their_start_and_unsent_starts_roll_back() {
+  let mut station = simulator_for_tests();
+  station
+    .start_transaction(1, "driver".into(), false, None, true)
+    .unwrap();
+  station.enqueue_meter_values(1).unwrap();
+  assert!(!station.queued_call_allowed(&station.queue[1]));
+  station.set_v1_6_transaction_id(1, 1, 42).unwrap();
+  assert_eq!(station.queue[1].payload["transactionId"], 42);
+
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    station
+      .start_transaction(1, "driver".into(), false, None, true)
+      .unwrap();
+    station.handle_disconnect("disconnected before writing");
+    assert!(station.connectors[&1].transaction.is_none());
+  }
+}

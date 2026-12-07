@@ -277,7 +277,11 @@ impl Simulator {
     Ok(())
   }
 
-  fn has_pending_v1_6_start(&self, connector: u16, local_tx_id: u64) -> bool {
+  pub(in crate::simulator) fn has_pending_v1_6_start(
+    &self,
+    connector: u16,
+    local_tx_id: u64,
+  ) -> bool {
     self
       .pending
       .iter()

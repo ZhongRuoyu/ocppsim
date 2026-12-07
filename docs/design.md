@@ -78,7 +78,10 @@ advance local state after the corresponding CSMS response, error, or timeout.
 An OCPP 1.6 stop queued before `StartTransaction.conf` retains the meter reading
 and timestamp from the local stop.
 Its transaction ID is resolved from the start response before transmission.
-If the start fails, dependent queued stops are discarded.
+A meter report sampled during the start also retains its original reading and
+timestamp, and receives the CSMS transaction ID when the start is acknowledged.
+If the start rolls back, dependent queued stops and meter reports are discarded.
+Disconnecting rolls back starts that were still in the outbound queue.
 An online stop requires an assigned CSMS transaction ID or an outstanding
 `StartTransaction` request.
 Transactions created only while offline are not synchronized to the CSMS.

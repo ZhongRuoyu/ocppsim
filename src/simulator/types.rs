@@ -432,6 +432,8 @@ pub(in crate::simulator) enum PendingContext {
   },
   MeterValues {
     connector: u16,
+    // The OCPP 1.6 start that will supply this sample's transaction ID.
+    pending_start: Option<u64>,
   },
   TxEvent {
     connector: u16,

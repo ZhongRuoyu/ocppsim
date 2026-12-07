@@ -77,7 +77,7 @@ impl Simulator {
       } => {
         self.apply_stop_transaction_call_result(*connector, *local_tx_id)?;
       }
-      PendingContext::MeterValues { connector } => {
+      PendingContext::MeterValues { connector, .. } => {
         self.log_meter_values_call_result(*connector);
       }
       PendingContext::TxEvent {

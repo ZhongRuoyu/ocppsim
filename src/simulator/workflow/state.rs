@@ -487,6 +487,20 @@ impl Simulator {
       ));
     }
     tx.v1_6_transaction_id = Some(transaction_id);
+    // Bind samples taken during the start while their transaction is known.
+    // A queued stop can complete before a later sample reaches the wire.
+    for call in &mut self.queue {
+      if let PendingContext::MeterValues {
+        connector: target,
+        pending_start,
+      } = &mut call.context
+        && *target == connector
+        && *pending_start == Some(local_tx_id)
+      {
+        call.payload["transactionId"] = transaction_id.into();
+        *pending_start = None;
+      }
+    }
     Ok(())
   }
 
@@ -500,6 +514,13 @@ impl Simulator {
       !matches!(
         call.context,
         PendingContext::StopTxV1_6 {
+          connector: target,
+          local_tx_id: transaction,
+          ..
+        } | PendingContext::MeterValues {
+          connector: target,
+          pending_start: Some(transaction),
+        } | PendingContext::TxEvent {
           connector: target,
           local_tx_id: transaction,
           ..

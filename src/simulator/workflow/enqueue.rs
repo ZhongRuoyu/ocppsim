@@ -362,10 +362,19 @@ impl Simulator {
         Self::meter_values_v2_1_payload(connector, readings, &timestamp)
       }
     };
+    let pending_start = state.transaction.as_ref().and_then(|tx| {
+      (self.config.protocol == OcppVersion::V1_6
+        && tx.v1_6_transaction_id.is_none()
+        && self.has_pending_v1_6_start(connector, tx.local_id))
+      .then_some(tx.local_id)
+    });
     self.try_enqueue_call(
       OutgoingAction::MeterValues.as_str(),
       payload,
-      PendingContext::MeterValues { connector },
+      PendingContext::MeterValues {
+        connector,
+        pending_start,
+      },
     )
   }
 

@@ -1101,6 +1101,24 @@ impl Simulator {
     // the transport and keeps its local Finishing state.
     while let Some(call) = self.queue.pop_back() {
       self.restore_unsent_stop(&call.context);
+      if let PendingContext::StartTxV1_6 {
+        connector,
+        local_tx_id,
+      }
+      | PendingContext::TxEvent {
+        connector,
+        local_tx_id,
+        event_type: TxEventType::Started,
+        ..
+      } = call.context
+        && let Err(error) =
+          self.cancel_transaction_start(connector, local_tx_id)
+      {
+        self.log(
+          UiLogLevel::Error,
+          format!("Failed to roll back unsent start: {error}"),
+        );
+      }
     }
     self.log(UiLogLevel::Warn, message);
     self.emit_snapshot();
@@ -1163,6 +1181,17 @@ impl Simulator {
 
   /// Allows CSMS-triggered reports during Pending without releasing local work.
   fn queued_call_allowed(&self, call: &QueuedCall) -> bool {
+    // A CSMS trigger can bypass the registration gate, but its meter report
+    // must still wait for the transaction ID assigned to the sample.
+    if matches!(
+      call.context,
+      PendingContext::MeterValues {
+        pending_start: Some(_),
+        ..
+      }
+    ) {
+      return false;
+    }
     self.post_boot_ocpp_requests_allowed()
       || call.action == OutgoingAction::BootNotification.as_str()
       || (self.boot_registration_status == BootRegistrationStatus::Pending
