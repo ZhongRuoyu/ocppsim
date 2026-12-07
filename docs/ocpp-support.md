@@ -396,8 +396,8 @@ It shares validation, case-insensitive names, and protocol-aware completion
 with `measurand`.
 Invalid updates cancel sending without changing stored readings.
 Valid updates remain local when disconnected or awaiting boot acceptance.
-The send uses `MeterValues`, or `TransactionEvent` during an active
-OCPP 2.x transaction.
+The send uses `TransactionEvent` during an OCPP 2.x transaction started
+online and standalone `MeterValues` otherwise.
 Triggered `MeterValues` and OCPP 2.x transaction-boundary or triggered
 `TransactionEvent` messages include the set readings for the active protocol.
 `send-meter` and `send-soc` send only their respective measurands.
@@ -478,8 +478,8 @@ Unavailable, faulted, reserved, occupied, and finishing connectors reject
 starts.
 Already-active connectors reject local starts and OCPP 1.6 remote starts.
 For OCPP 2.x `RequestStartTransaction`, an active requested EVSE is accepted
-with the existing `transactionId` only while the local transaction has not yet
-been authorized by `TransactionEventResponse`.
+with the existing `transactionId` only while a transaction started online
+is awaiting authorization.
 Already-authorized active EVSEs are rejected.
 When a remote start omits a connector or EVSE, the first startable connector is
 chosen.

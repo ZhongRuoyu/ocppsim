@@ -33,6 +33,36 @@ fn connection_config_for_state_tests(
   }
 }
 
+#[test]
+fn offline_transaction_stops_locally_after_switching_protocols() {
+  for v2_x in v2_x_protocols() {
+    for (start, target) in
+      [(v2_x, OcppVersion::V1_6), (OcppVersion::V1_6, v2_x)]
+    {
+      let mut simulator = simulator_for_tests_with_protocol(start);
+      simulator
+        .start_transaction(1, "driver".into(), false, None, false)
+        .unwrap();
+      simulator
+        .apply_connection_config(connection_config_for_state_tests(target));
+      simulator.connected = true;
+      simulator.boot_registration_status = BootRegistrationStatus::Accepted;
+
+      simulator
+        .handle_common_command(
+          SimulatorCommand::StopTransaction {
+            connector: 1,
+            reason: None,
+          },
+          true,
+        )
+        .unwrap();
+      assert!(simulator.connectors[&1].transaction.is_none());
+      assert!(simulator.queue.is_empty());
+    }
+  }
+}
+
 #[tokio::test]
 async fn profile_reload_synchronizes_an_overridden_heartbeat() {
   for startup_interval in [None, Some(10)] {

@@ -458,6 +458,11 @@ impl Simulator {
         tx.local_id,
       ));
     }
+    if !tx.started_online {
+      return Err(anyhow!(
+        "Transaction on connector {connector} started offline."
+      ));
+    }
     tx.seq_no = tx.seq_no.saturating_add(1);
     Ok(())
   }
@@ -575,6 +580,23 @@ impl Simulator {
         }
       })
     })
+  }
+
+  /// An offline OCPP 2.x start stays local across profile changes.
+  /// A 2.x connection also lacks a `Started` event for an offline 1.6 start.
+  pub(in crate::simulator) fn has_local_only_transaction(
+    &self,
+    connector: u16,
+  ) -> bool {
+    self
+      .connectors
+      .get(&connector)
+      .and_then(|state| state.transaction.as_ref())
+      .is_some_and(|tx| {
+        !tx.started_online
+          && (tx.start_protocol != OcppVersion::V1_6
+            || self.config.protocol != OcppVersion::V1_6)
+      })
   }
 
   /// Returns the active OCPP 2.x transaction ID for one connector.

@@ -686,15 +686,12 @@ impl Simulator {
         self.start_transaction_command(connector, id_token, is_connected)?;
       }
       SimulatorCommand::StopTransaction { connector, reason } => {
-        if !self.ensure_can_mutate_ocpp_transaction(is_connected) {
+        let report =
+          is_connected && !self.has_local_only_transaction(connector);
+        if !self.ensure_can_mutate_ocpp_transaction(report) {
           return Ok(());
         }
-        self.stop_transaction(
-          connector,
-          reason.as_deref(),
-          false,
-          is_connected,
-        )?;
+        self.stop_transaction(connector, reason.as_deref(), false, report)?;
       }
       SimulatorCommand::GetMeasurands {
         connector,

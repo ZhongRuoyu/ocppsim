@@ -368,6 +368,9 @@ pub(in crate::simulator) struct ConnectorState {
 
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct TransactionState {
+  // An online start can reach the CSMS even if its response is lost.
+  pub(in crate::simulator) started_online: bool,
+  pub(in crate::simulator) start_protocol: OcppVersion,
   pub(in crate::simulator) local_id: u64,
   pub(in crate::simulator) transaction_uid: String,
   pub(in crate::simulator) id_token: String,

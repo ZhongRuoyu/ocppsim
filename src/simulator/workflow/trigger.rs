@@ -178,6 +178,7 @@ impl Simulator {
         .connectors
         .get(&connector_id)
         .and_then(|state| state.transaction.as_ref())
+        .filter(|tx| tx.started_online)
         .map(|transaction| transaction.local_id)
       else {
         continue;

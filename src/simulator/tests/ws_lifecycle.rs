@@ -1421,6 +1421,72 @@ async fn request_start_v2_x_rejects_invalid_profile_before_start() {
 }
 
 #[tokio::test]
+async fn offline_v2_x_transaction_stays_local_after_connecting() {
+  for protocol in v2_x_protocols() {
+    let mut simulator = simulator_for_tests_with_protocol(protocol);
+    simulator
+      .start_transaction(1, "TOKEN".into(), false, None, false)
+      .unwrap();
+    let id = simulator.active_transaction_uid(1).unwrap();
+    assert!(simulator.queue.is_empty());
+    simulator.connected = true;
+
+    let (mut write, _read, _server_write, mut server_read) =
+      in_memory_ws_pair().await;
+    for (action, request) in [
+      ("RequestStopTransaction", json!({ "transactionId": id })),
+      (
+        "RequestStartTransaction",
+        json!({
+          "evseId": 1, "remoteStartId": 12,
+          "idToken": { "idToken": "REMOTE", "type": "Central" }
+        }),
+      ),
+      (
+        "TriggerMessage",
+        json!({
+          "requestedMessage": "TransactionEvent", "evse": { "id": 1 }
+        }),
+      ),
+    ] {
+      simulator
+        .handle_incoming_call_v2_x(&mut write, action, action, request)
+        .await
+        .unwrap();
+      let OcppFrame::CallResult { payload, .. } =
+        read_ocpp_frame(&mut server_read).await
+      else {
+        panic!("expected a response to {action}");
+      };
+      assert_eq!(payload, json!({ "status": "Rejected" }));
+    }
+    let tx = simulator.connectors[&1].transaction.as_ref().unwrap();
+    assert_eq!(tx.seq_no, 0);
+    assert_eq!(tx.id_token, "TOKEN");
+    assert_eq!(tx.remote_start_id, None);
+    simulator
+      .send_meter_value(1, Measurand::EnergyActiveImportRegister, true)
+      .unwrap();
+    let report = simulator.queue.pop_front().unwrap();
+    assert_eq!(report.action, "MeterValues");
+    assert_eq!(report.payload["evseId"], 1);
+    assert!(report.payload.get("transactionInfo").is_none());
+
+    simulator
+      .handle_common_command(
+        SimulatorCommand::StopTransaction {
+          connector: 1,
+          reason: None,
+        },
+        true,
+      )
+      .unwrap();
+    assert!(simulator.connectors[&1].transaction.is_none());
+    assert!(simulator.queue.is_empty());
+  }
+}
+
+#[tokio::test]
 async fn request_start_v2_x_accepts_not_yet_authorized_active_evse() {
   for protocol in v2_x_protocols() {
     let (mut write, _read, _server_write, mut server_read) =

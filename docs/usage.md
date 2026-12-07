@@ -333,8 +333,11 @@ Local state commands can still update simulator state while disconnected.
 The optional values in `send-meter`, `send-soc`, and `send-measurand`
 are stored locally even when sending is unavailable.
 Each command sends only its named measurand.
-During an active OCPP 2.x transaction, these sends use `TransactionEvent`;
-otherwise, they use `MeterValues`.
+During an active OCPP 2.x transaction started online, these sends use
+`TransactionEvent`.
+Other readings use `MeterValues`.
+An OCPP 2.x transaction started offline can still be stopped locally after
+connecting, including when the new profile uses OCPP 1.6.
 
 Tab and Shift-Tab complete at the cursor and cycle through matching candidates.
 When multiple candidates match, a list highlights the current selection.

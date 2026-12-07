@@ -245,7 +245,9 @@ impl Simulator {
     };
 
     if let Some(existing) = self.active_transaction_uid(connector) {
-      let status = if self.active_transaction_authorized(connector) {
+      let status = if self.has_local_only_transaction(connector)
+        || self.active_transaction_authorized(connector)
+      {
         ResponseStatus::Rejected
       } else if let Err(error) =
         self.bind_remote_start_v2_x(connector, &request)

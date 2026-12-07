@@ -709,7 +709,7 @@ fn send_measurand_sends_only_the_named_reading_with_protocol_context() {
       let mut simulator = simulator_for_tests_with_protocol(protocol);
       if active {
         simulator
-          .start_transaction(1, "TOKEN".to_string(), false, None, false)
+          .start_transaction(1, "TOKEN".to_string(), false, None, true)
           .unwrap();
         if protocol == OcppVersion::V1_6 {
           simulator.set_v1_6_transaction_id(1, 1, 123).unwrap();

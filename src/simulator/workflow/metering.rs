@@ -173,7 +173,7 @@ impl Simulator {
           measurand.as_str(),
         )
       })?;
-    let transaction = state.transaction.as_ref();
+    let transaction = state.transaction.as_ref().filter(|tx| tx.started_online);
     let local_tx_id = transaction.map(|transaction| transaction.local_id);
     let remote_start_id =
       transaction.and_then(|transaction| transaction.remote_start_id);

@@ -185,13 +185,19 @@ async fn pending_registration_sends_only_explicitly_triggered_reports() {
   }
 }
 
-#[test]
-fn triggered_transaction_events_still_obey_registration_state() {
+#[tokio::test]
+async fn triggered_transaction_events_still_obey_registration_state() {
   for protocol in v2_x_protocols() {
+    let (mut write, _read, _server_write, _server_read) =
+      in_memory_ws_pair().await;
     let mut simulator = simulator_for_tests_with_protocol(protocol);
     simulator
-      .start_transaction(1, "TOKEN".to_string(), false, None, false)
-      .expect("local transaction");
+      .start_transaction(1, "TOKEN".to_string(), false, None, true)
+      .expect("online transaction");
+    simulator.try_send_next(&mut write).await.unwrap();
+    let start = simulator.pending.as_ref().unwrap().message_id.clone();
+    simulator.handle_call_result(&start, &json!({})).unwrap();
+    simulator.queue.clear();
     simulator.boot_registration_status = BootRegistrationStatus::Pending;
     simulator
       .trigger_message_v2_x(

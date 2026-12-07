@@ -738,8 +738,9 @@ fn continuing_transaction_keeps_soc_through_pause_disconnect_and_failed_stop() {
       .set_meter_value(1, MeterReading::soc(75.5).unwrap())
       .unwrap();
     simulator
-      .start_transaction(1, "TOKEN".to_string(), false, None, false)
+      .start_transaction(1, "TOKEN".to_string(), false, None, true)
       .unwrap();
+    simulator.queue.clear();
     let local_id = simulator.connectors[&1]
       .transaction
       .as_ref()

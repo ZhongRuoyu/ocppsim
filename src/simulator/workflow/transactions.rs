@@ -42,8 +42,9 @@ impl Simulator {
     self.validate_start_connector(connector)?;
     self.validate_transaction_id_token(&id_token)?;
 
+    let start_protocol = self.config.protocol;
     if is_connected {
-      let action = match self.config.protocol {
+      let action = match start_protocol {
         OcppVersion::V1_6 => OutgoingAction::StartTransaction.as_str(),
         OcppVersion::V2_0_1 | OcppVersion::V2_1 => {
           OutgoingAction::TransactionEvent.as_str()
@@ -57,22 +58,22 @@ impl Simulator {
     let local_tx_id = self.next_tx_id;
     self.next_tx_id = self.next_tx_id.saturating_add(1);
 
-    {
-      let connector_state = self.connector_mut(connector)?;
-      connector_state.meter_values.begin_transaction();
-      connector_state.transaction = Some(TransactionState {
-        local_id: local_tx_id,
-        transaction_uid: format!("tx-{local_tx_id}"),
-        id_token: id_token.clone(),
-        id_token_type,
-        authorization_accepted: false,
-        deauthorized: false,
-        v1_6_transaction_id: None,
-        remote_start_id,
-        seq_no: 0,
-      });
-      connector_state.status = status;
-    }
+    let connector_state = self.connector_mut(connector)?;
+    connector_state.meter_values.begin_transaction();
+    connector_state.transaction = Some(TransactionState {
+      started_online: is_connected,
+      start_protocol,
+      local_id: local_tx_id,
+      transaction_uid: format!("tx-{local_tx_id}"),
+      id_token: id_token.clone(),
+      id_token_type,
+      authorization_accepted: false,
+      deauthorized: false,
+      v1_6_transaction_id: None,
+      remote_start_id,
+      seq_no: 0,
+    });
+    connector_state.status = status;
 
     self.log(
       UiLogLevel::Info,
@@ -91,7 +92,7 @@ impl Simulator {
       return Ok(());
     }
 
-    match self.config.protocol {
+    match start_protocol {
       OcppVersion::V1_6 => {
         let meter_start = self
           .connectors
@@ -159,36 +160,28 @@ impl Simulator {
     remote_stop: bool,
     is_connected: bool,
   ) -> Result<()> {
-    let (local_tx_id, v1_6_tx_id, remote_start_id, token) = {
-      let connector_state = self.connector_mut(connector)?;
-      let Some(transaction) = connector_state.transaction.as_ref() else {
-        return Err(anyhow!("No active transaction on connector {connector}."));
-      };
-      (
-        transaction.local_id,
-        transaction.v1_6_transaction_id,
-        transaction.remote_start_id,
-        transaction.id_token.clone(),
-      )
+    let state = self.connector_ref(connector)?;
+    let Some(transaction) = state.transaction.as_ref() else {
+      return Err(anyhow!("No active transaction on connector {connector}."));
     };
-
-    if is_connected {
-      let action = match self.config.protocol {
-        OcppVersion::V1_6 => OutgoingAction::StopTransaction.as_str(),
-        OcppVersion::V2_0_1 | OcppVersion::V2_1 => {
-          OutgoingAction::TransactionEvent.as_str()
-        }
-      };
-      self.ensure_outbound_queue_capacity(action)?;
+    let local_tx_id = transaction.local_id;
+    if !is_connected {
+      return self.stop_transaction_offline(connector, local_tx_id);
     }
+    let v1_6_tx_id = transaction.v1_6_transaction_id;
+    let remote_start_id = transaction.remote_start_id;
+    let token = transaction.id_token.clone();
+
+    let action = match self.config.protocol {
+      OcppVersion::V1_6 => OutgoingAction::StopTransaction.as_str(),
+      OcppVersion::V2_0_1 | OcppVersion::V2_1 => {
+        OutgoingAction::TransactionEvent.as_str()
+      }
+    };
+    self.ensure_outbound_queue_capacity(action)?;
 
     if self.config.protocol != OcppVersion::V1_6 {
       self.bump_seq_no(connector, local_tx_id)?;
-    }
-
-    if !is_connected {
-      self.stop_transaction_offline(connector, local_tx_id)?;
-      return Ok(());
     }
 
     match self.config.protocol {
@@ -218,7 +211,7 @@ impl Simulator {
   ) -> Result<()> {
     self.complete_transaction_stop(connector, local_tx_id)?;
     self.log_transaction_stopped(connector);
-    self.log_offline_transaction_stop();
+    self.log(UiLogLevel::Warn, "Transaction stop is local only.");
     self.emit_runtime_state();
     Ok(())
   }
@@ -377,13 +370,6 @@ impl Simulator {
     self.log(
       UiLogLevel::Info,
       format!("Transaction stopped locally on connector {connector}"),
-    );
-  }
-
-  fn log_offline_transaction_stop(&mut self) {
-    self.log(
-      UiLogLevel::Warn,
-      "Not connected. Transaction stop is local only.",
     );
   }
 

@@ -126,8 +126,9 @@ fn transaction_event_end_timeout_restores_v2_x_status() {
   for_each_v2_x_simulator(|_, mut simulator| {
     simulator.config.request_timeout = Duration::from_millis(1);
     simulator
-      .start_transaction(1, "TOKEN".to_string(), false, None, false)
+      .start_transaction(1, "TOKEN".to_string(), false, None, true)
       .expect("start should succeed");
+    simulator.queue.clear();
     let local_tx_id = simulator
       .connectors
       .get(&1)
@@ -228,8 +229,9 @@ fn stop_ack_enqueues_scheduled_v1_6_status() {
 fn end_ack_enqueues_scheduled_v2_x_status() {
   for_each_v2_x_simulator(|_, mut simulator| {
     simulator
-      .start_transaction(1, "TOKEN".to_string(), false, None, false)
+      .start_transaction(1, "TOKEN".to_string(), false, None, true)
       .expect("start should succeed");
+    simulator.queue.clear();
     assert_eq!(
       simulator
         .change_availability_v2_x(&json!({
@@ -373,8 +375,9 @@ fn stop_transaction_full_queue_keeps_transaction_active() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     let mut simulator = simulator_for_tests_with_protocol(protocol);
     simulator
-      .start_transaction(1, "TOKEN".to_string(), false, None, false)
-      .expect("offline start should mutate local state");
+      .start_transaction(1, "TOKEN".to_string(), false, None, true)
+      .expect("start should succeed");
+    simulator.queue.clear();
     simulator.config.outbound_queue_limit = 1;
     simulator.enqueue_heartbeat();
 
