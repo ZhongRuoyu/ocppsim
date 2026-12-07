@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
@@ -43,6 +43,19 @@ pub struct SimulatorConfig {
 }
 
 impl SimulatorConfig {
+  /// Builds the final WebSocket URL, appending charge point ID when enabled.
+  pub(super) fn connection_url(&self) -> Result<url::Url> {
+    let ws_url = self
+      .ws_url
+      .as_deref()
+      .ok_or_else(|| anyhow!("No WebSocket URL configured."))?;
+    let cp_id = self
+      .cp_id
+      .as_deref()
+      .ok_or_else(|| anyhow!("No charge point ID configured."))?;
+    connection_url(ws_url, cp_id, self.append_cp_id)
+  }
+
   /// Converts resolved arguments and validates OCPP values before applying them.
   pub fn from_resolved(args: &ResolvedCliArgs) -> Result<Self> {
     let config = Self {
@@ -108,7 +121,31 @@ pub struct SimulatorConnectionConfig {
   pub client_key_path: Option<PathBuf>,
 }
 
+fn connection_url(ws_url: &str, cp_id: &str, append: bool) -> Result<url::Url> {
+  let mut url = url::Url::parse(ws_url)?;
+  if append {
+    let mut segments = url
+      .path_segments_mut()
+      .map_err(|()| anyhow!("WebSocket URL cannot be a base URL."))?;
+    segments.pop_if_empty().push(cp_id);
+  }
+  Ok(url)
+}
+
 impl SimulatorConnectionConfig {
+  /// Checks the wire identity under which a transaction can continue.
+  pub(super) fn same_transaction_target(
+    &self,
+    current: &SimulatorConfig,
+  ) -> bool {
+    current.protocol == self.protocol
+      && current.cp_id.as_deref() == Some(self.cp_id.as_str())
+      && current.connection_url().is_ok_and(|current_url| {
+        connection_url(&self.ws_url, &self.cp_id, self.append_cp_id)
+          .is_ok_and(|url| url == current_url)
+      })
+  }
+
   /// Converts resolved arguments into a connection target.
   ///
   /// Rejects invalid OCPP values before a profile can change runtime state.

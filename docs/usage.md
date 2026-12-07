@@ -258,6 +258,8 @@ the mouse and remain available after `ocppsim` exits.
   boot payload changed since the previous connection.
 - `connect <profile>`: load a profile and connect to its WebSocket target.
 - `connect <ws-url> <cp-id>`: connect to a direct WebSocket target.
+  A new profile cannot remove a connector with an active transaction or move
+  a transaction started online to a different station, CSMS, or protocol.
 - `disconnect`: close the active WebSocket connection.
 - `boot`: send `BootNotification` if the registration retry interval has
   expired.

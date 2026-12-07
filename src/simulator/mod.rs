@@ -442,6 +442,10 @@ impl Simulator {
     match command {
       SimulatorCommand::Connect { config } => {
         if let Some(config) = config {
+          if let Some(reason) = self.transaction_conflict(&config) {
+            self.log(UiLogLevel::Warn, reason);
+            return Ok(OfflineOutcome::Continue);
+          }
           self.apply_connection_config(*config);
         }
         if !self.has_connection_target() {
@@ -748,6 +752,31 @@ impl Simulator {
       return Ok(());
     }
     self.start_transaction(connector, id_token, false, None, is_connected)
+  }
+
+  /// Explains why applying this target would orphan an active transaction.
+  fn transaction_conflict(
+    &self,
+    target: &SimulatorConnectionConfig,
+  ) -> Option<&'static str> {
+    if self
+      .connectors
+      .iter()
+      .any(|(&id, state)| id > target.connectors && state.transaction.is_some())
+    {
+      return Some("Cannot remove a connector with an active transaction.");
+    }
+    let has_remote_transaction = self.connectors.values().any(|state| {
+      state.transaction.as_ref().is_some_and(|tx| {
+        tx.started_online
+          || tx.remote_start_id.is_some()
+          || tx.highest_attempted_seq_no > 0
+      })
+    });
+    (has_remote_transaction && !target.same_transaction_target(&self.config))
+      .then_some(
+        "An active transaction belongs to the current CSMS and station.",
+      )
   }
 
   /// Applies an interactive connection target before opening the WebSocket.
@@ -1065,26 +1094,8 @@ impl Simulator {
     self.boot_notification_changed()
   }
 
-  /// Builds the final WebSocket URL, appending charge point ID when enabled.
   fn connection_url(&self) -> Result<Url> {
-    let ws_url = self
-      .config
-      .ws_url
-      .as_deref()
-      .ok_or_else(|| anyhow!("No WebSocket URL configured."))?;
-    let cp_id = self
-      .config
-      .cp_id
-      .as_deref()
-      .ok_or_else(|| anyhow!("No charge point ID configured."))?;
-    let mut url = Url::parse(ws_url)?;
-    if self.config.append_cp_id {
-      let mut segments = url
-        .path_segments_mut()
-        .map_err(|()| anyhow!("WebSocket URL cannot be a base URL."))?;
-      segments.pop_if_empty().push(cp_id);
-    }
-    Ok(url)
+    self.config.connection_url()
   }
 
   /// Sends a WebSocket close frame.

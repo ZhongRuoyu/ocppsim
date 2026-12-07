@@ -1585,3 +1585,32 @@ fn start_transaction_rejects_unstartable_connectors() {
       .all(|connector| connector.transaction.is_none())
   );
 }
+
+#[test]
+fn connection_settings_must_preserve_active_transactions() {
+  let mut station = simulator_for_tests();
+  let mut target = connection_config_for_state_tests(OcppVersion::V1_6);
+  station.apply_connection_config(target.clone());
+  for online in [false, true] {
+    station
+      .start_transaction(2, "driver".into(), false, None, online)
+      .unwrap();
+    target.connectors = 1;
+    assert!(station.transaction_conflict(&target).is_some());
+    target.connectors = 2;
+    assert!(station.transaction_conflict(&target).is_none());
+    let mut other = target.clone();
+    other.cp_id.push_str("-other");
+    assert_eq!(station.transaction_conflict(&other).is_some(), online);
+    station
+      .cancel_transaction_start(
+        2,
+        station.connectors[&2]
+          .transaction
+          .as_ref()
+          .unwrap()
+          .local_id,
+      )
+      .unwrap();
+  }
+}
