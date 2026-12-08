@@ -432,11 +432,15 @@ fn parse_meter_update(
     Measurand::Soc => {
       let value = operand.parse::<f64>().map_err(|_| usage.to_string())?;
       if adjustment.is_some() {
-        let delta = Number::from_f64(if subtract { -value } else { value })
-          .ok_or_else(|| "SoC adjustment must be finite.".to_string())?;
-        Ok(MeterUpdate::Adjust(measurand, delta.into()))
+        if !value.is_finite() {
+          return Err("SoC adjustment must be finite.".to_string());
+        }
+        let delta = if subtract { -value } else { value };
+        Ok(MeterUpdate::Adjust(measurand, MeterDelta::Float(delta)))
       } else {
-        MeterReading::soc(value).map(MeterUpdate::Set)
+        MeterReading::soc(value)
+          .map(MeterUpdate::Set)
+          .map_err(|error| error.to_string())
       }
     }
     _ => unreachable!("built-in meter commands use energy or SoC"),
@@ -514,19 +518,22 @@ fn parse_measurand_update(
   measurand: Measurand,
   value: &str,
 ) -> Result<MeterUpdate, String> {
-  if let Some(operand) = value.strip_prefix("+=") {
-    Ok(MeterUpdate::Adjust(
-      measurand,
-      parse_measurement_number(operand)?.into(),
-    ))
-  } else if let Some(operand) = value.strip_prefix("-=") {
-    let delta =
-      MeterDelta::from(parse_measurement_number(operand)?).negated()?;
-    Ok(MeterUpdate::Adjust(measurand, delta))
+  if let Some(operand) = value
+    .strip_prefix("+=")
+    .or_else(|| value.strip_prefix("-="))
+  {
+    let delta = MeterDelta::try_from(parse_measurement_number(operand)?);
+    let delta = if value.starts_with("-=") {
+      delta.and_then(MeterDelta::negated)
+    } else {
+      delta
+    };
+    delta.map(|delta| MeterUpdate::Adjust(measurand, delta))
   } else {
     MeterReading::new(measurand, parse_measurement_number(value)?)
       .map(MeterUpdate::Set)
   }
+  .map_err(|error| error.to_string())
 }
 
 /// Parses literal numeric values while keeping integer readings exact.

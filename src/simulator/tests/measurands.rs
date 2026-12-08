@@ -1,5 +1,5 @@
 use super::*;
-use crate::metering::{MeterDelta, MeterReadings};
+use crate::metering::{MeterDelta, MeterError, MeterReadings};
 use crate::ocpp::MeterValueLocation;
 
 const PROTOCOLS: [OcppVersion; 3] =
@@ -410,10 +410,15 @@ fn unsigned_readings_support_large_signed_deltas() {
   apply_generic_update(&mut simulator, "measurand 1 Energy.Active.Net +=1")
     .unwrap();
   let before = simulator.connectors[&1].meter_values.snapshot();
-  assert!(
-    apply_generic_update(&mut simulator, "measurand 1 Energy.Active.Net +=1")
-      .is_err()
-  );
+  let result =
+    apply_generic_update(&mut simulator, "measurand 1 Energy.Active.Net +=1");
+  if serde_json::Number::from_i128(i128::from(u64::MAX) + 1).is_some() {
+    result.unwrap();
+    apply_generic_update(&mut simulator, "measurand 1 Energy.Active.Net -=1")
+      .unwrap();
+  } else {
+    assert!(result.is_err());
+  }
   assert_eq!(simulator.connectors[&1].meter_values.snapshot(), before);
   apply_generic_update(
     &mut simulator,
@@ -455,8 +460,6 @@ fn unsigned_readings_support_large_signed_deltas() {
 fn generic_overflow_and_precision_loss_leave_all_stored_readings_unchanged() {
   let mut simulator = simulator_for_tests_with_protocol(OcppVersion::V2_1);
   for (initial, adjustment) in [
-    ("-9223372036854775808", "-=1"),
-    ("18446744073709551615", "+=1"),
     ("18446744073709551615", "-=0.5"),
     ("1e308", "+=1e308"),
     ("1e308", "-=-1e308"),
@@ -663,7 +666,6 @@ fn invalid_signed_deltas_and_negation_overflow_are_rejected() {
     .unwrap();
   let before = readings.snapshot();
   for delta in [
-    MeterDelta::Integer(i128::MIN),
     MeterDelta::Integer(i128::MAX),
     MeterDelta::Float(f64::NAN),
     MeterDelta::Float(f64::INFINITY),
@@ -876,5 +878,68 @@ fn send_measurand_invalid_updates_cancel_sending_without_mutation() {
     assert!(send_generic_reading(&mut simulator, input, true).is_err());
     assert_eq!(simulator.connectors[&1].meter_values.snapshot(), before);
     assert!(simulator.queue.is_empty());
+  }
+}
+
+#[test]
+fn json_meter_deltas_preserve_integers_and_reject_out_of_range_numbers() {
+  use serde_json::Number;
+
+  assert_eq!(
+    MeterDelta::try_from(Number::from(u64::MAX)).unwrap(),
+    MeterDelta::Integer(i128::from(u64::MAX))
+  );
+  assert_eq!(
+    MeterDelta::try_from(Number::from_f64(0.5).unwrap()).unwrap(),
+    MeterDelta::Float(0.5)
+  );
+  // An embedding application can enable arbitrary_precision for serde_json.
+  if let Some(wide) = Number::from_i128(i128::MAX) {
+    assert_eq!(
+      MeterDelta::try_from(wide).unwrap(),
+      MeterDelta::Integer(i128::MAX)
+    );
+    for text in [
+      "1e400",
+      "1e-400",
+      "-1e-400",
+      "340282366920938463463374607431768211456",
+    ] {
+      let number = text.parse::<Number>().unwrap();
+      assert_eq!(
+        MeterDelta::try_from(number),
+        Err(MeterError::DeltaOutOfRange)
+      );
+    }
+  }
+}
+
+#[test]
+fn meter_bounds_apply_to_the_stored_decimal() {
+  use serde_json::Number;
+
+  for (measurand, text) in [
+    (Measurand::Soc, "100.0"),
+    (Measurand::Soc, "99.99999999999999999"),
+    (Measurand::Soc, "1e-400"),
+    (Measurand::PowerFactor, "-0.99999999999999999"),
+    (Measurand::DisplayChargingComplete, "-0.0e10"),
+    (Measurand::DisplayChargingComplete, "100e-2"),
+  ] {
+    let value = text.parse::<Number>().unwrap();
+    let reading = MeterReading::new(measurand, value.clone()).unwrap();
+    assert_eq!(reading.value, value);
+  }
+  // Only an arbitrary-precision host can retain these original decimals.
+  if Number::from_i128(i128::MAX).is_some() {
+    for (measurand, text) in [
+      (Measurand::Soc, "100.0000000000000001"),
+      (Measurand::Soc, "-1e-400"),
+      (Measurand::PowerFactor, "-100000000000000001e-17"),
+      (Measurand::DisplayChargingComplete, "0.99999999999999999"),
+      (Measurand::DisplayChargingComplete, "1e-400"),
+    ] {
+      assert!(MeterReading::new(measurand, text.parse().unwrap()).is_err());
+    }
   }
 }

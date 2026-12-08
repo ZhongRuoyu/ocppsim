@@ -81,6 +81,10 @@ jobs:
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Run tests
         run: cargo test --locked --all-targets --all-features
+      - name: Run additional feature-dependent tests
+        run: |
+          cargo test --locked --all-targets --all-features \
+            --features serde_json/arbitrary_precision
       - name: Build and check docs
         run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
       - name: Prune build artifacts for caching

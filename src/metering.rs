@@ -1,8 +1,45 @@
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde_json::Number;
 
 use crate::ocpp::{Measurand, MeterUnit, MeterValueLocation, OcppVersion};
+
+/// Why a meter reading or delta could not be constructed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MeterError {
+  /// The imported energy register requires signed 64-bit whole watt-hours.
+  InvalidEnergyRegister,
+  /// State of charge must be between 0 and 100 percent inclusive.
+  InvalidStateOfCharge,
+  /// A display flag must be exactly zero or one.
+  InvalidDisplayFlag,
+  /// Power factor must be between -1 and 1 inclusive.
+  InvalidPowerFactor,
+  /// The supplied floating-point value was infinite or NaN.
+  NonFinite,
+  /// The numeric delta or its negation cannot be represented.
+  DeltaOutOfRange,
+}
+
+impl fmt::Display for MeterError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(match self {
+      Self::InvalidEnergyRegister => {
+        "The energy register must be an integer in Wh."
+      }
+      Self::InvalidStateOfCharge => "SoC must be a percentage from 0 to 100.",
+      Self::InvalidDisplayFlag => "Display flags must be 0 or 1.",
+      Self::InvalidPowerFactor => "Power.Factor must be a ratio from -1 to 1.",
+      Self::NonFinite => "Meter values and adjustments must be finite.",
+      Self::DeltaOutOfRange => "Numeric adjustment is out of range.",
+    })
+  }
+}
+
+impl std::error::Error for MeterError {}
 
 /// Simulator retention policy for a stored reading, independent of wire format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,8 +124,16 @@ impl MeterReading {
     }
   }
 
-  /// Builds a reading in this command's canonical OCPP unit and location.
-  pub fn new(measurand: Measurand, value: Number) -> Result<Self, String> {
+  /// Builds a reading in the measurand's canonical OCPP unit and location.
+  /// Check [`Measurand::is_supported`] for the version of the simulator
+  /// that will receive the reading.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error for a non-integer imported energy register or a value
+  /// outside its signed 64-bit range, a state of charge outside 0 through 100,
+  /// a display flag other than 0 or 1, or a power factor outside -1 through 1.
+  pub fn new(measurand: Measurand, value: Number) -> Result<Self, MeterError> {
     let reading = Self {
       measurand,
       value,
@@ -110,15 +155,18 @@ impl MeterReading {
   }
 
   /// Builds an EV state-of-charge reading in percent, from 0 through 100.
-  pub fn soc(percent: f64) -> Result<Self, String> {
-    let value = Number::from_f64(percent).ok_or_else(|| {
-      "SoC must be a finite percentage from 0 to 100.".to_string()
-    })?;
+  ///
+  /// # Errors
+  ///
+  /// Returns [`MeterError::NonFinite`] for NaN or infinity and
+  /// [`MeterError::InvalidStateOfCharge`] outside the percentage range.
+  pub fn soc(percent: f64) -> Result<Self, MeterError> {
+    let value = Number::from_f64(percent).ok_or(MeterError::NonFinite)?;
     Self::new(Measurand::Soc, value)
   }
 
   /// Checks the invariants needed by the built-in measurement commands.
-  fn validate(&self) -> Result<(), String> {
+  fn validate(&self) -> Result<(), MeterError> {
     match self.measurand {
       Measurand::Soc
       | Measurand::DisplayPresentSoc
@@ -126,12 +174,10 @@ impl MeterReading {
       | Measurand::DisplayTargetSoc
       | Measurand::DisplayMaximumSoc => {
         if self.unit != MeterUnit::Percent.as_str()
-          || !self
-            .value
-            .as_f64()
-            .is_some_and(|value| (0.0..=100.0).contains(&value))
+          || compare_meter_bound(&self.value, 0).is_lt()
+          || compare_meter_bound(&self.value, 100).is_gt()
         {
-          return Err("SoC must be a percentage from 0 to 100.".to_string());
+          return Err(MeterError::InvalidStateOfCharge);
         }
       }
       // OCPP 1.6 transaction boundaries require an integer Wh register.
@@ -139,25 +185,19 @@ impl MeterReading {
         if self.unit != MeterUnit::Wh.as_str()
           || self.value.as_i64().is_none() =>
       {
-        return Err(
-          "The energy register must be an integer in Wh.".to_string(),
-        );
+        return Err(MeterError::InvalidEnergyRegister);
       }
       Measurand::DisplayChargingComplete | Measurand::DisplayInletHot
-        if !self
-          .value
-          .as_f64()
-          .is_some_and(|value| [0.0, 1.0].contains(&value)) =>
+        if !compare_meter_bound(&self.value, 0).is_eq()
+          && !compare_meter_bound(&self.value, 1).is_eq() =>
       {
-        return Err("Display flags must be 0 or 1.".to_string());
+        return Err(MeterError::InvalidDisplayFlag);
       }
       Measurand::PowerFactor
-        if !self
-          .value
-          .as_f64()
-          .is_some_and(|value| (-1.0..=1.0).contains(&value)) =>
+        if compare_meter_bound(&self.value, -1).is_lt()
+          || compare_meter_bound(&self.value, 1).is_gt() =>
       {
-        return Err("Power.Factor must be a ratio from -1 to 1.".to_string());
+        return Err(MeterError::InvalidPowerFactor);
       }
       _ => {}
     }
@@ -176,14 +216,21 @@ pub enum MeterDelta {
 }
 
 impl MeterDelta {
-  /// Reverses a delta's sign, rejecting overflow and non-finite values.
-  pub fn negated(self) -> Result<Self, String> {
+  /// Reverses a delta's sign.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`MeterError::DeltaOutOfRange`] on integer overflow and
+  /// [`MeterError::NonFinite`] for NaN or infinity.
+  pub fn negated(self) -> Result<Self, MeterError> {
     match self {
-      Self::Integer(value) => value.checked_neg().map(Self::Integer),
-      Self::Float(value) if value.is_finite() => Some(Self::Float(-value)),
-      Self::Float(_) => None,
+      Self::Integer(value) => value
+        .checked_neg()
+        .map(Self::Integer)
+        .ok_or(MeterError::DeltaOutOfRange),
+      Self::Float(value) if value.is_finite() => Ok(Self::Float(-value)),
+      Self::Float(_) => Err(MeterError::NonFinite),
     }
-    .ok_or_else(|| "Numeric adjustment is out of range.".to_string())
   }
 
   fn is_zero(self) -> bool {
@@ -197,17 +244,24 @@ impl MeterDelta {
     match self {
       Self::Integer(value) => exact_integer_float(value),
       Self::Float(value) if value.is_finite() => Ok(value),
-      Self::Float(_) => Err("Numeric adjustment is out of range.".to_string()),
+      Self::Float(_) => Err(MeterError::NonFinite.to_string()),
     }
   }
 }
 
-impl From<Number> for MeterDelta {
-  fn from(value: Number) -> Self {
-    integer_value(&value).map_or_else(
-      || Self::Float(value.as_f64().expect("JSON numbers are finite")),
-      Self::Integer,
-    )
+impl TryFrom<Number> for MeterDelta {
+  type Error = MeterError;
+
+  /// Converts a JSON integer exactly, or a JSON fraction to a finite float.
+  /// Returns an error for overflow or a nonzero fraction that rounds to zero.
+  fn try_from(value: Number) -> Result<Self, Self::Error> {
+    if let Some(integer) = value.as_i128() {
+      return Ok(Self::Integer(integer));
+    }
+    if let Some(float) = fraction_for_adjustment(&value) {
+      return Ok(Self::Float(float));
+    }
+    Err(MeterError::DeltaOutOfRange)
   }
 }
 
@@ -253,7 +307,7 @@ impl Default for MeterReadings {
 
 impl MeterReadings {
   /// Validates and replaces one reading without changing other measurands.
-  pub fn set(&mut self, reading: MeterReading) -> Result<(), String> {
+  pub fn set(&mut self, reading: MeterReading) -> Result<(), MeterError> {
     reading.validate()?;
     self.readings.insert(reading.measurand, reading);
     Ok(())
@@ -429,34 +483,20 @@ fn default_location(measurand: Measurand) -> Option<MeterValueLocation> {
   }
 }
 
-/// Interprets either JSON integer representation without converting to a float.
-fn integer_value(value: &Number) -> Option<i128> {
-  value
-    .as_i64()
-    .map(i128::from)
-    .or_else(|| value.as_u64().map(i128::from))
-}
-
 /// Adds a signed delta within the JSON number range using exact integer math.
 fn checked_adjustment(
   value: &Number,
   delta: &MeterDelta,
 ) -> Result<Number, String> {
-  let out_of_range = || "Numeric adjustment is out of range.".to_string();
-  if let (Some(value), MeterDelta::Integer(delta)) =
-    (integer_value(value), delta)
-  {
-    let result = value.checked_add(*delta).ok_or_else(out_of_range)?;
-    return i64::try_from(result)
-      .map(Number::from)
-      .or_else(|_| u64::try_from(result).map(Number::from))
-      .map_err(|_| out_of_range());
-  }
-
-  // Zero is a no-op even when a large integer cannot safely become a float.
+  let out_of_range = || MeterError::DeltaOutOfRange.to_string();
   if delta.is_zero() {
     return Ok(value.clone());
   }
+  if let (Some(value), MeterDelta::Integer(delta)) = (value.as_i128(), delta) {
+    let result = value.checked_add(*delta).ok_or_else(out_of_range)?;
+    return Number::from_i128(result).ok_or_else(out_of_range);
+  }
+
   let value = float_value_for_adjustment(value)?;
   let result = value + delta.float_value()?;
   if result.total_cmp(&value).is_eq() {
@@ -470,12 +510,64 @@ fn checked_adjustment(
 
 /// Rejects float conversions that would round an integer reading.
 fn float_value_for_adjustment(value: &Number) -> Result<f64, String> {
-  if let Some(integer) = integer_value(value) {
+  if let Some(integer) = value.as_i128() {
     return exact_integer_float(integer);
   }
-  value
-    .as_f64()
-    .ok_or_else(|| "Numeric adjustment is out of range.".to_string())
+  fraction_for_adjustment(value)
+    .ok_or_else(|| MeterError::DeltaOutOfRange.to_string())
+}
+
+/// Preserves the distinction between an exact zero and a fraction that
+/// underflows when the host enables arbitrary-precision JSON numbers.
+fn fraction_for_adjustment(number: &Number) -> Option<f64> {
+  if !number.is_f64() {
+    return None;
+  }
+  let value = number.as_f64()?;
+  (value != 0.0 || compare_meter_bound(number, 0).is_eq()).then_some(value)
+}
+
+/// Compares the stored JSON decimal to a meter bound (0, -1, 1, or 100).
+fn compare_meter_bound(number: &Number, bound: i8) -> Ordering {
+  debug_assert!(matches!(bound, -1 | 0 | 1 | 100));
+  if let Some(integer) = number.as_i64() {
+    return integer.cmp(&i64::from(bound));
+  }
+  let Some(float) = number.as_f64() else {
+    // A JSON number outside the finite float range exceeds every meter bound
+    // in magnitude.
+    return if number.to_string().starts_with('-') {
+      Ordering::Less
+    } else {
+      Ordering::Greater
+    };
+  };
+  let bound_float = f64::from(bound);
+  if float < bound_float {
+    return Ordering::Less;
+  }
+  if float > bound_float {
+    return Ordering::Greater;
+  }
+
+  // Rounding landed on the bound. Immediately below a power of ten the
+  // significant digits start with 9 (e.g. 99.999...). At the bound the
+  // only nonzero digit is 1. Immediately above it another digit is nonzero.
+  // The exponent changes the scale, but preserves those digits.
+  let text = number.to_string();
+  let coefficient = text.split(['e', 'E']).next().expect("JSON number");
+  let mut nonzero = coefficient.bytes().filter(|d| matches!(d, b'1'..=b'9'));
+  let magnitude = match nonzero.next() {
+    Some(_) if bound == 0 => Ordering::Greater,
+    Some(b'9') => Ordering::Less,
+    Some(_) if nonzero.next().is_some() => Ordering::Greater,
+    _ => Ordering::Equal,
+  };
+  if text.starts_with('-') {
+    magnitude.reverse()
+  } else {
+    magnitude
+  }
 }
 
 /// Converts an integer only when all significant bits fit in a float.

@@ -757,16 +757,13 @@ mod tests {
       ));
       assert!(cmd_rx.try_recv().is_err());
     }
-    let delta = serde_json::Number::from_f64(-2.5).unwrap();
+    let delta = crate::metering::MeterDelta::Float(-2.5);
     for (input, update) in [
       (
         "soc 2 75.5",
         MeterUpdate::Set(MeterReading::soc(75.5).unwrap()),
       ),
-      (
-        "soc 2 -=2.5",
-        MeterUpdate::Adjust(Measurand::Soc, delta.clone().into()),
-      ),
+      ("soc 2 -=2.5", MeterUpdate::Adjust(Measurand::Soc, delta)),
     ] {
       assert!(!dispatch(input, &cli_args, &cmd_tx, &mut app));
       assert!(matches!(next_command(&mut cmd_rx),
@@ -783,7 +780,7 @@ mod tests {
       ),
       (
         "send-soc 2 -=2.5",
-        Some(MeterUpdate::Adjust(Measurand::Soc, delta.into())),
+        Some(MeterUpdate::Adjust(Measurand::Soc, delta)),
       ),
     ] {
       assert!(!dispatch(input, &cli_args, &cmd_tx, &mut app));
