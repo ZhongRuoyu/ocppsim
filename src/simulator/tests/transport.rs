@@ -106,3 +106,33 @@ async fn dropping_simulator_cancels_heartbeat_task() {
       .is_none()
   );
 }
+
+#[tokio::test]
+async fn a_queued_disconnect_interrupts_a_stalled_write() {
+  let mut station = simulator_for_tests();
+  let (sender, mut commands) = crate::simulator::CommandSender::channel();
+  station.interrupt_write = Some(sender.disconnects.subscribe());
+  sender.send(SimulatorCommand::Disconnect).unwrap();
+  let error = tokio::time::timeout(
+    Duration::from_secs(1),
+    station.send_ws_message(&mut StalledSink, Message::Pong(Vec::new().into())),
+  )
+  .await
+  .unwrap()
+  .unwrap_err();
+  assert!(error.is::<crate::simulator::DisconnectRequested>());
+  let command = commands.recv().await.unwrap();
+  station
+    .handle_offline_command(command, &mut commands)
+    .await
+    .unwrap();
+  assert!(
+    tokio::time::timeout(
+      Duration::from_millis(10),
+      station
+        .send_ws_message(&mut StalledSink, Message::Pong(Vec::new().into()))
+    )
+    .await
+    .is_err()
+  );
+}

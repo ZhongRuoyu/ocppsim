@@ -670,6 +670,8 @@ pub(in crate::simulator) struct ConfigurationEntry {
 }
 
 pub(in crate::simulator) struct Simulator {
+  pub(super) interrupt_write: Option<tokio::sync::watch::Receiver<u64>>,
+  pub(super) handled_disconnects: u64,
   pub(in crate::simulator) config: SimulatorConfig,
   pub(in crate::simulator) ui_tx: UnboundedSender<UiEvent>,
   pub(in crate::simulator) self_cmd_tx: UnboundedSender<SimulatorCommand>,

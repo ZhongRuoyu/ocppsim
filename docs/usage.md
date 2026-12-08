@@ -67,7 +67,8 @@ Some other useful flags include:
 and OCPP response wait independently.
 It defaults to 30 seconds; values below five seconds are raised to five.
 Commands received during connection setup do not reset its deadline.
-A stalled write disconnects when its deadline expires.
+A stalled write disconnects when its deadline expires or you enter
+`disconnect`.
 After exit is confirmed, the simulator allows one second for graceful shutdown,
 then cancels any remaining connection work.
 
@@ -260,7 +261,8 @@ the mouse and remain available after `ocppsim` exits.
 - `connect <ws-url> <cp-id>`: connect to a direct WebSocket target.
   A new profile cannot remove a connector with an active transaction or move
   a transaction started online to a different station, CSMS, or protocol.
-- `disconnect`: close the active WebSocket connection.
+- `disconnect`: close the active WebSocket connection or cancel its handshake.
+  A stalled write is interrupted and its connection is dropped.
 - `boot`: send `BootNotification` if the registration retry interval has
   expired.
 - `authorize <idToken>`: send `Authorize`.

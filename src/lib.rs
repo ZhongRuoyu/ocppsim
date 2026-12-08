@@ -29,7 +29,8 @@ use metering::MeterUpdate;
 use ocpp::Measurand;
 use sensitive::redact_text_secrets;
 use simulator::{
-  SimulatorCommand, SimulatorConfig, SimulatorConnectionConfig, run_simulator,
+  CommandSender, SimulatorCommand, SimulatorConfig, SimulatorConnectionConfig,
+  run_simulator,
 };
 use tokio::sync::mpsc;
 use version::version_string;
@@ -55,7 +56,7 @@ pub async fn run() -> Result<()> {
   let resolved = cli_args.clone().resolve()?;
   let protocol = resolved.protocol;
 
-  let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<SimulatorCommand>();
+  let (cmd_tx, cmd_rx) = CommandSender::channel();
   let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
 
   let config = SimulatorConfig::from_resolved(&resolved)?;
@@ -207,7 +208,7 @@ fn display_optional(value: Option<&str>) -> &str {
 fn handle_user_command(
   command: UserCommand,
   cli_args: &CliArgs,
-  cmd_tx: &mpsc::UnboundedSender<SimulatorCommand>,
+  cmd_tx: &CommandSender,
   app: &mut TerminalApp,
 ) -> bool {
   if !matches!(&command, UserCommand::Exit) {
@@ -312,7 +313,7 @@ fn handle_user_command(
 fn connect_command(
   target: ConnectTarget,
   cli_args: &CliArgs,
-  cmd_tx: &mpsc::UnboundedSender<SimulatorCommand>,
+  cmd_tx: &CommandSender,
   app: &mut TerminalApp,
 ) -> bool {
   match resolve_connect_config(target, cli_args) {
@@ -348,7 +349,7 @@ fn resolve_connect_config(
 
 /// Queues a generic local reading query without changing or sending values.
 fn get_measurands_command(
-  cmd_tx: &mpsc::UnboundedSender<SimulatorCommand>,
+  cmd_tx: &CommandSender,
   connector: Option<u16>,
   measurand: Option<Measurand>,
   app: &mut TerminalApp,
@@ -365,7 +366,7 @@ fn get_measurands_command(
 
 /// Queues a local reading query, returning true if the simulator is unavailable.
 fn get_meter_command(
-  cmd_tx: &mpsc::UnboundedSender<SimulatorCommand>,
+  cmd_tx: &CommandSender,
   connector: Option<u16>,
   measurand: Measurand,
   app: &mut TerminalApp,
@@ -382,7 +383,7 @@ fn get_meter_command(
 
 /// Queues a local meter update, returning true if the simulator is unavailable.
 fn update_meter_command(
-  cmd_tx: &mpsc::UnboundedSender<SimulatorCommand>,
+  cmd_tx: &CommandSender,
   connector: u16,
   update: MeterUpdate,
   app: &mut TerminalApp,
@@ -398,7 +399,7 @@ fn update_meter_command(
 ///
 /// Returns `true` when the simulator task is unavailable.
 fn send_meter_command(
-  cmd_tx: &mpsc::UnboundedSender<SimulatorCommand>,
+  cmd_tx: &CommandSender,
   connector: u16,
   measurand: Measurand,
   update: Option<MeterUpdate>,
@@ -420,7 +421,7 @@ fn send_meter_command(
 /// Returns `true` when the simulator task is unavailable and the caller should
 /// terminate the UI loop, otherwise `false`.
 fn send_command(
-  cmd_tx: &mpsc::UnboundedSender<SimulatorCommand>,
+  cmd_tx: &CommandSender,
   command: SimulatorCommand,
   app: &mut TerminalApp,
 ) -> bool {
@@ -800,7 +801,7 @@ mod tests {
   fn local_commands_do_not_dispatch_to_simulator() {
     let protocol = ocpp::OcppVersion::V2_1;
     let cli_args = base_cli_args();
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (cmd_tx, mut cmd_rx) = CommandSender::channel();
     let mut app = TerminalApp::new(protocol);
 
     assert!(!dispatch("help", &cli_args, &cmd_tx, &mut app));
@@ -822,7 +823,7 @@ mod tests {
   fn risky_exit_requires_confirmation_and_non_exit_cancels_it() {
     let protocol = ocpp::OcppVersion::V2_1;
     let cli_args = base_cli_args();
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (cmd_tx, mut cmd_rx) = CommandSender::channel();
     let mut app = TerminalApp::new(protocol);
     app.apply(simulator::UiEvent::RuntimeState(
       simulator::SimulatorRuntimeState {
@@ -872,7 +873,7 @@ mod tests {
   fn dispatch(
     input: &str,
     cli_args: &CliArgs,
-    cmd_tx: &mpsc::UnboundedSender<SimulatorCommand>,
+    cmd_tx: &CommandSender,
     app: &mut TerminalApp,
   ) -> bool {
     let command = parse_command(input).expect("valid command");
@@ -887,12 +888,12 @@ mod tests {
 
   fn command_test_context() -> (
     CliArgs,
-    mpsc::UnboundedSender<SimulatorCommand>,
+    CommandSender,
     mpsc::UnboundedReceiver<SimulatorCommand>,
     TerminalApp,
   ) {
     let protocol = ocpp::OcppVersion::V1_6;
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (cmd_tx, cmd_rx) = CommandSender::channel();
     let app = TerminalApp::new(protocol);
     (base_cli_args(), cmd_tx, cmd_rx, app)
   }

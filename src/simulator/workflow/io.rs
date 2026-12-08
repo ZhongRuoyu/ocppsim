@@ -157,14 +157,26 @@ impl Simulator {
     &self,
     write: impl Future<Output = Result<(), tokio_tungstenite::tungstenite::Error>>,
   ) -> Result<()> {
-    tokio::time::timeout(self.config.request_timeout, write)
-      .await
-      .map_err(|_| {
-        anyhow!(
-          "WebSocket write timed out after {}s.",
-          self.config.request_timeout.as_secs_f64()
-        )
-      })??;
+    let write = tokio::time::timeout(self.config.request_timeout, write);
+    let result = if let Some(mut interrupt) = self.interrupt_write.clone() {
+      // Flush healthy writes first. Every unhandled disconnect can still
+      // interrupt a stalled write, even across an intervening connect.
+      tokio::select! {
+        biased;
+        result = write => result,
+        Ok(_) = interrupt.wait_for(|issued| *issued != self.handled_disconnects) => {
+          return Err(super::super::DisconnectRequested.into());
+        }
+      }
+    } else {
+      write.await
+    };
+    result.map_err(|_| {
+      anyhow!(
+        "WebSocket write timed out after {}s.",
+        self.config.request_timeout.as_secs_f64()
+      )
+    })??;
     Ok(())
   }
 

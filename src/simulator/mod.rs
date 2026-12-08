@@ -95,14 +95,60 @@ fn websocket_config() -> WebSocketConfig {
   WebSocketConfig::default().max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
 }
 
+/// Wakes stalled writes while keeping disconnects in command order.
+#[derive(Clone)]
+pub(crate) struct CommandSender {
+  commands: UnboundedSender<SimulatorCommand>,
+  disconnects: tokio::sync::watch::Sender<u64>,
+}
+
+impl CommandSender {
+  pub(crate) fn channel() -> (Self, UnboundedReceiver<SimulatorCommand>) {
+    let (commands, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (disconnects, _) = tokio::sync::watch::channel(0);
+    (
+      Self {
+        commands,
+        disconnects,
+      },
+      receiver,
+    )
+  }
+
+  pub(crate) fn send(
+    &self,
+    command: SimulatorCommand,
+  ) -> Result<(), tokio::sync::mpsc::error::SendError<SimulatorCommand>> {
+    if matches!(command, SimulatorCommand::Disconnect) {
+      self
+        .disconnects
+        .send_modify(|count| *count = count.wrapping_add(1));
+    }
+    self.commands.send(command)
+  }
+}
+
+/// A requested disconnect interrupted a WebSocket write.
+#[derive(Debug)]
+struct DisconnectRequested;
+
+impl std::fmt::Display for DisconnectRequested {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter.write_str("Connection interrupted.")
+  }
+}
+
+impl std::error::Error for DisconnectRequested {}
+
 /// Runs the simulator event loop and bridges UI commands, WS I/O, and state.
 pub async fn run_simulator(
   config: SimulatorConfig,
   mut cmd_rx: UnboundedReceiver<SimulatorCommand>,
   ui_tx: UnboundedSender<UiEvent>,
-  self_cmd_tx: UnboundedSender<SimulatorCommand>,
+  control: CommandSender,
 ) {
-  let mut simulator = Simulator::new(config, ui_tx, self_cmd_tx);
+  let mut simulator = Simulator::new(config, ui_tx, control.commands);
+  simulator.interrupt_write = Some(control.disconnects.subscribe());
   initialize_simulator_runtime(&mut simulator);
 
   let mut connection: Option<Connection> = None;
@@ -145,8 +191,13 @@ async fn handle_connected_loop_step(
     return true;
   };
   if let Err(error) = simulator.try_send_next(&mut io.write).await {
-    simulator.log(UiLogLevel::Error, format!("Send failed: {error}"));
-    simulator.handle_disconnect("Connection lost while sending.");
+    if error.is::<DisconnectRequested>() {
+      simulator.security.pending_reconnect = None;
+      simulator.handle_disconnect("Disconnected.");
+    } else {
+      simulator.log(UiLogLevel::Error, format!("Send failed: {error}"));
+      simulator.handle_disconnect("Connection lost while sending.");
+    }
     return true;
   }
 
@@ -248,7 +299,12 @@ async fn handle_connected_ws_message(
         closed
       }
       Err(error) => {
-        simulator.log(UiLogLevel::Error, format!("Connection error: {error}"));
+        if error.is::<DisconnectRequested>() {
+          simulator.security.pending_reconnect = None;
+        } else {
+          simulator
+            .log(UiLogLevel::Error, format!("Connection error: {error}"));
+        }
         true
       }
     },
@@ -344,7 +400,10 @@ async fn reconnect_after_security_change(
     return OfflineOutcome::Continue;
   };
   simulator.emit_runtime_state();
-  simulator.close_connection(&mut connection.write).await;
+  if simulator.close_connection(&mut connection.write).await {
+    simulator.handle_disconnect("Disconnected.");
+    return OfflineOutcome::Continue;
+  }
   simulator.handle_disconnect("Reconnecting after security parameter change.");
 
   match simulator.connect(cmd_rx).await {
@@ -412,6 +471,8 @@ impl Simulator {
       config,
       ui_tx,
       self_cmd_tx,
+      interrupt_write: None,
+      handled_disconnects: 0,
       incoming_request_validators: BTreeMap::new(),
       incoming_response_validators: BTreeMap::new(),
       incoming_message_ids: BTreeSet::new(),
@@ -459,6 +520,7 @@ impl Simulator {
         self.connect(cmd_rx).await
       }
       SimulatorCommand::Disconnect => {
+        self.handled_disconnects = self.handled_disconnects.wrapping_add(1);
         self.log(UiLogLevel::Warn, "Already disconnected.");
         Ok(OfflineOutcome::Continue)
       }
@@ -483,6 +545,7 @@ impl Simulator {
       }
       SimulatorCommand::Disconnect => {
         self.close_connection(write).await;
+        self.handled_disconnects = self.handled_disconnects.wrapping_add(1);
         Ok(CommandOutcome::Disconnect)
       }
       SimulatorCommand::Shutdown => {
@@ -1037,6 +1100,7 @@ impl Simulator {
         );
       }
       Some(SimulatorCommand::Disconnect) => {
+        self.handled_disconnects = self.handled_disconnects.wrapping_add(1);
         self.log(UiLogLevel::Info, "Connection attempt canceled.");
         self.emit_snapshot();
         return Some(OfflineOutcome::Continue);
@@ -1106,9 +1170,12 @@ impl Simulator {
     self.config.connection_url()
   }
 
-  /// Sends a WebSocket close frame.
-  async fn close_connection(&mut self, write: &mut impl WsMessageSink) {
-    let _ = self.send_ws_message(write, Message::Close(None)).await;
+  /// Tries to flush a close frame and reports an interrupt by disconnect.
+  async fn close_connection(&mut self, write: &mut impl WsMessageSink) -> bool {
+    self
+      .send_ws_message(write, Message::Close(None))
+      .await
+      .is_err_and(|error| error.is::<DisconnectRequested>())
   }
 
   /// Marks simulator as disconnected, clears pending queue, and logs reason.

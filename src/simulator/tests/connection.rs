@@ -21,14 +21,14 @@ use crate::simulator::{
 const TEST_DEADLINE: Duration = Duration::from_secs(2);
 
 struct TestRuntime {
-  commands: mpsc::UnboundedSender<SimulatorCommand>,
+  commands: crate::simulator::CommandSender,
   events: mpsc::UnboundedReceiver<UiEvent>,
   task: JoinHandle<()>,
 }
 
 impl TestRuntime {
   fn new(config: SimulatorConfig) -> Self {
-    let (commands, cmd_rx) = mpsc::unbounded_channel();
+    let (commands, cmd_rx) = crate::simulator::CommandSender::channel();
     let (ui_tx, events) = mpsc::unbounded_channel();
     let task =
       tokio::spawn(run_simulator(config, cmd_rx, ui_tx, commands.clone()));
