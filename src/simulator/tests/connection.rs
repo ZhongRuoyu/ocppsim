@@ -309,3 +309,20 @@ async fn canceling_security_reconnect_does_not_start_fallback() {
     assert_connection_closed(&mut socket).await;
   }
 }
+
+#[tokio::test]
+async fn password_change_restarts_the_pending_handshake() {
+  let (runtime, mut first, listener) =
+    pending_connection("ws", Duration::from_secs(30)).await;
+  runtime.send(SimulatorCommand::SetConfiguration {
+    key: "AuthorizationKey".into(),
+    value: "0123456789abcdef0123456789abcdef".into(),
+  });
+  let (mut second, _) = timeout(TEST_DEADLINE, listener.accept())
+    .await
+    .unwrap()
+    .unwrap();
+  assert_connection_closed(&mut first).await;
+  runtime.shutdown().await;
+  assert_connection_closed(&mut second).await;
+}

@@ -37,8 +37,10 @@ Start and stop transaction requests keep enough pending context to roll back or
 finish local transaction state when the CSMS rejects, times out, or accepts the
 request.
 
-Connection setup selects between the network handshake, a fixed request-timeout
-deadline, and incoming UI commands.
+Connection setup services commands under one deadline covering TLS file
+preparation on Tokio's blocking pool and the WebSocket handshake.
+A security profile or password change restarts the handshake with the
+updated credentials under that deadline.
 Repeated `connect` commands report the existing attempt; `disconnect` and
 shutdown cancel it by dropping the handshake future.
 The same behavior applies to security reconnects and fallback attempts.

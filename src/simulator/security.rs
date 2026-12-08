@@ -19,6 +19,7 @@ use super::{
   Result, Simulator, UiLogLevel, Value, anyhow, normalize_identifier,
   now_timestamp, required_i64_field, required_string_field,
 };
+use anyhow::Context as _;
 use base64::Engine as _;
 use http::HeaderValue;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -170,50 +171,91 @@ impl Simulator {
     ))
   }
 
-  pub(in crate::simulator) fn tls_connector(
+  /// Own the TLS inputs so the engine can service commands during file I/O.
+  pub(super) fn websocket_connector(
     &self,
-  ) -> Result<Option<Connector>> {
-    let use_custom_tls = self.config.ca_cert_path.is_some()
-      || self.config.client_cert_path.is_some()
-      || self.config.client_key_path.is_some();
-    if !use_custom_tls {
-      return Ok(None);
+    url: &Url,
+  ) -> impl Future<Output = Result<Option<Connector>>> + use<> {
+    let files = (url.scheme() == "wss").then(|| {
+      (
+        self.config.ca_cert_path.clone(),
+        self.config.client_cert_path.clone(),
+        self.config.client_key_path.clone(),
+      )
+    });
+    let diagnostics = self.ui_tx.clone();
+    async move {
+      let Some((ca, cert, key)) = files else {
+        return Ok(Some(Connector::Plain));
+      };
+      if ca.is_none() && cert.is_none() && key.is_none() {
+        return Ok(None);
+      }
+      // Dropping the attempt also cancels preparation still waiting for a
+      // blocking worker. An OS file read already in progress can finish there.
+      let mut preparation = tokio::task::JoinSet::new();
+      preparation.spawn_blocking(move || {
+        let mut warning = None;
+        let result = Self::tls_connector(
+          ca.as_deref(),
+          cert.as_deref(),
+          key.as_deref(),
+          &mut warning,
+        );
+        (result, warning)
+      });
+      let (result, warning) = preparation
+        .join_next()
+        .await
+        .expect("one TLS preparation task")?;
+      if let Some(warning) = warning {
+        let _ = diagnostics.send(super::UiEvent::Log {
+          level: UiLogLevel::Warn,
+          message: crate::sensitive::sanitize_log_text(&warning),
+        });
+      }
+      result.map(Some)
     }
+  }
 
+  fn tls_connector(
+    ca: Option<&Path>,
+    client_cert: Option<&Path>,
+    client_key: Option<&Path>,
+    warning: &mut Option<String>,
+  ) -> Result<Connector> {
     let mut root_store = RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-    if let Some(path) = self.config.ca_cert_path.as_deref() {
-      let certs = load_certificates(path)?;
+    if let Some(path) = ca {
+      let certs = load_certificates(path)
+        .context("Could not load the configured CA certificate file.")?;
       let (added, ignored) = root_store.add_parsable_certificates(certs);
       if added == 0 {
         return Err(anyhow!(
-          "No usable CA certificates found in {}.",
-          path.display()
+          "The configured CA certificate file contains no usable certificates."
         ));
       }
       if ignored > 0 {
-        self.log(
-          UiLogLevel::Warn,
-          format!(
-            "Ignored {ignored} unparsable CA certificate(s) from {}.",
-            path.display()
-          ),
-        );
+        *warning = Some(format!(
+          "Ignored {ignored} unparsable CA certificate(s) from {}.",
+          path.display()
+        ));
       }
     }
 
     let builder = ClientConfig::builder().with_root_certificates(root_store);
-    let config = match (
-      self.config.client_cert_path.as_deref(),
-      self.config.client_key_path.as_deref(),
-    ) {
+    let config = match (client_cert, client_key) {
       (Some(cert_path), Some(key_path)) => builder
         .with_client_auth_cert(
-          load_certificates(cert_path)?,
-          load_private_key(key_path)?,
+          load_certificates(cert_path).context(
+            "Could not load the configured client certificate file.",
+          )?,
+          load_private_key(key_path).context(
+            "Could not load the configured client private key file.",
+          )?,
         )
-        .map_err(|error| anyhow!("Invalid client certificate/key: {error}"))?,
+        .context("Invalid client certificate or private key.")?,
       (None, None) => builder.with_no_client_auth(),
       _ => {
         return Err(anyhow!(
@@ -222,7 +264,7 @@ impl Simulator {
         ));
       }
     };
-    Ok(Some(Connector::Rustls(Arc::new(config))))
+    Ok(Connector::Rustls(Arc::new(config)))
   }
 
   pub(in crate::simulator) fn record_secure_connection_failure(

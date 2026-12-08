@@ -16,7 +16,6 @@ use tokio_tungstenite::tungstenite::handshake::client::Response;
 use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 use tokio_tungstenite::{
   MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
-  connect_async_with_config,
 };
 use url::Url;
 
@@ -946,7 +945,53 @@ impl Simulator {
     &mut self,
     cmd_rx: &mut UnboundedReceiver<SimulatorCommand>,
   ) -> Result<OfflineOutcome> {
-    let url = self.connection_url()?;
+    // TLS file preparation, handshake retries, and commands share one deadline.
+    let deadline = tokio::time::sleep(self.config.request_timeout);
+    tokio::pin!(deadline);
+    let result = 'handshake: loop {
+      let profile = self.security.security_profile;
+      let password = self.security.basic_auth_password.clone();
+      let attempt = self.connection_attempt()?;
+      tokio::pin!(attempt);
+      loop {
+        tokio::select! {
+          result = &mut attempt => break 'handshake result,
+          () = &mut deadline => {
+            return Err(anyhow!(
+                "WebSocket connection attempt timed out after {}s.",
+                self.config.request_timeout.as_secs_f64()
+            ));
+          }
+          command = cmd_rx.recv() => {
+            if let Some(outcome) = self.handle_connecting_command(command) {
+              return Ok(outcome);
+            }
+            if profile != self.security.security_profile
+              || password != self.security.basic_auth_password {
+              self.reset_boot_registration_state();
+              break;
+            }
+          }
+        }
+      }
+    };
+    let (stream, response) = result.inspect_err(|error| {
+      if let Some(error) =
+        error.downcast_ref::<tokio_tungstenite::tungstenite::Error>()
+      {
+        self.record_secure_connection_failure(error);
+      }
+    })?;
+    self
+      .finish_connection(stream, &response)
+      .map(OfflineOutcome::Connect)
+  }
+
+  /// Builds an attempt using the current credentials and transport settings.
+  fn connection_attempt(
+    &self,
+  ) -> Result<impl Future<Output = Result<(WsStream, Response)>> + use<>> {
+    let url = self.config.connection_url()?;
     self.validate_connection_security(&url)?;
     let mut request = url.as_str().into_client_request()?;
     request.headers_mut().insert(
@@ -965,47 +1010,18 @@ impl Simulator {
         self.config.protocol.subprotocol()
       ),
     );
-    let connector = self.tls_connector()?;
-    let ws_config = Some(websocket_config());
-    let connection_attempt = async move {
-      if connector.is_some() {
-        connect_async_tls_with_config(request, ws_config, false, connector)
-          .await
-      } else {
-        connect_async_with_config(request, ws_config, false).await
-      }
-    };
-    // Keep the attempt and its deadline alive across commands. Dropping the
-    // attempt on cancellation closes any partially established connection.
-    tokio::pin!(connection_attempt);
-    let deadline = tokio::time::sleep(self.config.request_timeout);
-    tokio::pin!(deadline);
-    let connection_result = loop {
-      tokio::select! {
-        result = &mut connection_attempt => break result,
-        () = &mut deadline => {
-          return Err(anyhow!(
-            "WebSocket connection attempt timed out after {}s.",
-            self.config.request_timeout.as_secs_f64()
-          ));
-        }
-        command = cmd_rx.recv() => {
-          if let Some(outcome) = self.handle_connecting_command(command) {
-            return Ok(outcome);
-          }
-        }
-      }
-    };
-    let (stream, response) = match connection_result {
-      Ok(connection) => connection,
-      Err(error) => {
-        self.record_secure_connection_failure(&error);
-        return Err(error.into());
-      }
-    };
-    self
-      .finish_connection(stream, &response)
-      .map(OfflineOutcome::Connect)
+    let connector = self.websocket_connector(&url);
+    Ok(async move {
+      Ok(
+        connect_async_tls_with_config(
+          request,
+          Some(websocket_config()),
+          false,
+          connector.await?,
+        )
+        .await?,
+      )
+    })
   }
 
   /// Handles input during connection setup without restarting its deadline.
