@@ -14,7 +14,7 @@ impl Simulator {
     let first_triggered = self.queue.len();
     match requested {
       TriggerMessage_V1_6::BootNotification => {
-        self.enqueue_triggered_boot_notification()?;
+        self.queue_boot_with_registration_state()?;
       }
       TriggerMessage_V1_6::DiagnosticsStatusNotification => {
         self.enqueue_diagnostics_status_notification(
@@ -47,7 +47,7 @@ impl Simulator {
     let first_triggered = self.queue.len();
     match requested {
       ExtendedTriggerMessage_V1_6::BootNotification => {
-        self.enqueue_triggered_boot_notification()?;
+        self.queue_boot_with_registration_state()?;
       }
       ExtendedTriggerMessage_V1_6::FirmwareStatusNotification => {
         self.enqueue_firmware_status_notification("Idle", None);
@@ -81,7 +81,7 @@ impl Simulator {
     let first_triggered = self.queue.len();
     match requested {
       TriggerMessage_V2_X::BootNotification => {
-        self.enqueue_triggered_boot_notification()?;
+        self.queue_boot_with_registration_state()?;
       }
       TriggerMessage_V2_X::FirmwareStatusNotification => {
         self.enqueue_firmware_status_notification("Idle", None);

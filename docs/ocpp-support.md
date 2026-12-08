@@ -466,7 +466,8 @@ sends `BootNotification` even when the boot payload is otherwise unchanged.
 A boot response must pass schema validation before registration, including in
 permissive mode. A failed exchange enters `Failed` and retries after a short
 backoff.
-Manual `boot` commands respect the retry interval.
+Manual `boot` commands respect the retry interval and require any outstanding
+boot to finish first.
 Trigger-message boot requests bypass the interval as allowed by OCPP.
 For OCPP 1.6, inbound CSMS calls are ignored without an OCPP response while
 boot registration is `Rejected` or `Failed`.

@@ -426,8 +426,9 @@ until either alias is explicitly set locally or by the CSMS.
 `--outbound-queue-limit` and profile `outbound-queue-limit` cap the number of
 outbound OCPP CALL messages waiting behind the active pending request.
 The default is `1000`.
-When the limit is reached, later outbound messages are dropped with a warning
+When the limit is reached, later ordinary messages are dropped with a warning
 until the CSMS responds and queue space becomes available.
+One extra slot allows a boot retry to unblock calls waiting for registration.
 Set the value to `0` to disable this cap for deliberate stress tests.
 
 `--security-event-limit` and profile `security-event-limit` cap retained
@@ -518,7 +519,7 @@ suspends the connector.
 
 If the terminal output grows noisy during stress tests, lower the message rate
 or increase the CSMS response speed.
-The simulator drops new outbound messages once `outbound-queue-limit` is
-reached.
+The simulator drops new ordinary outbound messages once the queue reaches
+`outbound-queue-limit`.
 Set `outbound-queue-limit = 0` for scripted tests that intentionally need an
 unbounded queue.

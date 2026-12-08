@@ -27,7 +27,7 @@ impl Simulator {
     payload: Value,
     context: PendingContext,
   ) -> bool {
-    if let Some(limit) = self.outbound_queue_limit_reached() {
+    if let Some(limit) = self.outbound_queue_limit_reached(action) {
       self.log_outbound_queue_limit_reached(action, limit);
       return false;
     }
@@ -56,7 +56,7 @@ impl Simulator {
     &mut self,
     action: &str,
   ) -> Result<()> {
-    if let Some(limit) = self.outbound_queue_limit_reached() {
+    if let Some(limit) = self.outbound_queue_limit_reached(action) {
       self.log_outbound_queue_limit_reached(action, limit);
       return Err(anyhow!(
         "Outbound OCPP queue limit {limit} reached; cannot queue {action} \
@@ -81,9 +81,17 @@ impl Simulator {
     ))
   }
 
-  fn outbound_queue_limit_reached(&self) -> Option<usize> {
+  fn outbound_queue_limit_reached(&self, action: &str) -> Option<usize> {
     let limit = self.config.outbound_queue_limit;
-    (limit != 0 && self.queue.len() >= limit).then_some(limit)
+    if limit == 0 || self.queue.len() < limit {
+      return None;
+    }
+    // Registration can gate every ordinary call in a full queue. One boot
+    // retry must still be able to run before those calls can drain.
+    let reserved = action == OutgoingAction::BootNotification.as_str()
+      && self.registration_needs_retry()
+      && !self.boot_request_pending_or_queued();
+    (!reserved).then_some(limit)
   }
 
   fn log_outbound_queue_limit_reached(&mut self, action: &str, limit: usize) {
@@ -100,16 +108,17 @@ impl Simulator {
   /// Enqueues a protocol-version-specific `BootNotification` request.
   pub(in crate::simulator) fn enqueue_boot_notification(
     &mut self,
-  ) -> Result<()> {
+  ) -> Result<bool> {
     let payload = self.boot_notification_payload()?;
-    if self.enqueue_call(
+    let queued = self.enqueue_call(
       OutgoingAction::BootNotification.as_str(),
       payload.clone(),
       PendingContext::Boot,
-    ) {
+    );
+    if queued {
       self.last_boot_notification_payload = Some(payload);
     }
-    Ok(())
+    Ok(queued)
   }
 
   pub(in crate::simulator) fn boot_notification_changed(&self) -> Result<bool> {

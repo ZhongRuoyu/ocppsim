@@ -501,14 +501,15 @@ impl Simulator {
   }
 
   fn enqueue_boot_with_registration_state(&mut self) -> Result<()> {
+    if self.boot_request_pending_or_queued() {
+      let message = "A BootNotification is already outstanding.";
+      self.log(UiLogLevel::Warn, message);
+      return Ok(());
+    }
     if let Some(remaining) = self.boot_retry_remaining() {
       self.log_boot_retry_wait(remaining);
       return Ok(());
     }
-    self.enqueue_boot_ignoring_retry_interval()
-  }
-
-  fn enqueue_boot_ignoring_retry_interval(&mut self) -> Result<()> {
     self.ensure_outbound_queue_capacity(
       OutgoingAction::BootNotification.as_str(),
     )?;
@@ -516,25 +517,20 @@ impl Simulator {
   }
 
   fn queue_boot_with_registration_state(&mut self) -> Result<()> {
-    self.enqueue_boot_notification()?;
-    self.boot_registration_status = BootRegistrationStatus::AwaitingResponse;
-    self.boot_retry_after = None;
+    if self.enqueue_boot_notification()? {
+      self.boot_registration_status = BootRegistrationStatus::AwaitingResponse;
+      self.boot_retry_after = None;
+    }
     Ok(())
   }
 
-  fn outbound_queue_has_capacity(&self) -> bool {
-    let limit = self.config.outbound_queue_limit;
-    limit == 0 || self.queue.len() < limit
-  }
-
-  pub(in crate::simulator) fn enqueue_triggered_boot_notification(
-    &mut self,
-  ) -> Result<()> {
-    if self.outbound_queue_has_capacity() {
-      self.queue_boot_with_registration_state()
-    } else {
-      self.enqueue_boot_notification()
-    }
+  fn registration_needs_retry(&self) -> bool {
+    matches!(
+      self.boot_registration_status,
+      BootRegistrationStatus::Pending
+        | BootRegistrationStatus::Rejected
+        | BootRegistrationStatus::Failed
+    )
   }
 
   fn boot_retry_remaining(&self) -> Option<Duration> {
@@ -567,14 +563,9 @@ impl Simulator {
 
   fn check_boot_retry(&mut self) {
     if !self.connected
+      || !self.registration_needs_retry()
       || self.boot_retry_remaining().is_some()
       || self.boot_request_pending_or_queued()
-      || !self.outbound_queue_has_capacity()
-      || matches!(
-        self.boot_registration_status,
-        BootRegistrationStatus::Accepted
-          | BootRegistrationStatus::AwaitingResponse
-      )
     {
       return;
     }

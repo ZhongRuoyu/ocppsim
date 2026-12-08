@@ -18,7 +18,9 @@ same event loop can coordinate cross-cutting workflows.
 
 When connected, the loop sends the next queued CALL only when there is no
 pending request.
-The outbound queue is capped by `outbound-queue-limit` unless that value is `0`.
+`outbound-queue-limit` caps ordinary queued calls unless the value is `0`.
+A registration awaiting a retry has one additional slot for the boot request
+so it can unblock the queue.
 The pending context records what response is expected and how to update local
 state when a CALLRESULT or CALLERROR arrives.
 Request timeouts clear stale pending state so later queued messages can move.

@@ -303,3 +303,17 @@ async fn registration_requires_a_valid_boot_response_in_both_modes() {
     }
   }
 }
+
+#[test]
+fn a_full_blocked_queue_admits_one_boot_retry() {
+  let mut station = simulator_for_tests();
+  station.connected = true;
+  station.config.outbound_queue_limit = 1;
+  station.boot_registration_status = BootRegistrationStatus::Pending;
+  station.enqueue_heartbeat();
+  station.check_boot_retry();
+  assert_eq!(station.queue.len(), 2);
+  station.enqueue_boot_with_registration_state().unwrap();
+  assert_eq!(station.queue.len(), 2);
+  assert_eq!(station.queue[1].action, "BootNotification");
+}
