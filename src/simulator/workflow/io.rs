@@ -149,7 +149,15 @@ impl Simulator {
     write: &mut impl WsMessageSink,
     message: Message,
   ) -> Result<()> {
-    tokio::time::timeout(self.config.request_timeout, write.send(message))
+    self.finish_ws_write(write.send(message)).await
+  }
+
+  /// Bounds a frame write or a flush of Tungstenite's queued close reply.
+  pub(in crate::simulator) async fn finish_ws_write(
+    &self,
+    write: impl Future<Output = Result<(), tokio_tungstenite::tungstenite::Error>>,
+  ) -> Result<()> {
+    tokio::time::timeout(self.config.request_timeout, write)
       .await
       .map_err(|_| {
         anyhow!(

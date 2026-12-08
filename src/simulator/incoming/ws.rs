@@ -1,5 +1,7 @@
 use std::collections::btree_map::Entry;
 
+use futures_util::SinkExt;
+
 use crate::ocpp::OcppMessageTypeId;
 
 use super::super::{
@@ -23,12 +25,12 @@ enum IncomingResponseSchemaValidation {
 }
 
 impl Simulator {
-  /// Handles one inbound WebSocket frame and routes it by WS frame type.
+  /// Handles an inbound WebSocket frame and returns true when the peer closes.
   pub(in crate::simulator) async fn handle_ws_message(
     &mut self,
     frame: Message,
     write: &mut impl WsMessageSink,
-  ) -> Result<()> {
+  ) -> Result<bool> {
     match frame {
       Message::Text(text) => {
         self.handle_ws_text(text.to_string(), write).await?;
@@ -38,14 +40,20 @@ impl Simulator {
           || "No reason".to_string(),
           |item| item.reason.to_string(),
         );
-        return Err(anyhow!("Connection closed by CSMS: {reason}"));
+        self.log(
+          UiLogLevel::Info,
+          format!("Connection closed by CSMS: {reason}"),
+        );
+        // Tungstenite queues the close reply when it reads the peer's frame.
+        self.finish_ws_write(write.flush()).await?;
+        return Ok(true);
       }
       Message::Ping(payload) => {
         self.send_ws_message(write, Message::Pong(payload)).await?;
       }
       Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => {}
     }
-    Ok(())
+    Ok(false)
   }
 
   /// Parses inbound OCPP text frames and dispatches protocol-level handlers.

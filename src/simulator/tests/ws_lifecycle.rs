@@ -2929,3 +2929,22 @@ async fn strict_start_rejects_an_unrepresentable_transaction_id() {
     .unwrap();
   assert!(station.connectors[&1].transaction.is_none());
 }
+
+#[tokio::test]
+async fn peer_close_flushes_the_websocket_reply() {
+  let (mut write, mut read, mut peer_write, mut peer_read) =
+    in_memory_ws_pair().await;
+  peer_write.send(Message::Close(None)).await.unwrap();
+  let mut station = simulator_for_tests();
+  let message = read.next().await.unwrap().unwrap();
+  assert!(
+    station
+      .handle_ws_message(message, &mut write)
+      .await
+      .unwrap()
+  );
+  assert!(matches!(
+    peer_read.next().await.unwrap().unwrap(),
+    Message::Close(_)
+  ));
+}

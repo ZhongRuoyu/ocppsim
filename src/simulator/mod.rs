@@ -241,17 +241,18 @@ async fn handle_connected_ws_message(
   outcome: &mut CommandOutcome,
 ) -> bool {
   match message {
-    Some(Ok(frame)) => {
-      if let Err(error) = simulator.handle_ws_message(frame, write).await {
+    Some(Ok(frame)) => match simulator.handle_ws_message(frame, write).await {
+      Ok(closed) => {
+        if !closed && simulator.security.pending_reconnect.is_some() {
+          *outcome = CommandOutcome::Reconnect;
+        }
+        closed
+      }
+      Err(error) => {
         simulator.log(UiLogLevel::Error, format!("Connection error: {error}"));
         true
-      } else if simulator.security.pending_reconnect.is_some() {
-        *outcome = CommandOutcome::Reconnect;
-        false
-      } else {
-        false
       }
-    }
+    },
     Some(Err(error)) => {
       simulator
         .log(UiLogLevel::Error, format!("WebSocket read error: {error}"));
