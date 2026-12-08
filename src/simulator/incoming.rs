@@ -20,7 +20,7 @@ macro_rules! dispatch_status {
       }
       Err(error) => {
         $self
-          .send_format_violation($write, $mid, &error.to_string())
+          .reject_invalid_request($write, $mid, &error.to_string())
           .await?;
       }
     }
@@ -39,7 +39,7 @@ macro_rules! dispatch_response {
       }
       Err(error) => {
         $self
-          .send_format_violation($write, $mid, &error.to_string())
+          .reject_invalid_request($write, $mid, &error.to_string())
           .await?;
       }
     }

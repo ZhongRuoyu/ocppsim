@@ -55,6 +55,18 @@ pub(super) fn resolve(
       &mut warnings,
     )?);
   }
+  values.extend(scope_values(
+    &overrides
+      .configs
+      .iter()
+      .map(|(key, value)| {
+        (key.as_str().to_string(), toml::Value::String(value.clone()))
+      })
+      .collect(),
+    &ConfigOverrides::default(),
+    "explicit settings",
+    &mut warnings,
+  )?);
   apply_native(&mut values, overrides, None, &mut warnings);
 
   let connectors =

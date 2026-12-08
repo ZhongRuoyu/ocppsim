@@ -1,5 +1,6 @@
 use serde_json::Value;
 
+use crate::ocpp::{BootReason, OcppVersion, StopReason};
 use crate::sensitive::{REDACTED_VALUE, redact_text_secrets};
 
 use super::{
@@ -174,4 +175,252 @@ fn is_token_field(key: &str, value: &Value) -> bool {
     normalize_identifier(key).as_str(),
     "additionalidtoken" | "groupidtoken" | "idtag" | "idtoken" | "parentidtag"
   ) && value.is_string()
+}
+
+/// Projects only typed assertion fields. Opaque vendor data, configuration
+/// writes, certificates, tokens, and free-form error details are omitted.
+pub(super) fn observed_payload(
+  protocol: OcppVersion,
+  action: &str,
+  payload: &Value,
+) -> Option<Value> {
+  // Bound work and retained memory independently of the WebSocket limit.
+  // Omit the whole projection on overflow so it cannot look complete.
+  let mut budget = 256;
+  if !payload.is_object() {
+    return None;
+  }
+  let mut projected =
+    project_object(protocol, payload, false, &mut budget).ok()?;
+  // Reason fields use different wire enums and paths across the three calls.
+  let reason = match (protocol, action) {
+    (OcppVersion::V1_6, "StopTransaction") => payload["reason"]
+      .as_str()
+      .and_then(StopReason::parse)
+      .and_then(StopReason::as_v1_6),
+    (OcppVersion::V2_0_1 | OcppVersion::V2_1, "BootNotification") => {
+      payload["reason"]
+        .as_str()
+        .and_then(BootReason::parse)
+        .map(BootReason::as_str)
+    }
+    (OcppVersion::V2_0_1 | OcppVersion::V2_1, "TransactionEvent") => payload
+      .pointer("/transactionInfo/stoppedReason")
+      .and_then(Value::as_str)
+      .and_then(StopReason::parse)
+      .and_then(|reason| reason.as_v2_x(protocol)),
+    _ => None,
+  };
+  if let Some(reason) = reason {
+    let field = if action == "TransactionEvent" {
+      &mut projected["transactionInfo"]["stoppedReason"]
+    } else {
+      &mut projected["reason"]
+    };
+    *field = reason.into();
+  }
+  Some(projected)
+}
+
+fn project_object(
+  protocol: OcppVersion,
+  value: &Value,
+  sampled: bool,
+  budget: &mut usize,
+) -> Result<Value, ()> {
+  let mut fields = serde_json::Map::new();
+  if let Some(object) = value.as_object() {
+    for (key, value) in object {
+      *budget = budget.checked_sub(1).ok_or(())?;
+      let projected = match key.as_str() {
+        "idTagInfo" | "idTokenInfo" | "transactionInfo" | "evse"
+        | "unitOfMeasure"
+          if value.is_object() =>
+        {
+          Some(project_object(protocol, value, false, budget)?)
+        }
+        "meterValue" | "sampledValue" if value.is_array() => {
+          let mut list = Vec::new();
+          for item in value.as_array().expect("checked array") {
+            *budget = budget.checked_sub(1).ok_or(())?;
+            if item.is_object() {
+              list.push(project_object(
+                protocol,
+                item,
+                key == "sampledValue",
+                budget,
+              )?);
+            }
+          }
+          Some(Value::Array(list))
+        }
+        "value" if !sampled => None,
+        _ => project_scalar(protocol, key, value),
+      };
+      if let Some(projected) = projected {
+        fields.insert(key.clone(), projected);
+      }
+    }
+  }
+  Ok(Value::Object(fields))
+}
+
+fn project_scalar(
+  protocol: OcppVersion,
+  key: &str,
+  value: &Value,
+) -> Option<Value> {
+  use crate::ocpp::{
+    ConnectorStatus, Measurand, MeterUnit, MeterValueLocation, ReadingContext,
+    ResponseStatus, TransactionTriggerReason,
+  };
+  let number = match key {
+    "connectorId" | "evseId" | "id" | "interval" | "seqNo"
+    | "remoteStartId" | "transactionId" | "meterStart" | "meterStop"
+    | "multiplier" | "value" => value.is_number(),
+    _ => false,
+  };
+  if number {
+    return Some(value.clone());
+  }
+  let text = value.as_str()?;
+  // All visible strings pass type-specific bounds or protocol value lists.
+  if text.len() > 80 {
+    return None;
+  }
+  let safe = match key {
+    "status" | "connectorStatus" | "chargingState" => {
+      ResponseStatus::parse(text).is_some()
+        || ConnectorStatus::parse(text).is_some()
+        || matches!(text, "EVConnected" | "Idle")
+    }
+    "eventType" => matches!(text, "Started" | "Updated" | "Ended"),
+    "measurand" => Measurand::parse(text).is_some(),
+    "context" => ReadingContext::parse(text).is_some(),
+    "unit" => {
+      MeterUnit::parse(text).is_some()
+        || (protocol != OcppVersion::V1_6
+          && !text.is_empty()
+          && Measurand::ALL.iter().any(|&measurand| {
+            crate::metering::default_unit(measurand) == text
+              && measurand.is_supported(protocol)
+          }))
+    }
+    "location" => MeterValueLocation::parse(text).is_some(),
+    "triggerReason" => TransactionTriggerReason::parse(text).is_some(),
+    "currentTime" | "timestamp" => {
+      chrono::DateTime::parse_from_rfc3339(text).is_ok()
+    }
+    "transactionId" => {
+      (protocol != OcppVersion::V1_6
+        && text.len() == uuid::fmt::Hyphenated::LENGTH
+        && uuid::Uuid::try_parse(text).is_ok_and(|id| {
+          id.get_version() == Some(uuid::Version::Random)
+            && id.get_variant() == uuid::Variant::RFC4122
+        }))
+        || text
+          .strip_prefix("tx-")
+          .is_some_and(|id| id.parse::<u64>().is_ok())
+    }
+    "value" => text.parse::<f64>().is_ok_and(f64::is_finite),
+    _ => false,
+  };
+  safe.then(|| value.clone())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn projected_reasons_use_the_wire_spelling_for_the_field() {
+    use OcppVersion::{V1_6, V2_0_1, V2_1};
+
+    for (protocol, action, reason, retained) in [
+      (V2_0_1, "BootNotification", "PowerUp", true),
+      (V2_0_1, "BootNotification", "EVDisconnected", false),
+      (V1_6, "StopTransaction", "EVDisconnected", true),
+      (V1_6, "StopTransaction", "ev-disconnected", false),
+      (V1_6, "StopTransaction", "EnergyLimitReached", false),
+      (V2_0_1, "TransactionEvent", "Local", true),
+      (V2_0_1, "TransactionEvent", "local", false),
+      (
+        V2_0_1,
+        "TransactionEvent",
+        "ReqEnergyTransferRejected",
+        false,
+      ),
+      (V2_1, "TransactionEvent", "ReqEnergyTransferRejected", true),
+    ] {
+      let (payload, path) = if action == "TransactionEvent" {
+        (
+          json!({"transactionInfo": {"stoppedReason": reason}}),
+          "/transactionInfo/stoppedReason",
+        )
+      } else {
+        (json!({"reason": reason}), "/reason")
+      };
+      let projected = observed_payload(protocol, action, &payload).unwrap();
+      assert_eq!(
+        projected.pointer(path).and_then(Value::as_str),
+        retained.then_some(reason),
+        "{protocol:?} {action} {reason}"
+      );
+    }
+  }
+
+  #[test]
+  fn observed_transaction_ids_keep_wire_formats_and_omit_free_text() {
+    let uuid = uuid::Uuid::new_v4();
+    assert!(
+      project_scalar(
+        OcppVersion::V1_6,
+        "transactionId",
+        &json!(uuid.to_string())
+      )
+      .is_none()
+    );
+    for (text, visible) in [
+      (uuid.to_string(), true),
+      ("tx-1".to_owned(), true),
+      (uuid.simple().to_string(), false),
+      (uuid::Uuid::nil().to_string(), false),
+      ("private transaction reference".to_owned(), false),
+    ] {
+      let value = json!(text);
+      assert_eq!(
+        project_scalar(OcppVersion::V2_1, "transactionId", &value),
+        visible.then_some(value)
+      );
+    }
+  }
+
+  #[test]
+  fn public_observations_keep_assertion_fields_and_withhold_secrets() {
+    let payload = json!({
+      "idTag": "token-secret",
+      "idToken": {"idToken": "nested-secret"},
+      "configurationKey": [{"key": "BasicAuthPassword", "value": "12345678"}],
+      "key": "AuthorizationKey", "value": "12345678901234567890123456789012",
+      "certificate": "-----BEGIN CERTIFICATE-----secret",
+      "location": "https://user:secret@example.com/file?token=secret",
+      "customData": {"vendorId": "anything", "value": 12345},
+      "data": {"value": 12345},
+      "status": "Accepted", "connectorId": 1,
+      "meterValue": [{"sampledValue": [{"value": "12000", "unit": "Wh"}]}],
+      "idTokenInfo": {"status": "Blocked", "idToken": "nested-secret"},
+    });
+    assert_eq!(
+      observed_payload(OcppVersion::V1_6, "MeterValues", &payload),
+      Some(json!({
+        "status": "Accepted", "connectorId": 1,
+        "meterValue": [{"sampledValue": [{"value": "12000", "unit": "Wh"}]}],
+        "idTokenInfo": {"status": "Blocked"},
+      }))
+    );
+    let oversized = json!({"meterValue": vec![json!({}); 300]});
+    assert!(
+      observed_payload(OcppVersion::V1_6, "MeterValues", &oversized).is_none()
+    );
+  }
 }

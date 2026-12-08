@@ -41,26 +41,74 @@ impl fmt::Display for MeterError {
 
 impl std::error::Error for MeterError {}
 
-/// Simulator retention policy for a stored reading, independent of wire format.
+/// How long the simulator retains a reading on its connector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MeterReadingLifetime {
-  /// Persists until changed or the connector is removed.
+  /// Persists across transactions, as with the imported energy register.
   Connector,
-  /// Belongs to the current transaction, or seeds the next one while idle.
+  /// Cleared when a transaction ends or its start is rolled back.
+  /// A value set while idle can seed the next transaction.
+  /// The OCPP 2.1 cable-loss counter resets to zero at the start if set.
   Transaction,
 }
 
-/// One locally stored measurement, independent of OCPP payload encoding.
+/// A measured value in the simulator's canonical unit for its [`Measurand`].
+///
+/// Pass a reading to [`MeterUpdate::Set`] or inspect readings in
+/// [`Connector::readings`](crate::Connector::readings). The simulator chooses
+/// the unit and measurement location.
+/// For example, state of charge uses percent at the EV and imported energy
+/// uses watt-hours.
+///
+/// ```
+/// use ocppsim::{MeterReading, MeterReadingLifetime, MeterValueLocation};
+///
+/// let energy = MeterReading::energy(12_000);
+/// assert_eq!(energy.unit(), "Wh");
+/// assert_eq!(energy.lifetime(), MeterReadingLifetime::Connector);
+///
+/// let soc = MeterReading::soc(72.5)?;
+/// assert_eq!(soc.location(), Some(MeterValueLocation::Ev));
+/// assert_eq!(soc.lifetime(), MeterReadingLifetime::Transaction);
+/// # Ok::<(), ocppsim::MeterError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct MeterReading {
-  pub measurand: Measurand,
-  pub value: Number,
-  pub unit: String,
-  pub location: Option<MeterValueLocation>,
+  pub(crate) measurand: Measurand,
+  pub(crate) value: Number,
+  pub(crate) unit: String,
+  pub(crate) location: Option<MeterValueLocation>,
 }
 
 impl MeterReading {
-  /// Returns the retention policy shared by all commands for this measurand.
+  /// Returns the OCPP measurand represented by this reading.
+  #[must_use]
+  pub fn measurand(&self) -> Measurand {
+    self.measurand
+  }
+
+  /// Returns the measured value, retaining integer precision.
+  #[must_use]
+  pub fn value(&self) -> &Number {
+    &self.value
+  }
+
+  /// Returns the canonical unit, such as `Wh`, `W`, `A`, or `Percent`.
+  /// A dimensionless ratio or display flag has the empty unit string.
+  #[must_use]
+  pub fn unit(&self) -> &str {
+    &self.unit
+  }
+
+  /// Returns the measurement location, or `None` when the location is omitted.
+  #[must_use]
+  pub fn location(&self) -> Option<MeterValueLocation> {
+    self.location
+  }
+
+  /// Returns the retention policy for this measurand.
+  #[must_use]
   pub fn lifetime(&self) -> MeterReadingLifetime {
     match self.measurand {
       Measurand::EnergyActiveExportRegister
@@ -144,7 +192,10 @@ impl MeterReading {
     Ok(reading)
   }
 
-  /// Builds an energy register reading without losing integer precision.
+  /// Builds a reading for [`Measurand::EnergyActiveImportRegister`] in whole
+  /// watt-hours.
+  /// Each connector starts with this register at zero.
+  #[must_use]
   pub fn energy(value_wh: i64) -> Self {
     Self {
       measurand: Measurand::EnergyActiveImportRegister,
@@ -207,11 +258,18 @@ impl MeterReading {
 
 /// A signed amount to add to a reading in its stored unit.
 ///
-/// Integer deltas are wider than JSON numbers so negating any supported
-/// unsigned reading remains exact.
+/// Use an integer delta for a whole-Wh energy register.
+/// Use a floating-point delta for a fractional change such as half a
+/// percentage point of charge.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum MeterDelta {
+  /// Adds or subtracts a whole number of units using exact integer arithmetic
+  /// when the stored value is also an integer.
   Integer(i128),
+  /// Adds or subtracts a floating-point amount.
+  /// Applying the delta requires a finite value and a result representable
+  /// for the measurand.
   Float(f64),
 }
 
@@ -284,9 +342,18 @@ impl From<u64> for MeterDelta {
 }
 
 /// An absolute reading or a signed adjustment in the stored reading's unit.
+///
+/// Use [`crate::SimulatorHandle::update_meter`] to apply the change locally.
+/// Use [`crate::SimulatorHandle::send_meter_with_update`] to also report the
+/// new value to the CSMS.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum MeterUpdate {
+  /// Insert or replace the reading for its measurand.
   Set(MeterReading),
+  /// Add the delta to the current reading for the given measurand.
+  /// An unset reading, a display flag, or an invalid result fails the update
+  /// and leaves the stored value alone.
   Adjust(Measurand, MeterDelta),
 }
 
@@ -395,7 +462,7 @@ impl MeterReadings {
 }
 
 /// Canonical input units; OCPP also permits scaled alternatives on the wire.
-fn default_unit(measurand: Measurand) -> &'static str {
+pub(crate) fn default_unit(measurand: Measurand) -> &'static str {
   match measurand {
     Measurand::CurrentExport
     | Measurand::CurrentExportOffered

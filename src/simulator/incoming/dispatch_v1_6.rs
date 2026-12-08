@@ -1,7 +1,7 @@
 use super::super::payloads::{ListVersionV1_6Response, to_value};
 use super::super::{
-  ExtendedTriggerMessage_V1_6, IncomingAction_V1_6, OcppErrorCode,
-  ResponseStatus, Result, Simulator, TriggerMessage_V1_6, UiLogLevel, Value,
+  Engine, ExtendedTriggerMessage_V1_6, IncomingAction_V1_6, LogLevel,
+  OcppErrorCode, ResponseStatus, Result, TriggerMessage_V1_6, Value,
   WsMessageSink, json,
 };
 use super::request::{
@@ -9,7 +9,7 @@ use super::request::{
   TriggerMessageRequestV1_6,
 };
 
-impl Simulator {
+impl Engine {
   /// Dispatches an inbound OCPP 1.6 CALL action and sends its response.
   pub(in crate::simulator) async fn handle_incoming_call_v1_6(
     &mut self,
@@ -246,7 +246,7 @@ impl Simulator {
       Ok(status) => status,
       Err(error) => {
         return self
-          .send_format_violation(write, message_id, &error.to_string())
+          .reject_invalid_request(write, message_id, &error.to_string())
           .await;
       }
     };
@@ -269,7 +269,7 @@ impl Simulator {
       Ok(value) => value,
       Err(error) => {
         return self
-          .send_format_violation(write, message_id, &error.to_string())
+          .reject_invalid_request(write, message_id, &error.to_string())
           .await;
       }
     };
@@ -297,7 +297,7 @@ impl Simulator {
       Self::validate_remote_start_charging_profile(charging_profile.as_ref())
     {
       self.log(
-        UiLogLevel::Warn,
+        LogLevel::Warn,
         format!(
           "RemoteStartTransaction charging profile rejected on connector \
           {connector}: {error}"
@@ -344,7 +344,7 @@ impl Simulator {
       Ok(value) => value,
       Err(error) => {
         return self
-          .send_format_violation(write, message_id, &error.to_string())
+          .reject_invalid_request(write, message_id, &error.to_string())
           .await;
       }
     };
@@ -374,7 +374,7 @@ impl Simulator {
       Ok(value) => value,
       Err(error) => {
         return self
-          .send_format_violation(write, message_id, &error.to_string())
+          .reject_invalid_request(write, message_id, &error.to_string())
           .await;
       }
     };
@@ -404,7 +404,7 @@ impl Simulator {
       Ok(value) => value,
       Err(error) => {
         return self
-          .send_format_violation(write, message_id, &error.to_string())
+          .reject_invalid_request(write, message_id, &error.to_string())
           .await;
       }
     };
@@ -434,7 +434,7 @@ impl Simulator {
     let (code, description) =
       if IncomingAction_V1_6::is_known_unsupported(action) {
         self.log(
-          UiLogLevel::Warn,
+          LogLevel::Warn,
           format!(
             "Action `{action}` is known for OCPP 1.6 but is not supported."
           ),
@@ -445,7 +445,7 @@ impl Simulator {
         )
       } else {
         self.log(
-          UiLogLevel::Warn,
+          LogLevel::Warn,
           format!("Action `{action}` is not implemented."),
         );
         (

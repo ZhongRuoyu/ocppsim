@@ -2,12 +2,13 @@ use crate::metering::{MeterReading, MeterUpdate};
 use crate::ocpp::Measurand;
 
 use super::super::{
-  OcppVersion, Result, Simulator, TransactionEventRequest,
-  TransactionTriggerReason, TxEventType, UiLogLevel, anyhow,
+  Engine, LogLevel, OcppVersion, Result, TransactionEventRequest,
+  TransactionTriggerReason, TxEventType, anyhow,
 };
 
-impl Simulator {
+impl Engine {
   /// Displays one measurand for selected connectors without sending.
+  #[cfg(any(feature = "terminal", test))]
   pub(in crate::simulator) fn show_meter_value(
     &self,
     connector: Option<u16>,
@@ -35,6 +36,7 @@ impl Simulator {
   }
 
   /// Shows set readings, optionally selecting a connector or measurand.
+  #[cfg(any(feature = "terminal", test))]
   pub(in crate::simulator) fn show_measurands(
     &self,
     connector: Option<u16>,
@@ -68,6 +70,7 @@ impl Simulator {
     Ok(())
   }
 
+  #[cfg(any(feature = "terminal", test))]
   fn log_meter_reading(
     &self,
     connector: u16,
@@ -79,7 +82,7 @@ impl Simulator {
       |reading| format!("{}{}", reading.value, reading.unit),
     );
     self.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       format!("Connector {connector} {label}={value}"),
     );
   }
@@ -121,12 +124,9 @@ impl Simulator {
       reading.value,
       reading.unit,
     );
-    self
-      .connector_mut(connector)?
-      .meter_values
-      .set(reading)
-      .map_err(anyhow::Error::msg)?;
-    self.log(UiLogLevel::Info, message);
+    self.connector_mut(connector)?.meter_values.set(reading)?;
+    self.mark_operation_applied();
+    self.log(LogLevel::Info, message);
     Ok(())
   }
 
@@ -157,8 +157,12 @@ impl Simulator {
     is_connected: bool,
   ) -> Result<()> {
     if !is_connected {
+      self.reject_operation(
+        crate::ErrorKind::Unavailable,
+        "The simulator is disconnected.",
+      );
       self.log(
-        UiLogLevel::Warn,
+        LogLevel::Warn,
         "Not connected. Connect first to send MeterValues.",
       );
       return Ok(());
@@ -201,11 +205,17 @@ impl Simulator {
 
   fn ensure_measurand_supported(&self, measurand: Measurand) -> Result<()> {
     if !measurand.is_supported(self.config.protocol) {
-      return Err(anyhow!(
-        "{} is not supported by OCPP {}.",
-        measurand.as_str(),
-        self.config.protocol.label(),
-      ));
+      return Err(
+        crate::OperationError::new(
+          crate::ErrorKind::Unsupported,
+          format!(
+            "{} is not supported by OCPP {}.",
+            measurand.as_str(),
+            self.config.protocol.label()
+          ),
+        )
+        .into(),
+      );
     }
     Ok(())
   }

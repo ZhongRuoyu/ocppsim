@@ -2,14 +2,14 @@ use super::super::payloads::{
   StartTransactionV1_6Request, StopTransactionV1_6Request, to_value,
 };
 use super::super::{
-  ConnectorStatus, IdTokenType, OcppVersion, OutgoingAction, PendingContext,
-  QueuedCall, REDACTED_SENSITIVE_VALUE, Result, Simulator, StopReason,
+  ConnectorStatus, Engine, IdTokenType, LogLevel, OcppVersion, OutgoingAction,
+  PendingContext, QueuedCall, REDACTED_SENSITIVE_VALUE, Result, StopReason,
   TransactionEventRequest, TransactionState, TransactionTriggerReason,
-  TxEventType, UiLogLevel, anyhow, map_stop_reason_v1_6, map_stop_reason_v2_x,
+  TxEventType, anyhow, map_stop_reason_v1_6, map_stop_reason_v2_x,
   now_timestamp, validate_outbound_id_token,
 };
 
-impl Simulator {
+impl Engine {
   /// Starts a local transaction and enqueues protocol-specific start messages.
   pub(in crate::simulator) fn start_transaction(
     &mut self,
@@ -77,7 +77,7 @@ impl Simulator {
     connector_state.status = status;
 
     self.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       format!(
         "Transaction started locally on connector {connector} with \
         idToken {REDACTED_SENSITIVE_VALUE}"
@@ -87,7 +87,7 @@ impl Simulator {
 
     if !is_connected {
       self.log(
-        UiLogLevel::Warn,
+        LogLevel::Warn,
         "Not connected. Transaction state updated locally only.",
       );
       return Ok(());
@@ -199,7 +199,7 @@ impl Simulator {
   ) -> Result<()> {
     self.complete_transaction_stop(connector, local_tx_id)?;
     self.log_transaction_stopped(connector);
-    self.log(UiLogLevel::Warn, "Transaction stop is local only.");
+    self.log(LogLevel::Warn, "Transaction stop is local only.");
     self.emit_runtime_state();
     Ok(())
   }
@@ -391,7 +391,7 @@ impl Simulator {
 
   fn log_transaction_stopped(&mut self, connector: u16) {
     self.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       format!("Transaction stopped locally on connector {connector}"),
     );
   }
@@ -410,10 +410,16 @@ impl Simulator {
          Faulted, Occupied."
       )
     })?;
+    if is_connected {
+      self.ensure_operation_capacity(
+        OutgoingAction::StatusNotification.as_str(),
+      )?;
+    }
     let connector_state = self.connector_mut(connector)?;
     connector_state.status = status;
+    self.mark_operation_applied();
     self.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       format!("Connector {} status set to {}", connector, status.display()),
     );
     if is_connected {

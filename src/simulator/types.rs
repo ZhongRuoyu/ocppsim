@@ -1,15 +1,17 @@
+use crate::simulator::operation::{OperationId, PendingOperation, Submission};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
-use crate::args::ResolvedCliArgs;
-use crate::metering::{MeterReading, MeterReadings, MeterUpdate};
+use crate::config::ResolvedConfig;
+use crate::metering::{MeterReadings, MeterUpdate};
 use crate::ocpp::{
   ConfigurationKey, ConnectorStatus as OcppConnectorStatus, Measurand,
   OcppVersion, SecurityEventType, StopReason, TransactionTriggerReason,
@@ -17,7 +19,7 @@ use crate::ocpp::{
 };
 
 #[derive(Debug, Clone)]
-pub struct SimulatorConfig {
+pub(super) struct SimulatorConfig {
   pub ocpp_configs: BTreeMap<ConfigurationKey, String>,
   pub config_warnings: Vec<String>,
   pub profile: Option<String>,
@@ -56,19 +58,22 @@ impl SimulatorConfig {
     connection_url(ws_url, cp_id, self.append_cp_id)
   }
 
-  /// Converts resolved arguments and validates OCPP values before applying them.
-  pub fn from_resolved(args: &ResolvedCliArgs) -> Result<Self> {
+  /// Converts shared resolved configuration into validated engine settings.
+  pub(super) fn from_configuration(
+    args: ResolvedConfig,
+    profile: Option<String>,
+  ) -> Result<Self> {
     let config = Self {
-      ocpp_configs: args.ocpp_configs.clone(),
-      config_warnings: args.config_warnings.clone(),
-      profile: args.profile.clone(),
-      ws_url: args.ws_url.clone(),
-      cp_id: args.cp_id.clone(),
+      ocpp_configs: args.ocpp_configs,
+      config_warnings: args.config_warnings,
+      profile,
+      ws_url: args.ws_url,
+      cp_id: args.cp_id,
       protocol: args.protocol,
       connectors: args.connectors,
-      vendor: args.vendor.clone(),
-      model: args.model.clone(),
-      firmware: args.firmware.clone(),
+      vendor: args.vendor,
+      model: args.model,
+      firmware: args.firmware,
       append_cp_id: args.append_cp_id,
       trace_frames: args.trace_frames,
       strict: args.strict,
@@ -77,26 +82,23 @@ impl SimulatorConfig {
       outbound_queue_limit: args.outbound_queue_limit,
       security_event_limit: args.security_event_limit,
       security_profile: args.security_profile,
-      basic_auth_password: args.basic_auth_password.clone(),
-      ca_cert_path: args.ca_cert_path.clone(),
-      client_cert_path: args.client_cert_path.clone(),
-      client_key_path: args.client_key_path.clone(),
+      basic_auth_password: args.basic_auth_password,
+      ca_cert_path: args.ca_cert_path,
+      client_cert_path: args.client_cert_path,
+      client_key_path: args.client_key_path,
     };
-    super::support::validate_profile_configuration(&config).map_err(
-      |error| {
-        let path = args.config_path.as_deref().map_or_else(
-          || "configuration".to_string(),
-          |path| path.display().to_string(),
-        );
-        anyhow::anyhow!("Invalid OCPP configs in {path}: {error}")
-      },
-    )?;
+    super::support::validate_profile_configuration(&config)?;
     Ok(config)
+  }
+
+  /// Checks a configured target and TLS prerequisites without reading files.
+  pub(super) fn validate_connection(&self) -> Result<()> {
+    super::security::validate_configured_connection(self)
   }
 }
 
 #[derive(Debug, Clone)]
-pub struct SimulatorConnectionConfig {
+pub(super) struct SimulatorConnectionConfig {
   pub ocpp_configs: BTreeMap<ConfigurationKey, String>,
   pub config_warnings: Vec<String>,
   pub profile: Option<String>,
@@ -121,17 +123,6 @@ pub struct SimulatorConnectionConfig {
   pub client_key_path: Option<PathBuf>,
 }
 
-fn connection_url(ws_url: &str, cp_id: &str, append: bool) -> Result<url::Url> {
-  let mut url = url::Url::parse(ws_url)?;
-  if append {
-    let mut segments = url
-      .path_segments_mut()
-      .map_err(|()| anyhow!("WebSocket URL cannot be a base URL."))?;
-    segments.pop_if_empty().push(cp_id);
-  }
-  Ok(url)
-}
-
 impl SimulatorConnectionConfig {
   /// Checks the wire identity under which a transaction can continue.
   pub(super) fn same_transaction_target(
@@ -146,45 +137,71 @@ impl SimulatorConnectionConfig {
       })
   }
 
-  /// Converts resolved arguments into a connection target.
-  ///
-  /// Rejects invalid OCPP values before a profile can change runtime state.
-  /// Returns `Ok(None)` when a WebSocket URL or charge point ID is absent.
-  pub fn from_resolved(args: &ResolvedCliArgs) -> Result<Option<Self>> {
-    SimulatorConfig::from_resolved(args)?;
-    let (Some(ws_url), Some(cp_id)) = (args.ws_url.clone(), args.cp_id.clone())
-    else {
-      return Ok(None);
+  /// Extracts a connection profile when both target fields are set.
+  pub(super) fn from_config(config: SimulatorConfig) -> Option<Self> {
+    let (Some(ws_url), Some(cp_id)) = (config.ws_url, config.cp_id) else {
+      return None;
     };
-    Ok(Some(Self {
-      ocpp_configs: args.ocpp_configs.clone(),
-      config_warnings: args.config_warnings.clone(),
-      profile: args.profile.clone(),
+    Some(Self {
+      ocpp_configs: config.ocpp_configs,
+      config_warnings: config.config_warnings,
+      profile: config.profile,
       ws_url,
       cp_id,
-      append_cp_id: args.append_cp_id,
-      connectors: args.connectors,
-      protocol: args.protocol,
-      vendor: args.vendor.clone(),
-      model: args.model.clone(),
-      firmware: args.firmware.clone(),
-      trace_frames: args.trace_frames,
-      strict: args.strict,
-      request_timeout: Duration::from_secs(args.request_timeout_seconds.max(5)),
-      heartbeat_seconds: args.heartbeat_seconds,
-      outbound_queue_limit: args.outbound_queue_limit,
-      security_event_limit: args.security_event_limit,
-      security_profile: args.security_profile,
-      basic_auth_password: args.basic_auth_password.clone(),
-      ca_cert_path: args.ca_cert_path.clone(),
-      client_cert_path: args.client_cert_path.clone(),
-      client_key_path: args.client_key_path.clone(),
-    }))
+      append_cp_id: config.append_cp_id,
+      connectors: config.connectors,
+      protocol: config.protocol,
+      vendor: config.vendor,
+      model: config.model,
+      firmware: config.firmware,
+      trace_frames: config.trace_frames,
+      strict: config.strict,
+      request_timeout: config.request_timeout,
+      heartbeat_seconds: config.heartbeat_seconds,
+      outbound_queue_limit: config.outbound_queue_limit,
+      security_event_limit: config.security_event_limit,
+      security_profile: config.security_profile,
+      basic_auth_password: config.basic_auth_password,
+      ca_cert_path: config.ca_cert_path,
+      client_cert_path: config.client_cert_path,
+      client_key_path: config.client_key_path,
+    })
+  }
+}
+
+fn connection_url(ws_url: &str, cp_id: &str, append: bool) -> Result<url::Url> {
+  let mut url = url::Url::parse(ws_url)?;
+  if append {
+    let mut segments = url
+      .path_segments_mut()
+      .map_err(|()| anyhow!("WebSocket URL cannot be a base URL."))?;
+    segments.pop_if_empty().push(cp_id);
+  }
+  Ok(url)
+}
+
+/// Ordered diagnostics emitted at the engine's existing reporting milestones.
+// Only the terminal and the engine tests read these diagnostic payloads.
+#[cfg_attr(not(feature = "terminal"), expect(dead_code))]
+#[derive(Debug, Clone)]
+pub(crate) enum Diagnostic {
+  Log { level: LogLevel, message: String },
+  RuntimeState(WorkState),
+  Snapshot(std::sync::Arc<super::events::Snapshot>),
+}
+
+impl Diagnostic {
+  /// Applies the same redaction to engine and transport diagnostics.
+  pub(super) fn log(level: LogLevel, message: &str) -> Self {
+    Self::Log {
+      level,
+      message: crate::sensitive::sanitize_log_text(message),
+    }
   }
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum UiLogLevel {
+pub(crate) enum LogLevel {
   Info,
   Warn,
   Error,
@@ -192,72 +209,27 @@ pub enum UiLogLevel {
   Rx,
 }
 
-impl UiLogLevel {
-  /// Returns a short log-level label used in text output.
-  pub fn label(self) -> &'static str {
-    match self {
-      Self::Info => "INFO",
-      Self::Warn => "WARN",
-      Self::Error => "ERROR",
-      Self::Tx => "TX",
-      Self::Rx => "RX",
-    }
-  }
-}
-
+/// Work relevant to a status display, without cloning connector readings.
+// Headless instances use the shared engine with a closed diagnostic receiver.
+#[cfg_attr(not(feature = "terminal"), expect(dead_code))]
 #[derive(Debug, Clone)]
-pub enum UiEvent {
-  Log { level: UiLogLevel, message: String },
-  RuntimeState(SimulatorRuntimeState),
-  Snapshot(SimulatorSnapshot),
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SimulatorRuntimeState {
+pub(crate) struct WorkState {
   pub connected: bool,
   pub queue_depth: usize,
-  pub pending_action: Option<String>,
+  pub pending: Option<super::events::PendingRequest>,
   pub active_transactions: usize,
   pub pending_reconnect: bool,
 }
 
+/// Charge-point actions shared by the terminal and embedded callers.
+/// The engine validates status and configuration arguments in queue order.
 #[derive(Debug, Clone)]
-pub struct SimulatorSnapshot {
-  pub configuration: Vec<ConfigurationSnapshot>,
-  pub profile: Option<String>,
-  pub cp_id: Option<String>,
-  pub protocol: OcppVersion,
-  pub connection_url: String,
-  pub connected: bool,
-  pub heartbeat_seconds: Option<u64>,
-  pub queue_depth: usize,
-  pub pending_action: Option<String>,
-  pub connectors: Vec<ConnectorSnapshot>,
-}
-
-/// Configuration metadata for completion without exposing stored values.
-#[derive(Debug, Clone, Copy)]
-pub struct ConfigurationSnapshot {
-  pub key: ConfigurationKey,
-  pub read_only: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct ConnectorSnapshot {
-  pub id: u16,
-  pub status: String,
-  pub meter_wh: i64,
-  pub meter_values: Vec<MeterReading>,
-  pub transaction: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub enum SimulatorCommand {
-  Connect {
-    config: Option<Box<SimulatorConnectionConfig>>,
-  },
+pub(crate) enum Command {
+  Connect(Option<ConnectionTarget>),
   Disconnect,
+  #[cfg(any(feature = "terminal", test))]
   Status,
+  #[cfg(any(feature = "terminal", test))]
   GetConfiguration {
     key: Option<String>,
   },
@@ -272,20 +244,25 @@ pub enum SimulatorCommand {
   DataTransfer {
     vendor_id: String,
     message_id: Option<String>,
-    data: Option<String>,
+    data: Option<Value>,
   },
   StartTransaction {
     connector: u16,
     id_token: String,
+    require_online: bool,
   },
   StopTransaction {
     connector: u16,
-    reason: Option<String>,
+    expected_local_id: Option<u64>,
+    reason: Option<StopReason>,
+    require_online: bool,
   },
+  #[cfg(any(feature = "terminal", test))]
   GetMeasurands {
     connector: Option<u16>,
     measurand: Option<Measurand>,
   },
+  #[cfg(any(feature = "terminal", test))]
   GetMeterValue {
     connector: Option<u16>,
     measurand: Measurand,
@@ -308,8 +285,44 @@ pub enum SimulatorCommand {
     connector: u16,
     status: String,
   },
+}
+
+/// A connection profile carried by a command without exposing engine settings.
+#[derive(Debug, Clone)]
+pub(crate) struct ConnectionTarget(Box<SimulatorConnectionConfig>);
+
+impl TryFrom<super::SimulatorSettings> for ConnectionTarget {
+  type Error = super::OperationError;
+
+  fn try_from(settings: super::SimulatorSettings) -> Result<Self, Self::Error> {
+    let config = settings.connection_config().ok_or_else(|| {
+      super::OperationError::new(
+        super::ErrorKind::InvalidInput,
+        "Missing connection target.",
+      )
+    })?;
+    Ok(Self(Box::new(config)))
+  }
+}
+
+impl From<ConnectionTarget> for SimulatorConnectionConfig {
+  fn from(target: ConnectionTarget) -> Self {
+    *target.0
+  }
+}
+
+/// Private queue messages keep receipts and runtime controls inside the engine.
+#[derive(Debug)]
+pub(super) enum EngineMessage {
+  Command(Command, Option<Submission>),
   HeartbeatTick,
   Shutdown,
+}
+
+impl From<Command> for EngineMessage {
+  fn from(command: Command) -> Self {
+    Self::Command(command, None)
+  }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,17 +342,21 @@ pub(in crate::simulator) enum ConnectorStatus {
 impl ConnectorStatus {
   /// Returns the canonical internal display name for the connector status.
   pub(in crate::simulator) fn display(self) -> &'static str {
+    self.as_status().as_str()
+  }
+
+  pub(in crate::simulator) fn as_status(self) -> OcppConnectorStatus {
     match self {
-      Self::Available => "Available",
-      Self::Preparing => "Preparing",
-      Self::Charging => "Charging",
-      Self::SuspendedEvse => "SuspendedEVSE",
-      Self::SuspendedEv => "SuspendedEV",
-      Self::Finishing => "Finishing",
-      Self::Reserved => "Reserved",
-      Self::Unavailable => "Unavailable",
-      Self::Faulted => "Faulted",
-      Self::Occupied => "Occupied",
+      Self::Available => OcppConnectorStatus::Available,
+      Self::Preparing => OcppConnectorStatus::Preparing,
+      Self::Charging => OcppConnectorStatus::Charging,
+      Self::SuspendedEvse => OcppConnectorStatus::SuspendedEvse,
+      Self::SuspendedEv => OcppConnectorStatus::SuspendedEv,
+      Self::Finishing => OcppConnectorStatus::Finishing,
+      Self::Reserved => OcppConnectorStatus::Reserved,
+      Self::Unavailable => OcppConnectorStatus::Unavailable,
+      Self::Faulted => OcppConnectorStatus::Faulted,
+      Self::Occupied => OcppConnectorStatus::Occupied,
     }
   }
 
@@ -423,6 +440,9 @@ pub(in crate::simulator) struct TransactionState {
 
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct QueuedCall {
+  // Follow-up calls retain their origin without retaining the receipt.
+  pub(in crate::simulator) operation_id: Option<OperationId>,
+  pub(in crate::simulator) operation: Option<PendingOperation>,
   pub(in crate::simulator) action: String,
   pub(in crate::simulator) payload: Value,
   pub(in crate::simulator) context: PendingContext,
@@ -434,6 +454,15 @@ pub(in crate::simulator) struct PendingCall {
   pub(in crate::simulator) message_id: String,
   pub(in crate::simulator) sent_at: Instant,
   pub(in crate::simulator) call: QueuedCall,
+}
+
+impl PendingCall {
+  /// An automatic boot reports its outcome through registration state even
+  /// when no caller is waiting on a receipt.
+  pub(in crate::simulator) fn has_observable_outcome(&self) -> bool {
+    self.call.operation.is_some()
+      || matches!(self.call.context, PendingContext::Boot)
+  }
 }
 
 #[derive(Debug, Clone)]
@@ -484,12 +513,25 @@ pub(in crate::simulator) enum PendingContext {
   },
 }
 
+/// Boot registration state for the configured target.
+///
+/// After connecting, observe [`crate::EventKind::RegistrationChanged`] or
+/// inspect [`crate::Snapshot::registration`] before issuing commands that
+/// require registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::simulator) enum BootRegistrationStatus {
+#[non_exhaustive]
+pub enum BootRegistrationStatus {
+  /// The central system accepted registration and permits normal OCPP traffic.
   Accepted,
+  /// A boot request was queued and its outcome is pending.
   AwaitingResponse,
+  /// The central system deferred registration.
   Pending,
+  /// The central system explicitly rejected registration.
   Rejected,
+  /// The boot exchange timed out, returned a protocol error, or yielded no
+  /// usable registration decision.
+  /// The simulator schedules a retry.
   Failed,
 }
 
@@ -639,12 +681,14 @@ impl Drop for HeartbeatTask {
 
 /// Identifies the source of a configuration entry's current value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::simulator) enum ConfigurationOrigin {
+#[non_exhaustive]
+pub enum ConfigurationOrigin {
   /// A built-in simulator default.
   Default,
-  /// A value from local simulator settings or an interactive configuration write.
+  /// A native simulator setting, derived value, or local configuration write.
   Local,
-  /// An explicit value from a global or charge-point TOML configs table.
+  /// A value from a TOML `configs` table or
+  /// [`crate::SimulatorSettingsBuilder::configuration`].
   Profile,
   /// A value supplied by the CSMS, including a boot response interval.
   Csms,
@@ -669,12 +713,17 @@ pub(in crate::simulator) struct ConfigurationEntry {
   pub(in crate::simulator) origin: ConfigurationOrigin,
 }
 
-pub(in crate::simulator) struct Simulator {
-  pub(super) interrupt_write: Option<tokio::sync::watch::Receiver<u64>>,
-  pub(super) handled_disconnects: u64,
+/// Mutable protocol state confined to one simulator task.
+pub(in crate::simulator) struct Engine {
+  pub(in crate::simulator) dispatch: Option<super::workflow::Dispatch>,
+  pub(in crate::simulator) response_origin: Option<OperationId>,
+  pub(super) interrupt_write:
+    Option<tokio::sync::watch::Receiver<Option<OperationId>>>,
+  // A write can observe the disconnect before its command reaches the engine.
+  pub(super) disconnect_interrupted_write: bool,
   pub(in crate::simulator) config: SimulatorConfig,
-  pub(in crate::simulator) ui_tx: UnboundedSender<UiEvent>,
-  pub(in crate::simulator) self_cmd_tx: UnboundedSender<SimulatorCommand>,
+  pub(in crate::simulator) diagnostics: UnboundedSender<Diagnostic>,
+  pub(in crate::simulator) self_cmd_tx: UnboundedSender<EngineMessage>,
   pub(in crate::simulator) incoming_request_validators:
     BTreeMap<String, jsonschema::Validator>,
   pub(in crate::simulator) incoming_response_validators:
@@ -696,6 +745,10 @@ pub(in crate::simulator) struct Simulator {
   pub(in crate::simulator) connected: bool,
   pub(in crate::simulator) boot_registration_status: BootRegistrationStatus,
   pub(in crate::simulator) boot_retry_after: Option<Instant>,
+  pub(super) snapshot_changes: super::observation::SnapshotChanges,
+  // Pending calls drop before the final lifecycle event is published.
+  pub(in crate::simulator) observations:
+    Option<crate::simulator::events::Publisher>,
 }
 
 /// Normalizes free-form identifier text for case-insensitive matching.

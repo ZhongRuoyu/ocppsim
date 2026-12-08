@@ -25,7 +25,7 @@ fn supported_v2_x_inbound_responses_validate_against_schemas() {
 }
 
 fn assert_supported_v2_x_inbound_responses_validate(
-  mut simulator: Simulator,
+  mut simulator: Engine,
   schema_dir: &str,
 ) {
   let mut cases = v2_x_static_inbound_response_cases();
@@ -74,7 +74,7 @@ fn v1_6_static_inbound_response_cases() -> Vec<SchemaCase> {
 }
 
 fn v1_6_dynamic_inbound_response_cases(
-  simulator: &mut Simulator,
+  simulator: &mut Engine,
 ) -> Vec<SchemaCase> {
   let configuration_response = crate::simulator::payloads::to_value(
     &simulator
@@ -116,7 +116,7 @@ fn v1_6_dynamic_inbound_response_cases(
   vec![
     (
       "DataTransferResponse.json",
-      Simulator::data_transfer_v1_6(&json!({
+      Engine::data_transfer_v1_6(&json!({
         "vendorId": "ocppsim",
         "data": "hello"
       }))
@@ -169,7 +169,7 @@ fn v2_x_static_inbound_response_cases() -> Vec<SchemaCase> {
 }
 
 fn v2_x_dynamic_inbound_response_cases(
-  simulator: &mut Simulator,
+  simulator: &mut Engine,
 ) -> Vec<SchemaCase> {
   let get_log_response = simulator
     .get_log_v2_x(&json!({
@@ -224,7 +224,7 @@ fn v2_x_dynamic_inbound_response_cases(
   vec![
     (
       "DataTransferResponse.json",
-      Simulator::data_transfer_v2_x(&json!({
+      Engine::data_transfer_v2_x(&json!({
         "vendorId": "ocppsim",
         "data": "hello"
       }))
@@ -289,7 +289,7 @@ fn representative_v1_6_payloads_validate_against_schemas() {
   );
 
   simulator
-    .enqueue_data_transfer("ocppsim", Some("Message"), Some("hello"))
+    .enqueue_data_transfer("ocppsim", Some("Message"), Some(&json!("hello")))
     .expect("data transfer should validate");
   assert_schema_valid(
     "schemas/1.6/DataTransfer.json",
@@ -352,7 +352,7 @@ fn representative_v1_6_payloads_validate_against_schemas() {
 }
 
 fn assert_representative_v1_6_security_payloads_validate(
-  simulator: &mut Simulator,
+  simulator: &mut Engine,
 ) {
   simulator.queue.clear();
   simulator.connected = true;
@@ -412,7 +412,11 @@ fn outbound_payload_validation_rejects_schema_invalid_user_values() {
 
   let mut simulator = simulator_for_tests();
   let error = simulator
-    .enqueue_data_transfer(&"V".repeat(256), Some("Message"), Some("hello"))
+    .enqueue_data_transfer(
+      &"V".repeat(256),
+      Some("Message"),
+      Some(&json!("hello")),
+    )
     .expect_err("invalid vendorId should reject");
   assert!(
     error.to_string().contains("vendorId"),
@@ -426,7 +430,7 @@ fn outbound_payload_validation_rejects_schema_invalid_user_values() {
     .enqueue_data_transfer(
       "ocppsim",
       Some(long_message_id.as_str()),
-      Some("hello"),
+      Some(&json!("hello")),
     )
     .expect_err("invalid messageId should reject");
   assert!(
@@ -468,7 +472,7 @@ fn representative_v2_x_payloads_validate_against_schemas() {
 }
 
 fn assert_representative_v2_x_payloads_validate(
-  mut simulator: Simulator,
+  mut simulator: Engine,
   schema_dir: &str,
 ) {
   simulator
@@ -497,7 +501,7 @@ fn assert_representative_v2_x_payloads_validate(
 
   simulator.queue.clear();
   simulator
-    .enqueue_data_transfer("ocppsim", Some("Message"), Some("hello"))
+    .enqueue_data_transfer("ocppsim", Some("Message"), Some(&json!("hello")))
     .expect("data transfer should validate");
   assert_schema_valid(
     &schema_path(schema_dir, "DataTransferRequest.json"),

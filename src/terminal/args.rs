@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsStr;
 use std::io::{self, Write};
@@ -10,23 +9,12 @@ use clap_complete::env::Shells;
 use clap_complete::{ArgValueCompleter, CompleteEnv, CompletionCandidate};
 
 use crate::config::{
-  ConfigDefaults, ConfigOverrides, profile_names, resolve_config,
+  ConfigDefaults, ConfigOverrides, ResolvedConfig, profile_names,
+  resolve_config, validate_charge_point_identity,
 };
-use crate::ocpp::{
-  ConfigurationKey, OcppVersion, basic_auth_password_requirement,
-  is_valid_basic_auth_password, validate_boot_notification_fields,
-};
+use crate::{OcppVersion, SimulatorSettings};
 
-const DEFAULT_CONNECTORS: u16 = 1;
-const DEFAULT_PROTOCOL: OcppVersion = OcppVersion::V1_6;
-const DEFAULT_VENDOR: &str = "ocppsim";
-const DEFAULT_MODEL: &str = "ocppsim";
-const DEFAULT_FIRMWARE: &str = env!("CARGO_PKG_VERSION");
-const DEFAULT_REQUEST_TIMEOUT_SECONDS: u64 = 30;
-const DEFAULT_OUTBOUND_QUEUE_LIMIT: usize = 1_000;
-const DEFAULT_SECURITY_EVENT_LIMIT: usize = 1_000;
 const DEFAULT_CONFIG_PATH_HINT: &str = "~/.config/ocppsim/ocppsim.toml";
-const OCPP_2_X_CP_ID_MAX_CHARS: usize = 48;
 const CLI_LONG_ABOUT: &str =
   "Command-line OCPP charge point simulator for OCPP-J.
 Run without a remote target for local simulation,
@@ -74,7 +62,7 @@ Examples:
   long_about = CLI_LONG_ABOUT,
   after_long_help = CLI_AFTER_HELP,
   version,
-  long_version = crate::version_string(),
+  long_version = super::version::version_string(),
   args_conflicts_with_subcommands = true,
 )]
 pub struct Cli {
@@ -251,30 +239,31 @@ pub fn write_completion_script(
 /// Fully resolved runtime arguments after merging CLI and config profile data.
 #[derive(Debug, Clone)]
 pub struct ResolvedCliArgs {
-  pub ocpp_configs: BTreeMap<ConfigurationKey, String>,
-  pub config_warnings: Vec<String>,
   pub profile: Option<String>,
   pub config_path: Option<PathBuf>,
-  pub ws_url: Option<String>,
-  pub cp_id: Option<String>,
-  pub append_cp_id: bool,
-  pub connectors: u16,
-  pub protocol: OcppVersion,
-  pub vendor: String,
-  pub model: String,
-  pub firmware: String,
-  pub log_path: Option<PathBuf>,
-  pub trace_frames: bool,
-  pub strict: bool,
-  pub request_timeout_seconds: u64,
-  pub heartbeat_seconds: Option<u64>,
-  pub outbound_queue_limit: usize,
-  pub security_event_limit: usize,
-  pub security_profile: Option<u8>,
-  pub basic_auth_password: Option<String>,
-  pub ca_cert_path: Option<PathBuf>,
-  pub client_cert_path: Option<PathBuf>,
-  pub client_key_path: Option<PathBuf>,
+  config: ResolvedConfig,
+}
+
+impl std::ops::Deref for ResolvedCliArgs {
+  type Target = ResolvedConfig;
+
+  fn deref(&self) -> &ResolvedConfig {
+    &self.config
+  }
+}
+
+impl ResolvedCliArgs {
+  /// Converts CLI settings without changing profile and flag precedence.
+  pub(crate) fn simulator_settings(&self) -> Result<SimulatorSettings> {
+    SimulatorSettings::from_resolved(self.config.clone(), self.profile.clone())
+      .map_err(|error| {
+        let path = self.config_path.as_deref().map_or_else(
+          || "configuration".to_owned(),
+          |path| path.display().to_string(),
+        );
+        anyhow::anyhow!("Invalid OCPP configs in {path}: {error}")
+      })
+  }
 }
 
 impl CliArgs {
@@ -309,79 +298,48 @@ impl CliArgs {
       || default_path.to_path_buf(),
       |path| expand_tilde_path(path),
     );
-    let defaults = ConfigDefaults {
-      connectors: DEFAULT_CONNECTORS,
-      protocol: DEFAULT_PROTOCOL,
-      vendor: DEFAULT_VENDOR.to_string(),
-      model: DEFAULT_MODEL.to_string(),
-      firmware: DEFAULT_FIRMWARE.to_string(),
-      request_timeout_seconds: DEFAULT_REQUEST_TIMEOUT_SECONDS,
-      outbound_queue_limit: DEFAULT_OUTBOUND_QUEUE_LIMIT,
-      security_event_limit: DEFAULT_SECURITY_EVENT_LIMIT,
-    };
-    let config = resolve_config(
+    let defaults = ConfigDefaults::default();
+    let mut config = resolve_config(
       &config_path,
       self.profile.as_deref(),
       &defaults,
       self.config_path.is_none(),
       &ConfigOverrides {
         protocol: self.protocol.map(ProtocolArg::to_version),
+        vendor: self.vendor.clone(),
+        model: self.model.clone(),
+        firmware: self.firmware.clone(),
         connectors: self.connectors,
         heartbeat_seconds: self.heartbeat_seconds,
         security_profile: self.security_profile,
         basic_auth_password: self.basic_auth_password.clone(),
+        ..ConfigOverrides::default()
       },
     )?;
-    let mut resolved = ResolvedCliArgs {
-      ocpp_configs: config.ocpp_configs,
-      config_warnings: config.config_warnings,
-      profile: self.profile.clone(),
+    if let Some(url) = self.ws_url.clone() {
+      config.ws_url = Some(url);
+    }
+    if let Some(id) = self.cp_id.clone() {
+      config.cp_id = Some(id);
+    }
+    for path in [
+      &mut config.log_path,
+      &mut config.ca_cert_path,
+      &mut config.client_cert_path,
+      &mut config.client_key_path,
+    ]
+    .into_iter()
+    .flatten()
+    {
+      *path = expand_tilde_path(path);
+    }
+    apply_cli_overrides(&mut config, &self);
+    validate_charge_point_identity(&config)?;
+    Ok(ResolvedCliArgs {
+      profile: self.profile,
       config_path: Some(config_path),
-      ws_url: self.ws_url.clone().or(config.ws_url),
-      cp_id: self.cp_id.clone().or(config.cp_id),
-      append_cp_id: config.append_cp_id,
-      connectors: config.connectors,
-      protocol: config.protocol,
-      vendor: config.vendor,
-      model: config.model,
-      firmware: config.firmware,
-      log_path: config.log_path.map(|path| expand_tilde_path(&path)),
-      trace_frames: config.trace_frames,
-      strict: config.strict,
-      request_timeout_seconds: config.request_timeout_seconds,
-      heartbeat_seconds: config.heartbeat_seconds,
-      outbound_queue_limit: config.outbound_queue_limit,
-      security_event_limit: config.security_event_limit,
-      security_profile: config.security_profile,
-      basic_auth_password: config.basic_auth_password,
-      ca_cert_path: config.ca_cert_path.map(|path| expand_tilde_path(&path)),
-      client_cert_path: config
-        .client_cert_path
-        .map(|path| expand_tilde_path(&path)),
-      client_key_path: config
-        .client_key_path
-        .map(|path| expand_tilde_path(&path)),
-    };
-
-    apply_cli_overrides(&mut resolved, &self);
-    validate_basic_auth_password(
-      resolved.protocol,
-      resolved.basic_auth_password.as_deref(),
-      "basic auth password",
-    )?;
-    validate_charge_point_identity(
-      resolved.protocol,
-      resolved.cp_id.as_deref(),
-      resolved.security_profile,
-    )?;
-    validate_boot_notification_fields(
-      resolved.protocol,
-      &resolved.vendor,
-      &resolved.model,
-      &resolved.firmware,
-    )
-    .map_err(anyhow::Error::msg)?;
-    Ok(resolved)
+      config,
+    })
   }
 
   /// Resolves a profile supplied to the interactive `connect` command.
@@ -434,18 +392,9 @@ impl ProtocolArg {
 }
 
 /// Applies command-line fields that do not overlap OCPP configuration keys.
-fn apply_cli_overrides(resolved: &mut ResolvedCliArgs, cli: &CliArgs) {
+fn apply_cli_overrides(resolved: &mut ResolvedConfig, cli: &CliArgs) {
   if cli.no_append_cp_id {
     resolved.append_cp_id = false;
-  }
-  if let Some(vendor) = &cli.vendor {
-    resolved.vendor.clone_from(vendor);
-  }
-  if let Some(model) = &cli.model {
-    resolved.model.clone_from(model);
-  }
-  if let Some(firmware) = &cli.firmware {
-    resolved.firmware.clone_from(firmware);
   }
   if let Some(path) = &cli.log_path {
     resolved.log_path = Some(expand_tilde_path(path));
@@ -474,53 +423,6 @@ fn apply_cli_overrides(resolved: &mut ResolvedCliArgs, cli: &CliArgs) {
   if let Some(path) = &cli.client_key {
     resolved.client_key_path = Some(expand_tilde_path(path));
   }
-}
-
-fn validate_basic_auth_password(
-  protocol: OcppVersion,
-  password: Option<&str>,
-  source: &str,
-) -> Result<()> {
-  if password.is_none_or(|value| is_valid_basic_auth_password(protocol, value))
-  {
-    Ok(())
-  } else {
-    bail!(
-      "{source} must be {}.",
-      basic_auth_password_requirement(protocol)
-    )
-  }
-}
-
-fn validate_charge_point_identity(
-  protocol: OcppVersion,
-  cp_id: Option<&str>,
-  security_profile: Option<u8>,
-) -> Result<()> {
-  let Some(cp_id) = cp_id else {
-    return Ok(());
-  };
-  if cp_id.is_empty() {
-    bail!("charge point ID must not be empty.");
-  }
-
-  let is_v2_x = matches!(protocol, OcppVersion::V2_0_1 | OcppVersion::V2_1);
-  let uses_basic_auth = matches!(security_profile, Some(1 | 2));
-  if cp_id.contains(':') && (is_v2_x || uses_basic_auth) {
-    bail!(
-      "charge point ID must not contain `:` for OCPP 2.x or Basic Auth \
-      profiles."
-    );
-  }
-  if is_v2_x && cp_id.chars().count() > OCPP_2_X_CP_ID_MAX_CHARS {
-    bail!(
-      "charge point ID must be at most {OCPP_2_X_CP_ID_MAX_CHARS} \
-      characters for OCPP {}.",
-      protocol.label()
-    );
-  }
-
-  Ok(())
 }
 
 /// Expands `~` and `~/...` paths against the current `HOME` directory.
@@ -1774,11 +1676,11 @@ append-cp-id = true
     assert_eq!(resolved.heartbeat_seconds, None);
     assert_eq!(
       resolved.outbound_queue_limit,
-      super::DEFAULT_OUTBOUND_QUEUE_LIMIT
+      super::ConfigDefaults::default().outbound_queue_limit
     );
     assert_eq!(
       resolved.security_event_limit,
-      super::DEFAULT_SECURITY_EVENT_LIMIT
+      super::ConfigDefaults::default().security_event_limit
     );
   }
 

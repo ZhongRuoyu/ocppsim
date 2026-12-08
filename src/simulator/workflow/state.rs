@@ -1,8 +1,8 @@
 use super::super::types::{SecurityProfileFallback, SecurityReconnectPlan};
 use super::super::{
   CertificateType, ConfigurationEntry, ConfigurationKey, ConfigurationOrigin,
-  ConnectorState, ConnectorStatus, OcppVersion, PendingContext, ResponseStatus,
-  Result, Simulator, TransactionState, TxEventType, anyhow,
+  ConnectorState, ConnectorStatus, Engine, OcppVersion, PendingContext,
+  ResponseStatus, Result, TransactionState, TxEventType, anyhow,
 };
 use super::configuration::validate_configuration_value;
 use crate::ocpp::{
@@ -12,7 +12,7 @@ use crate::ocpp::{
 
 const MAX_CERTIFICATE_CHAIN_SIZE: usize = 10_000;
 
-impl Simulator {
+impl Engine {
   /// Applies a configuration write and records its origin only on success.
   pub(in crate::simulator) fn set_configuration_value(
     &mut self,
@@ -308,6 +308,7 @@ impl Simulator {
     if let Some(entry) = self.configuration.get_mut(&key) {
       entry.value = value.to_string();
       entry.origin = origin;
+      self.snapshot_changes.configuration.insert(key);
     }
   }
 
@@ -453,7 +454,13 @@ impl Simulator {
     } else {
       return Ok(());
     };
-    Err(anyhow!("Transaction on connector {connector} {reason}."))
+    Err(
+      crate::OperationError::new(
+        crate::ErrorKind::Unavailable,
+        format!("Transaction on connector {connector} {reason}."),
+      )
+      .into(),
+    )
   }
 
   /// Finds the same transaction that was active when a call was prepared.
@@ -509,8 +516,10 @@ impl Simulator {
     connector: u16,
     local_tx_id: u64,
   ) -> Result<()> {
-    self.queue.retain(|call| {
-      !matches!(
+    // Keep dependent receipts until callers can see the rollback.
+    let mut canceled = Vec::new();
+    self.queue.retain_mut(|call| {
+      let dependent = matches!(
         call.context,
         PendingContext::StopTxV1_6 {
           connector: target,
@@ -524,7 +533,11 @@ impl Simulator {
           local_tx_id: transaction,
           ..
         } if target == connector && transaction == local_tx_id
-      )
+      );
+      if dependent && let Some(operation) = call.operation.take() {
+        canceled.push(operation);
+      }
+      !dependent
     });
     let should_cancel = self
       .connectors
@@ -540,6 +553,15 @@ impl Simulator {
       connector_state.transaction = None;
       connector_state.meter_values.clear_transaction_readings();
       connector_state.status = target_status;
+    }
+    if !canceled.is_empty() {
+      self.publish_state();
+      for operation in canceled {
+        operation.fail(
+          crate::ErrorKind::Interrupted,
+          "The preceding transaction start failed.",
+        );
+      }
     }
     Ok(())
   }
@@ -712,10 +734,12 @@ impl Simulator {
     &mut self,
     connector: u16,
   ) -> Result<&mut ConnectorState> {
-    self
+    let state = self
       .connectors
       .get_mut(&connector)
-      .ok_or_else(|| anyhow!("Connector {connector} does not exist."))
+      .ok_or_else(|| anyhow!("Connector {connector} does not exist."))?;
+    self.snapshot_changes.connectors.insert(connector);
+    Ok(state)
   }
 
   /// Sets the offered power limit for a connector.

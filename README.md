@@ -1,21 +1,24 @@
 # ocppsim
 
-`ocppsim` is a terminal OCPP-J (Open Charge Point Protocol JSON) charge point
-simulator written in Rust.
-It connects to a CSMS over WebSocket, negotiates an OCPP subprotocol, and lets
-an operator drive common charge point workflows from an interactive terminal UI.
+`ocppsim` is an OCPP-J charge point simulator written in Rust.
+Use the [terminal simulator](#terminal-simulator) to drive a charge point
+interactively, or embed the [Rust library](#rust-library) in an application
+to control several independent charge points.
+Each instance manages its own WebSocket connection, connectors, transactions,
+meter readings, and OCPP configuration.
 
-The simulator is focused on practical protocol development and CSMS testing.
-It keeps local connector, transaction, meter, reservation, charging profile, and
-configuration state, then emits protocol-shaped OCPP messages from that state.
+## Terminal simulator
 
-## Installation
+### Installation
 
 - Cargo
 
   ```sh
   cargo install ocppsim
   ```
+
+  For a ring-only CLI, use
+  `cargo install ocppsim --no-default-features --features terminal,tls-ring`.
 
 - Homebrew
 
@@ -38,7 +41,7 @@ configuration state, then emits protocol-shaped OCPP messages from that state.
   Use the `latest` tag or a specific version tag like `v0.1.0` to track stable
   releases, and `main` to track the latest commit on the main branch.
 
-## Quick Start
+### Quick start
 
 Run `ocppsim` without a CSMS connection target for local simulation:
 
@@ -87,7 +90,9 @@ connect
 
 Run `ocppsim --help` for more CLI options.
 Inside the terminal UI, type `help` to see available simulator commands.
-See [documentation](docs/usage.md) for more details on usage.
+See the [terminal usage guide](docs/usage.md) for the full command reference.
+
+### Shell completions
 
 [Shell completions](docs/usage.md#shell-completions) can be enabled by adding
 the relevant command to your shell profile:
@@ -102,6 +107,58 @@ ocppsim completions fish | source
 # PowerShell
 ocppsim completions powershell | Out-String | Invoke-Expression
 ```
+
+## Rust library
+
+The default `terminal` feature includes the interactive UI.
+For a headless application with the standard TLS backend, use
+`cargo add ocppsim --no-default-features --features tls-aws-lc-rs`.
+
+Start a simulator inside a Tokio runtime and use its handle to drive it:
+
+```rust
+use ocppsim::{MeterReading, MeterUpdate, Simulator, SimulatorSettings};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+  let settings = SimulatorSettings::builder().connectors(2).build()?;
+  let (simulator, _events) = Simulator::start(settings)?;
+  let handle = simulator.handle();
+  let reading = MeterReading::energy(500);
+  handle.update_meter(2, MeterUpdate::Set(reading))?.wait().await?;
+  let state = handle.observations().snapshot();
+  assert_eq!(state.connectors[&2].readings[0].value().as_i64(), Some(500));
+  simulator.shutdown().await?;
+  Ok(())
+}
+```
+
+The [charge point example](examples/charge-point.rs) also connects to a CSMS,
+waits for boot registration, and transmits a meter reading.
+Run it locally with `cargo run --example charge-point`, or pass a CSMS URL
+after `--` to exercise the connection.
+Run `cargo doc --no-deps --open` for the API reference for this checkout,
+including command outcomes, meter units, and event subscriptions.
+
+Secure WebSocket connections use the host application's installed rustls
+provider when available.
+Otherwise, the default `tls-aws-lc-rs` feature supplies AWS-LC for the
+simulator's own connections.
+AWS-LC is also the fallback when both TLS features are enabled.
+
+For a ring-only build, set `default-features = false` and
+`features = ["tls-ring"]` on your `ocppsim` dependency.
+
+```sh
+cargo add ocppsim --no-default-features --features tls-ring
+```
+
+Cargo combines rustls features across dependencies.
+If your application also depends directly on `rustls`, disable its default
+features and enable its `ring` feature for a ring-only build.
+A host that builds with both backends can select ring process-wide by calling
+`rustls::crypto::ring::default_provider().install_default()` before
+`rustls::ClientConfig::builder()`.
 
 ## Documentation
 

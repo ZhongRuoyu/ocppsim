@@ -1,18 +1,16 @@
 use super::super::{
-  ConfigurationSnapshot, ConnectorSnapshot, Duration, HeartbeatTask, Message,
-  MissedTickBehavior, OcppErrorCode, OcppVersion, Result, Simulator,
-  SimulatorCommand, SimulatorRuntimeState, SimulatorSnapshot, SinkExt, UiEvent,
-  UiLogLevel, Value, WsMessageSink, anyhow, build_call_error,
+  Diagnostic, DisconnectRequested, Duration, Engine, EngineMessage,
+  HeartbeatTask, LogLevel, Message, MissedTickBehavior, OcppErrorCode, Result,
+  SinkExt, Value, WorkState, WsError, WsMessageSink, build_call_error,
   build_call_result, build_call_result_error, json, sanitized_trace_frame_text,
 };
 use crate::ocpp::validate_heartbeat_interval;
-use crate::sensitive::{redact_url_secrets, sanitize_log_text};
 
-impl Simulator {
+impl Engine {
   /// Starts or restarts periodic heartbeat scheduling.
   pub(in crate::simulator) fn start_heartbeat(&mut self, seconds: u64) {
     if let Err(error) = validate_heartbeat_interval(seconds) {
-      self.log(UiLogLevel::Warn, error);
+      self.log(LogLevel::Warn, error);
       return;
     }
 
@@ -24,14 +22,14 @@ impl Simulator {
       ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
       loop {
         ticker.tick().await;
-        if tx.send(SimulatorCommand::HeartbeatTick).is_err() {
+        if tx.send(EngineMessage::HeartbeatTick).is_err() {
           break;
         }
       }
     });
     self.heartbeat = Some(HeartbeatTask { seconds, handle });
     self.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       format!("Periodic heartbeat started: every {seconds}s"),
     );
     self.emit_snapshot();
@@ -40,7 +38,8 @@ impl Simulator {
   /// Stops the periodic heartbeat task if one is active.
   pub(in crate::simulator) fn stop_heartbeat(&mut self) {
     if self.heartbeat.take().is_some() {
-      self.log(UiLogLevel::Info, "Periodic heartbeat stopped.");
+      self.mark_operation_applied();
+      self.log(LogLevel::Info, "Periodic heartbeat stopped.");
       self.emit_snapshot();
     }
   }
@@ -57,7 +56,7 @@ impl Simulator {
       .send_text(
         write,
         text,
-        UiLogLevel::Tx,
+        LogLevel::Tx,
         format!("CALLRESULT {message_id}"),
       )
       .await
@@ -77,7 +76,7 @@ impl Simulator {
       .send_text(
         write,
         text,
-        UiLogLevel::Tx,
+        LogLevel::Tx,
         format!("CALLERROR {message_id} {code}"),
       )
       .await
@@ -97,13 +96,27 @@ impl Simulator {
       .send_text(
         write,
         text,
-        UiLogLevel::Tx,
+        LogLevel::Tx,
         format!("CALLRESULTERROR {message_id} {code}"),
       )
       .await
   }
 
+  /// Records a payload validation failure before attempting its reply.
+  pub(in crate::simulator) async fn reject_invalid_request(
+    &mut self,
+    write: &mut impl WsMessageSink,
+    message_id: &str,
+    description: &str,
+  ) -> Result<()> {
+    self.observe_invalid(message_id);
+    self
+      .send_format_violation(write, message_id, description)
+      .await
+  }
+
   /// Sends the protocol-specific format-violation CALLERROR.
+  /// A valid trigger can also receive this reply if its work cannot queue.
   pub(in crate::simulator) async fn send_format_violation(
     &mut self,
     write: &mut impl WsMessageSink,
@@ -126,12 +139,21 @@ impl Simulator {
     &mut self,
     write: &mut impl WsMessageSink,
     text: String,
-    level: UiLogLevel,
+    level: LogLevel,
     summary: String,
   ) -> Result<()> {
     self
       .send_ws_message(write, Message::Text(text.clone().into()))
       .await?;
+    // Outgoing calls carry their operation context at the queue boundary.
+    if self.observations.is_some()
+      && let Ok(frame) = crate::ocpp::parse_frame(&text)
+      && !matches!(frame, crate::ocpp::OcppFrame::Call { .. })
+    {
+      // An outgoing reply can acknowledge a change made by its handler.
+      self.publish_state();
+      self.observe_frame(crate::simulator::events::Direction::Outgoing, &frame);
+    }
     if self.config.trace_frames {
       self.log(level, sanitized_trace_frame_text(&text));
     } else {
@@ -155,26 +177,27 @@ impl Simulator {
   /// Bounds a frame write or a flush of Tungstenite's queued close reply.
   pub(in crate::simulator) async fn finish_ws_write(
     &self,
-    write: impl Future<Output = Result<(), tokio_tungstenite::tungstenite::Error>>,
+    write: impl Future<Output = Result<(), WsError>>,
   ) -> Result<()> {
     let write = tokio::time::timeout(self.config.request_timeout, write);
     let result = if let Some(mut interrupt) = self.interrupt_write.clone() {
-      // Flush healthy writes first. Every unhandled disconnect can still
-      // interrupt a stalled write, even across an intervening connect.
+      // Prefer a ready write so a healthy connection sends its close frame.
+      // A stalled write may be partial and the connection must be discarded.
       tokio::select! {
         biased;
         result = write => result,
-        Ok(_) = interrupt.wait_for(|issued| *issued != self.handled_disconnects) => {
-          return Err(super::super::DisconnectRequested.into());
-        }
+        Ok(()) = interrupt.changed() => return Err(DisconnectRequested.into()),
       }
     } else {
       write.await
     };
     result.map_err(|_| {
-      anyhow!(
-        "WebSocket write timed out after {}s.",
-        self.config.request_timeout.as_secs_f64()
+      crate::OperationError::new(
+        crate::ErrorKind::Timeout,
+        format!(
+          "WebSocket write timed out after {}s.",
+          self.config.request_timeout.as_secs_f64()
+        ),
       )
     })??;
     Ok(())
@@ -187,108 +210,56 @@ impl Simulator {
     message_id
   }
 
-  /// Emits a full simulator snapshot event to the UI channel.
-  pub(in crate::simulator) fn emit_snapshot(&self) {
-    let heartbeat_seconds = self.heartbeat.as_ref().map(|task| task.seconds);
-    let connectors = self
-      .connectors
-      .iter()
-      .map(|(id, state)| ConnectorSnapshot {
-        id: *id,
-        status: state.status.display().to_string(),
-        meter_wh: state.meter_values.energy_wh(),
-        meter_values: state.meter_values.snapshot(),
-        transaction: state.transaction.as_ref().map(|tx| {
-          match self.config.protocol {
-            OcppVersion::V1_6 => format!(
-              "local={} remote={}",
-              tx.local_id,
-              tx.v1_6_transaction_id
-                .map_or_else(|| "-".to_string(), |value| value.to_string())
-            ),
-            OcppVersion::V2_0_1 | OcppVersion::V2_1 => {
-              format!("id={}", tx.transaction_uid)
-            }
-          }
-        }),
-      })
-      .collect();
-
-    let pending_action = self.pending_action_text();
-
-    let connection_url = self.connection_url().map_or_else(
-      |_| {
-        self
-          .config
-          .ws_url
-          .as_deref()
-          .map_or_default(redact_url_secrets)
-      },
-      |u| redact_url_secrets(u.as_str()),
-    );
-
-    let snapshot = SimulatorSnapshot {
-      configuration: self
-        .configuration
-        .iter()
-        .map(|(key, entry)| ConfigurationSnapshot {
-          key: *key,
-          read_only: entry.read_only,
-        })
-        .collect(),
-      profile: self.config.profile.clone(),
-      cp_id: self.config.cp_id.clone(),
-      protocol: self.config.protocol,
-      connection_url,
-      connected: self.connected,
-      heartbeat_seconds,
-      queue_depth: self.queue.len(),
-      pending_action,
-      connectors,
-    };
-    let _ = self.ui_tx.send(UiEvent::Snapshot(snapshot));
-    self.emit_runtime_state();
-  }
-
-  /// Emits current connection and in-flight work state without snapshot logs.
-  pub(in crate::simulator) fn emit_runtime_state(&self) {
-    let _ = self.ui_tx.send(UiEvent::RuntimeState(self.runtime_state()));
-  }
-
-  fn runtime_state(&self) -> SimulatorRuntimeState {
-    SimulatorRuntimeState {
-      connected: self.connected,
-      queue_depth: self.queue.len(),
-      pending_action: self.pending_action_text(),
-      active_transactions: self.active_transaction_count(),
-      pending_reconnect: self.security.pending_reconnect.is_some(),
+  /// Publishes the same snapshot to diagnostic and state observers.
+  pub(in crate::simulator) fn emit_snapshot(&mut self) {
+    self.publish_state();
+    if self.diagnostics.is_closed() {
+      return;
     }
+    let snapshot = self.diagnostic_snapshot();
+    let _ = self.diagnostics.send(Diagnostic::Snapshot(snapshot));
+    self.emit_diagnostic_work();
   }
 
-  fn active_transaction_count(&self) -> usize {
-    self
-      .connectors
-      .values()
-      .filter(|state| state.transaction.is_some())
-      .count()
+  /// Reports state changes without a full diagnostic snapshot.
+  pub(in crate::simulator) fn emit_runtime_state(&mut self) {
+    self.publish_state();
+    self.emit_diagnostic_work();
   }
 
-  fn pending_action_text(&self) -> Option<String> {
-    self.pending.as_ref().map(|pending| {
-      format!("{} ({})", pending.call.action, pending.message_id)
-    })
+  /// Reports intermediate work counts without copying the full state.
+  pub(in crate::simulator) fn emit_diagnostic_work(&self) {
+    if self.diagnostics.is_closed() {
+      return;
+    }
+    let state = WorkState {
+      connected: self.connected,
+      queue_depth: self.queue.len(),
+      pending: self
+        .pending
+        .as_ref()
+        .map(super::super::observation::pending_request),
+      active_transactions: self
+        .connectors
+        .values()
+        .filter(|connector| connector.transaction.is_some())
+        .count(),
+      pending_reconnect: self.security.pending_reconnect.is_some(),
+    };
+    let _ = self.diagnostics.send(Diagnostic::RuntimeState(state));
   }
 
-  /// Emits one log event to the UI channel.
+  /// Emits one sanitized diagnostic log entry.
   pub(in crate::simulator) fn log<S: Into<String>>(
     &self,
-    level: UiLogLevel,
+    level: LogLevel,
     message: S,
   ) {
-    let message = message.into();
-    let _ = self.ui_tx.send(UiEvent::Log {
-      level,
-      message: sanitize_log_text(&message),
-    });
+    if self.diagnostics.is_closed() {
+      return;
+    }
+    let _ = self
+      .diagnostics
+      .send(Diagnostic::log(level, &message.into()));
   }
 }

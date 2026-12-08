@@ -2,17 +2,16 @@ use super::super::payloads::{
   ListVersion_V2_X_Response, RequestStartTransactionResponse, to_value,
 };
 use super::super::{
-  IncomingAction_V2_X, OcppErrorCode, ResponseStatus, Result, Simulator,
+  Engine, IncomingAction_V2_X, LogLevel, OcppErrorCode, ResponseStatus, Result,
   TransactionEventRequest, TransactionTriggerReason, TriggerMessage_V2_X,
-  TxEventType, UiLogLevel, Value, WsMessageSink, anyhow, json,
-  validate_outbound_id_token,
+  TxEventType, Value, WsMessageSink, anyhow, json, validate_outbound_id_token,
 };
 use super::request::{
   RequestStartTransactionRequest_V2_X, RequestStopTransactionRequest_V2_X,
   TriggerMessageRequest_V2_X,
 };
 
-impl Simulator {
+impl Engine {
   /// Dispatches an inbound OCPP 2.x CALL action and sends its response.
   pub(in crate::simulator) async fn handle_incoming_call_v2_x(
     &mut self,
@@ -228,7 +227,7 @@ impl Simulator {
       Ok(value) => value,
       Err(error) => {
         return self
-          .send_format_violation(write, message_id, &error.to_string())
+          .reject_invalid_request(write, message_id, &error.to_string())
           .await;
       }
     };
@@ -251,7 +250,7 @@ impl Simulator {
         self.bind_remote_start_v2_x(connector, &request)
       {
         self.log(
-          UiLogLevel::Warn,
+          LogLevel::Warn,
           format!(
             "RequestStartTransaction rejected on EVSE {connector}: {error}"
           ),
@@ -285,7 +284,7 @@ impl Simulator {
       Self::validate_remote_start_charging_profile(charging_profile.as_ref())
     {
       self.log(
-        UiLogLevel::Warn,
+        LogLevel::Warn,
         format!(
           "RequestStartTransaction charging profile rejected on EVSE \
           {connector}: {error}"
@@ -371,7 +370,7 @@ impl Simulator {
       Ok(value) => value,
       Err(error) => {
         return self
-          .send_format_violation(write, message_id, &error.to_string())
+          .reject_invalid_request(write, message_id, &error.to_string())
           .await;
       }
     };
@@ -404,7 +403,7 @@ impl Simulator {
       Ok(value) => value,
       Err(error) => {
         return self
-          .send_format_violation(write, message_id, &error.to_string())
+          .reject_invalid_request(write, message_id, &error.to_string())
           .await;
       }
     };
@@ -437,7 +436,7 @@ impl Simulator {
       self.config.protocol,
     ) {
       self.log(
-        UiLogLevel::Warn,
+        LogLevel::Warn,
         format!(
           "Action `{action}` is known for {} but is not supported.",
           self.config.protocol.label()
@@ -449,7 +448,7 @@ impl Simulator {
       )
     } else {
       self.log(
-        UiLogLevel::Warn,
+        LogLevel::Warn,
         format!("Action `{action}` is not implemented."),
       );
       (

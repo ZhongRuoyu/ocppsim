@@ -5,8 +5,8 @@ use super::super::payloads::{
   to_value,
 };
 use super::super::{
-  ChargingRateUnit, ConfigurationOrigin, ResponseStatus, Result, Simulator,
-  UiLogLevel, Value, VariableAttributeType, anyhow, normalize_identifier,
+  ChargingRateUnit, ConfigurationOrigin, Engine, LogLevel, ResponseStatus,
+  Result, Value, VariableAttributeType, anyhow, normalize_identifier,
   now_timestamp,
 };
 use super::request::{
@@ -18,7 +18,7 @@ use super::request::{
 };
 use crate::sensitive::redact_url_secrets;
 
-impl Simulator {
+impl Engine {
   /// Handles `ChangeAvailability.req` for OCPP 2.x.
   pub(in crate::simulator) fn change_availability_v2_x(
     &mut self,
@@ -54,7 +54,7 @@ impl Simulator {
       .and_then(Value::as_str)
       .ok_or_else(|| anyhow!("log.remoteLocation is required."))?;
     self.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       format!(
         "Received GetLog request for {}",
         redact_url_secrets(location)
@@ -177,7 +177,7 @@ impl Simulator {
       .get("firmware")
       .ok_or_else(|| anyhow!("firmware is required."))?;
     self.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       format!(
         "Received UpdateFirmware request from {}",
         redact_url_secrets(location)

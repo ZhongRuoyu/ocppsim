@@ -1,9 +1,9 @@
-use crate::commands::CommandName;
 use crate::ocpp::{
   ConfigurationKey, ConnectorStatus as OcppConnectorStatus, Measurand,
   OcppVersion, StopReason,
 };
-use crate::simulator::ConfigurationSnapshot;
+use crate::terminal::adapter::ConfigurationSnapshot;
+use crate::terminal::commands::CommandName;
 
 const STATUS_WORDS_V1_6: &[OcppConnectorStatus] = OcppConnectorStatus::V1_6;
 const STATUS_WORDS_V2_X: &[OcppConnectorStatus] = OcppConnectorStatus::V2_X;
@@ -772,11 +772,13 @@ mod tests {
       for candidate in candidates {
         let mut completed = format!("{base}{candidate}");
         if value.starts_with('"') && !candidate.ends_with("\" ") {
-          assert!(crate::commands::parse_command(&completed).is_err());
+          assert!(
+            crate::terminal::commands::parse_command(&completed).is_err()
+          );
           completed.push('"');
         }
         assert!(
-          crate::commands::parse_command(&completed).is_ok(),
+          crate::terminal::commands::parse_command(&completed).is_ok(),
           "{completed}"
         );
       }

@@ -12,10 +12,14 @@ use crate::ocpp::{
 
 mod ocpp_configs;
 
-/// Explicit command-line settings that overlap OCPP configuration values.
+/// Explicit CLI or library settings overriding file configuration values.
 #[derive(Debug, Clone, Default)]
 pub struct ConfigOverrides {
+  pub configs: BTreeMap<ConfigurationKey, String>,
   pub protocol: Option<OcppVersion>,
+  pub vendor: Option<String>,
+  pub model: Option<String>,
+  pub firmware: Option<String>,
   pub connectors: Option<u16>,
   pub heartbeat_seconds: Option<u64>,
   pub security_profile: Option<u8>,
@@ -35,6 +39,21 @@ pub struct ConfigDefaults {
   pub security_event_limit: usize,
 }
 
+impl Default for ConfigDefaults {
+  fn default() -> Self {
+    Self {
+      connectors: 1,
+      protocol: OcppVersion::V1_6,
+      vendor: "ocppsim".to_string(),
+      model: "ocppsim".to_string(),
+      firmware: env!("CARGO_PKG_VERSION").to_string(),
+      request_timeout_seconds: 30,
+      outbound_queue_limit: 1_000,
+      security_event_limit: 1_000,
+    }
+  }
+}
+
 /// Final settings after merging defaults, global config, and a profile.
 #[derive(Debug, Clone)]
 pub struct ResolvedConfig {
@@ -48,6 +67,8 @@ pub struct ResolvedConfig {
   pub vendor: String,
   pub model: String,
   pub firmware: String,
+  // Both frontends validate the same TOML file. The terminal opens its log.
+  #[cfg_attr(not(feature = "terminal"), expect(dead_code))]
   pub log_path: Option<PathBuf>,
   pub trace_frames: bool,
   pub strict: bool,
@@ -149,8 +170,31 @@ pub fn resolve_config(
   allow_missing: bool,
   overrides: &ConfigOverrides,
 ) -> Result<ResolvedConfig> {
-  let mut global =
+  let global =
     load_config(config_path, allow_missing && profile_name.is_none())?;
+  resolve_values(global, config_path, profile_name, defaults, overrides)
+}
+
+/// Resolves programmatic settings without reading files or the environment.
+pub(crate) fn resolve_defaults(
+  overrides: &ConfigOverrides,
+) -> Result<ResolvedConfig> {
+  resolve_values(
+    ConfigFile::default(),
+    Path::new("<settings>"),
+    None,
+    &ConfigDefaults::default(),
+    overrides,
+  )
+}
+
+fn resolve_values(
+  mut global: ConfigFile,
+  config_path: &Path,
+  profile_name: Option<&str>,
+  defaults: &ConfigDefaults,
+  overrides: &ConfigOverrides,
+) -> Result<ResolvedConfig> {
   let profile = select_profile(&mut global, config_path, profile_name)?;
   let source = profile_name.map_or_else(
     || "Global config".to_string(),
@@ -191,10 +235,24 @@ pub fn resolve_config(
     );
   }
 
-  let vendor = merged_string(profile.vendor, global.vendor, &defaults.vendor);
-  let model = merged_string(profile.model, global.model, &defaults.model);
-  let firmware =
-    merged_string(profile.firmware, global.firmware, &defaults.firmware);
+  let vendor = merged_string(
+    overrides.vendor.clone(),
+    profile.vendor,
+    global.vendor,
+    &defaults.vendor,
+  );
+  let model = merged_string(
+    overrides.model.clone(),
+    profile.model,
+    global.model,
+    &defaults.model,
+  );
+  let firmware = merged_string(
+    overrides.firmware.clone(),
+    profile.firmware,
+    global.firmware,
+    &defaults.firmware,
+  );
   validate_boot_identity(
     &source,
     config_path,
@@ -270,11 +328,15 @@ fn select_profile(
 }
 
 fn merged_string(
+  explicit: Option<String>,
   profile: Option<String>,
   global: Option<String>,
   default: &str,
 ) -> String {
-  profile.or(global).unwrap_or_else(|| default.to_string())
+  explicit
+    .or(profile)
+    .or(global)
+    .unwrap_or_else(|| default.to_string())
 }
 
 fn validate_boot_identity(
@@ -314,6 +376,7 @@ fn required_profile_value(
 }
 
 /// Returns sorted charge point profile names from a TOML config file.
+#[cfg(any(feature = "terminal", test))]
 pub fn profile_names(config_path: &Path) -> Result<Vec<String>> {
   let content = std::fs::read_to_string(config_path)
     .with_context(|| format!("Failed to read {}", config_path.display()))?;
@@ -372,6 +435,36 @@ pub fn normalize_heartbeat_seconds(value: Option<u64>) -> Result<Option<u64>> {
       .map_err(|error| anyhow!("heartbeat-seconds: {error}"))?;
   }
   Ok(value)
+}
+
+/// Validates the charge point ID after applying connection target overrides.
+pub(crate) fn validate_charge_point_identity(
+  config: &ResolvedConfig,
+) -> Result<()> {
+  let Some(cp_id) = config.cp_id.as_deref() else {
+    return Ok(());
+  };
+  if cp_id.is_empty() {
+    bail!("charge point ID must not be empty.");
+  }
+
+  let is_v2_x =
+    matches!(config.protocol, OcppVersion::V2_0_1 | OcppVersion::V2_1);
+  let uses_basic_auth = matches!(config.security_profile, Some(1 | 2));
+  if cp_id.contains(':') && (is_v2_x || uses_basic_auth) {
+    bail!(
+      "charge point ID must not contain `:` for OCPP 2.x or Basic Auth \
+      profiles."
+    );
+  }
+  if is_v2_x && cp_id.chars().count() > 48 {
+    bail!(
+      "charge point ID must be at most 48 \
+      characters for OCPP {}.",
+      config.protocol.label()
+    );
+  }
+  Ok(())
 }
 
 #[cfg(test)]

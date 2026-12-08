@@ -461,9 +461,9 @@ mod tests {
   use crossterm::terminal::{Clear, ClearType};
 
   use super::{CompletionOverlay, CompletionPlacement, PromptRenderer};
-  use crate::app::{LogEntry, TerminalApp};
   use crate::ocpp::OcppVersion;
-  use crate::simulator::UiLogLevel;
+  use crate::simulator::LogLevel;
+  use crate::terminal::app::{LogEntry, TerminalApp};
 
   fn menu_overlay(renderer: &PromptRenderer<Vec<u8>>) -> &CompletionOverlay {
     renderer
@@ -478,7 +478,7 @@ mod tests {
   fn log(index: usize) -> LogEntry {
     LogEntry {
       timestamp: "12:34:56".to_string(),
-      level: UiLogLevel::Rx,
+      level: LogLevel::Rx,
       message: format!("log {index}"),
     }
   }
@@ -644,11 +644,11 @@ mod tests {
   #[test]
   fn dismissing_completion_replays_the_original_log_bytes() {
     for level in [
-      UiLogLevel::Info,
-      UiLogLevel::Warn,
-      UiLogLevel::Error,
-      UiLogLevel::Tx,
-      UiLogLevel::Rx,
+      LogLevel::Info,
+      LogLevel::Warn,
+      LogLevel::Error,
+      LogLevel::Tx,
+      LogLevel::Rx,
     ] {
       let mut renderer = PromptRenderer::new(Vec::new());
       let mut app = TerminalApp::new(OcppVersion::V2_1);

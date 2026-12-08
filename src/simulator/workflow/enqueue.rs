@@ -11,15 +11,15 @@ use super::super::payloads::{
   to_value,
 };
 use super::super::{
-  BootReason, ConnectorState, ConnectorStatus, IdTokenType, OcppVersion,
-  OutgoingAction, PendingContext, QueuedCall, ReadingContext, Result,
-  Simulator, StatusNotificationErrorCode, TransactionEventRequest,
-  TransactionState, TxEventType, UiLogLevel, Value, anyhow, now_timestamp,
+  BootReason, ConnectorState, ConnectorStatus, Engine, IdTokenType, LogLevel,
+  OcppVersion, OutgoingAction, PendingContext, QueuedCall, ReadingContext,
+  Result, StatusNotificationErrorCode, TransactionEventRequest,
+  TransactionState, TxEventType, Value, anyhow, now_timestamp,
   validate_boot_notification_fields, validate_data_transfer_fields,
   validate_outbound_id_token,
 };
 
-impl Simulator {
+impl Engine {
   /// Enqueues a CALL with its payload and post-response context.
   pub(in crate::simulator) fn enqueue_call(
     &mut self,
@@ -34,6 +34,11 @@ impl Simulator {
 
     let limit = self.config.outbound_queue_limit;
     self.queue.push_back(QueuedCall {
+      operation_id: self.operation_origin(),
+      operation: self
+        .dispatch
+        .as_ref()
+        .map(|dispatch| dispatch.operation.clone()),
       action: action.to_string(),
       payload,
       context,
@@ -41,15 +46,27 @@ impl Simulator {
     });
     if limit != 0 && self.queue.len() == limit {
       self.log(
-        UiLogLevel::Warn,
+        LogLevel::Warn,
         format!(
           "Outbound OCPP queue reached limit {limit}; later messages will be \
           dropped until the CSMS responds."
         ),
       );
     }
-    self.emit_runtime_state();
+    self.emit_diagnostic_work();
     true
+  }
+
+  /// A submitted operation must reserve capacity before a local change that
+  /// requires reporting. The single state owner keeps this check atomic.
+  pub(in crate::simulator) fn ensure_operation_capacity(
+    &mut self,
+    action: &str,
+  ) -> Result<()> {
+    if self.dispatch.is_some() {
+      self.ensure_outbound_queue_capacity(action)?;
+    }
+    Ok(())
   }
 
   pub(in crate::simulator) fn ensure_outbound_queue_capacity(
@@ -95,14 +112,18 @@ impl Simulator {
   }
 
   fn log_outbound_queue_limit_reached(&mut self, action: &str, limit: usize) {
+    self.reject_operation(
+      crate::ErrorKind::QueueFull,
+      "Outbound OCPP queue is full.",
+    );
     self.log(
-      UiLogLevel::Warn,
+      LogLevel::Warn,
       format!(
         "Outbound OCPP queue limit {limit} reached; dropping {action} \
         request."
       ),
     );
-    self.emit_runtime_state();
+    self.emit_diagnostic_work();
   }
 
   /// Enqueues a protocol-version-specific `BootNotification` request.
@@ -187,21 +208,20 @@ impl Simulator {
     &mut self,
     vendor_id: &str,
     message_id: Option<&str>,
-    data: Option<&str>,
+    data: Option<&Value>,
   ) -> Result<()> {
     validate_data_transfer_fields(vendor_id, message_id)
       .map_err(anyhow::Error::msg)?;
-    let payload = match self.config.protocol {
-      OcppVersion::V1_6 => {
-        Self::data_transfer_v1_6_payload(vendor_id, message_id, data)
-      }
-      OcppVersion::V2_0_1 => {
-        Self::data_transfer_v2_0_1_payload(vendor_id, message_id, data)
-      }
-      OcppVersion::V2_1 => {
-        Self::data_transfer_v2_1_payload(vendor_id, message_id, data)
-      }
-    };
+    if self.config.protocol == OcppVersion::V1_6
+      && data.is_some_and(|value| !value.is_string())
+    {
+      return Err(anyhow!("OCPP 1.6 DataTransfer data must be a string."));
+    }
+    let payload = to_value(&DataTransferRequestPayload {
+      vendor_id,
+      message_id,
+      data,
+    });
     self.enqueue_call(
       OutgoingAction::DataTransfer.as_str(),
       payload,
@@ -522,42 +542,6 @@ impl Simulator {
         id_token,
         token_type: IdTokenType::Central.as_str(),
       },
-    })
-  }
-
-  fn data_transfer_v1_6_payload(
-    vendor_id: &str,
-    message_id: Option<&str>,
-    data: Option<&str>,
-  ) -> Value {
-    Self::data_transfer_payload(vendor_id, message_id, data)
-  }
-
-  fn data_transfer_v2_0_1_payload(
-    vendor_id: &str,
-    message_id: Option<&str>,
-    data: Option<&str>,
-  ) -> Value {
-    Self::data_transfer_payload(vendor_id, message_id, data)
-  }
-
-  fn data_transfer_v2_1_payload(
-    vendor_id: &str,
-    message_id: Option<&str>,
-    data: Option<&str>,
-  ) -> Value {
-    Self::data_transfer_payload(vendor_id, message_id, data)
-  }
-
-  fn data_transfer_payload(
-    vendor_id: &str,
-    message_id: Option<&str>,
-    data: Option<&str>,
-  ) -> Value {
-    to_value(&DataTransferRequestPayload {
-      vendor_id,
-      message_id,
-      data,
     })
   }
 

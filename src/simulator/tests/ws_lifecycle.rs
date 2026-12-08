@@ -26,10 +26,11 @@ async fn local_security_configuration_reconnects_without_exposing_passwords() {
     simulator.connected = true;
     let outcome = simulator
       .handle_connected_command(
-        SimulatorCommand::SetConfiguration {
+        Command::SetConfiguration {
           key: "BasicAuthPassword".to_string(),
           value: password.to_string(),
-        },
+        }
+        .into(),
         &mut write,
       )
       .await
@@ -114,7 +115,7 @@ async fn capture_inbound_call_response(
   protocol: OcppVersion,
   action: &str,
   payload: Value,
-) -> (OcppFrame, Simulator) {
+) -> (OcppFrame, Engine) {
   let (frame, simulator, _events) =
     capture_inbound_call_response_with_events(protocol, false, action, payload)
       .await;
@@ -126,7 +127,7 @@ async fn capture_inbound_call_response_with_strict(
   strict: bool,
   action: &str,
   payload: Value,
-) -> (OcppFrame, Simulator) {
+) -> (OcppFrame, Engine) {
   let (frame, simulator, _events) = capture_inbound_call_response_with_events(
     protocol, strict, action, payload,
   )
@@ -139,7 +140,7 @@ async fn capture_inbound_call_response_with_events(
   strict: bool,
   action: &str,
   payload: Value,
-) -> (OcppFrame, Simulator, Vec<UiEvent>) {
+) -> (OcppFrame, Engine, Vec<Diagnostic>) {
   let (mut write, _read, _server_write, mut server_read) =
     in_memory_ws_pair().await;
   let (mut simulator, mut ui_rx) =
@@ -162,7 +163,7 @@ async fn capture_inbound_call_response_with_events(
 async fn capture_ws_text_response_with_events(
   protocol: OcppVersion,
   text: String,
-) -> (OcppFrame, Simulator, Vec<UiEvent>) {
+) -> (OcppFrame, Engine, Vec<Diagnostic>) {
   let (mut write, _read, _server_write, mut server_read) =
     in_memory_ws_pair().await;
   let (mut simulator, mut ui_rx) =
@@ -185,7 +186,7 @@ async fn capture_ws_text_response_with_events(
 async fn capture_ws_text_events(
   protocol: OcppVersion,
   text: String,
-) -> Vec<UiEvent> {
+) -> Vec<Diagnostic> {
   let (mut write, read, _server_write, _server_read) =
     in_memory_ws_pair().await;
   let (mut simulator, mut ui_rx) =
@@ -205,11 +206,11 @@ async fn capture_ws_text_events(
   events
 }
 
-fn assert_trace_redacted(events: &[UiEvent], secret: &str) {
+fn assert_trace_redacted(events: &[Diagnostic], secret: &str) {
   let log_messages = events
     .iter()
     .filter_map(|event| {
-      if let UiEvent::Log { message, .. } = event {
+      if let Diagnostic::Log { message, .. } = event {
         Some(message.as_str())
       } else {
         None
@@ -228,11 +229,11 @@ fn assert_trace_redacted(events: &[UiEvent], secret: &str) {
   );
 }
 
-fn assert_log_contains(events: &[UiEvent], expected: &str) {
+fn assert_log_contains(events: &[Diagnostic], expected: &str) {
   let log_messages = events
     .iter()
     .filter_map(|event| {
-      if let UiEvent::Log { message, .. } = event {
+      if let Diagnostic::Log { message, .. } = event {
         Some(message.as_str())
       } else {
         None
@@ -719,7 +720,7 @@ async fn boot_retry_is_prioritized_when_registration_is_not_accepted() {
 
   simulator.enqueue_heartbeat();
   simulator
-    .handle_common_command(SimulatorCommand::Boot, true)
+    .handle_common_command(Command::Boot, true)
     .expect("boot command");
   assert_eq!(
     simulator
@@ -1474,9 +1475,11 @@ async fn offline_v2_x_transaction_stays_local_after_connecting() {
 
     simulator
       .handle_common_command(
-        SimulatorCommand::StopTransaction {
+        Command::StopTransaction {
           connector: 1,
+          expected_local_id: None,
           reason: None,
+          require_online: false,
         },
         true,
       )
@@ -2123,8 +2126,8 @@ async fn strict_mode_warns_when_request_schema_is_missing() {
   assert!(events.iter().any(|event| {
     matches!(
       event,
-      UiEvent::Log {
-        level: UiLogLevel::Warn,
+      Diagnostic::Log {
+        level: LogLevel::Warn,
         message,
       } if message.contains("Strict schema coverage is missing")
         && message.contains("TotallyUnknown")
@@ -2591,7 +2594,7 @@ async fn call_error_logs_escape_control_characters() {
   let log_messages = events
     .iter()
     .filter_map(|event| {
-      if let UiEvent::Log { message, .. } = event {
+      if let Diagnostic::Log { message, .. } = event {
         Some(message)
       } else {
         None
@@ -2904,6 +2907,79 @@ async fn request_start_existing_transaction_rejects_full_queue() {
     assert_eq!(tx.remote_start_id, None);
     assert_eq!(simulator.queue.len(), 1);
   }
+}
+
+#[tokio::test]
+async fn protocol_observers_match_same_id_exchanges_by_direction() {
+  use crate::simulator::events::Publisher;
+  use crate::{
+    Direction, EventKind, MessageKind, ObservationError, ProtocolObservation,
+  };
+
+  let mut simulator = simulator_for_tests();
+  let (publisher, _, mut events) = Publisher::new(simulator.config.protocol);
+  simulator.observations = Some(publisher);
+  simulator.connected = true;
+  let (mut write, _read, _server_write, _server_read) =
+    in_memory_ws_pair().await;
+  simulator.enqueue_heartbeat();
+  simulator.try_send_next(&mut write).await.unwrap();
+  let id = simulator.pending.as_ref().unwrap().message_id.clone();
+
+  // The peer may use the same ID for a CALL while our request is in flight.
+  let remote = build_call(&id, "GetLocalListVersion", &json!({}));
+  simulator.handle_ws_text(remote, &mut write).await.unwrap();
+  let heartbeat = build_call_result(
+    &id,
+    &json!({
+      "currentTime": "2026-11-27T12:00:00Z",
+    }),
+  );
+  simulator
+    .handle_ws_text(heartbeat, &mut write)
+    .await
+    .unwrap();
+  drop(simulator);
+
+  let mut exchanges = Vec::<ProtocolObservation>::new();
+  loop {
+    match events.recv().await {
+      Ok(event) => {
+        if let EventKind::Protocol(frame) = event.kind {
+          assert_eq!(frame.message_id.as_deref(), Some(id.as_str()));
+          assert!(frame.operation_id.is_none());
+          exchanges.push(frame);
+        }
+      }
+      Err(ObservationError::Closed) => break,
+      Err(error) => panic!("{error}"),
+    }
+  }
+  let metadata: Vec<_> = exchanges
+    .iter()
+    .map(|frame| (frame.direction, frame.kind, frame.action.as_deref()))
+    .collect();
+  assert_eq!(
+    metadata,
+    [
+      (Direction::Outgoing, MessageKind::Call, Some("Heartbeat")),
+      (
+        Direction::Incoming,
+        MessageKind::Call,
+        Some("GetLocalListVersion")
+      ),
+      (
+        Direction::Outgoing,
+        MessageKind::CallResult,
+        Some("GetLocalListVersion")
+      ),
+      (
+        Direction::Incoming,
+        MessageKind::CallResult,
+        Some("Heartbeat")
+      ),
+    ]
+  );
 }
 
 #[tokio::test]

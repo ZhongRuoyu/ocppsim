@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use clap::Parser;
 
 use super::*;
-use crate::args::{Cli, ResolvedCliArgs};
+use crate::terminal::args::{Cli, ResolvedCliArgs};
 
 static FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -46,11 +46,11 @@ impl Drop for ProfileFile {
 
 fn configured_simulator(
   args: &ResolvedCliArgs,
-) -> (Simulator, mpsc::UnboundedReceiver<UiEvent>) {
-  let config = SimulatorConfig::from_resolved(args).unwrap();
+) -> (Engine, mpsc::UnboundedReceiver<Diagnostic>) {
+  let config = args.simulator_settings().unwrap().into_config();
   let (ui_tx, ui_rx) = mpsc::unbounded_channel();
   let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-  (Simulator::new(config, ui_tx, cmd_tx), ui_rx)
+  (Engine::new(config, ui_tx, cmd_tx), ui_rx)
 }
 
 #[tokio::test]
@@ -148,7 +148,8 @@ vendor = "vendor-b"
   let b = file.resolve(Some("b"), &[]).unwrap();
   let (mut simulator, _events) = configured_simulator(&a);
   simulator.apply_connection_config(
-    SimulatorConnectionConfig::from_resolved(&b)
+    b.simulator_settings()
+      .map(crate::SimulatorSettings::connection_config)
       .unwrap()
       .unwrap(),
   );
@@ -171,7 +172,8 @@ vendor = "vendor-b"
     .set_local_configuration("CpoName", "runtime-cpo")
     .unwrap();
   simulator.apply_connection_config(
-    SimulatorConnectionConfig::from_resolved(&a)
+    a.simulator_settings()
+      .map(crate::SimulatorSettings::connection_config)
       .unwrap()
       .unwrap(),
   );
@@ -190,7 +192,8 @@ vendor = "vendor-b"
     .set_local_configuration("CpoName", "runtime-cpo")
     .unwrap();
   simulator.apply_connection_config(
-    SimulatorConnectionConfig::from_resolved(&b)
+    b.simulator_settings()
+      .map(crate::SimulatorSettings::connection_config)
       .unwrap()
       .unwrap(),
   );
@@ -202,7 +205,8 @@ vendor = "vendor-b"
   );
   assert_eq!(simulator.security.cpo_name, "runtime-cpo");
   simulator.apply_connection_config(
-    SimulatorConnectionConfig::from_resolved(&a)
+    a.simulator_settings()
+      .map(crate::SimulatorSettings::connection_config)
       .unwrap()
       .unwrap(),
   );
@@ -245,17 +249,13 @@ HeartbeatInterval = 40
   assert_eq!(simulator.heartbeat.as_ref().unwrap().seconds, 50);
   assert_eq!(conflict_warnings(&mut events).len(), 2);
   let next = args.resolve_profile_for_connect("example").unwrap();
-  let config = SimulatorConnectionConfig::from_resolved(&next)
-    .unwrap()
-    .unwrap();
+  let settings = next.simulator_settings().unwrap();
   let (_cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
   // The invalid URL stops before network I/O, after applying the profile.
   assert!(
     simulator
       .handle_offline_command(
-        SimulatorCommand::Connect {
-          config: Some(Box::new(config)),
-        },
+        Command::Connect(Some(settings.try_into().unwrap())).into(),
         &mut cmd_rx
       )
       .await
@@ -269,12 +269,12 @@ HeartbeatInterval = 40
 }
 
 fn conflict_warnings(
-  events: &mut mpsc::UnboundedReceiver<UiEvent>,
+  events: &mut mpsc::UnboundedReceiver<Diagnostic>,
 ) -> Vec<String> {
   let mut warnings = Vec::new();
   while let Ok(event) = events.try_recv() {
-    if let UiEvent::Log {
-      level: UiLogLevel::Warn,
+    if let Diagnostic::Log {
+      level: LogLevel::Warn,
       message,
     } = event
       && message.contains("conflicts")
@@ -295,8 +295,13 @@ fn invalid_profile_configs_fail_before_runtime_configuration_is_created() {
   ] {
     let file = ProfileFile::new(&format!("[configs]\n{value}\n"));
     let resolved = file.resolve(None, &[]).unwrap();
-    assert!(SimulatorConfig::from_resolved(&resolved).is_err());
-    assert!(SimulatorConnectionConfig::from_resolved(&resolved).is_err());
+    assert!(resolved.simulator_settings().is_err());
+    assert!(
+      resolved
+        .simulator_settings()
+        .map(crate::SimulatorSettings::connection_config)
+        .is_err()
+    );
   }
   let file = ProfileFile::new(
     r#"
@@ -307,5 +312,5 @@ BasicAuthPassword = "abcdefghijklmnop!"
   );
   assert!(file.resolve(None, &[]).is_err());
   let resolved = file.resolve(None, &["--protocol", "2.1"]).unwrap();
-  assert!(SimulatorConfig::from_resolved(&resolved).is_ok());
+  assert!(resolved.simulator_settings().is_ok());
 }

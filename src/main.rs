@@ -1,7 +1,7 @@
 use anyhow::Result;
 
 #[tokio::main]
-/// Starts the Tokio runtime and delegates to the library entrypoint.
+/// Starts the Tokio runtime and delegates to the terminal interface.
 async fn main() -> Result<()> {
-  ocppsim::run().await
+  ocppsim::terminal::run().await
 }

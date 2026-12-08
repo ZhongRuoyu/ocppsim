@@ -1,4 +1,5 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use serde_json::json;
 
@@ -1231,7 +1232,7 @@ async fn v2_x_deauthorization_cannot_be_revived_by_late_authorization() {
 fn pending_v2_x_authorization(
   protocol: OcppVersion,
   event_type: TxEventType,
-) -> Simulator {
+) -> Engine {
   let mut simulator = simulator_for_tests_with_protocol(protocol);
   simulator
     .start_transaction(1, "TOKEN".to_string(), false, None, true)
@@ -1257,7 +1258,7 @@ fn pending_v2_x_authorization(
   simulator
 }
 
-fn assert_deauthorized_transaction(simulator: &Simulator) {
+fn assert_deauthorized_transaction(simulator: &Engine) {
   let state = &simulator.connectors[&1];
   let transaction = state.transaction.as_ref().expect("retained transaction");
   assert!(transaction.deauthorized);

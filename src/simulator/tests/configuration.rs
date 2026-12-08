@@ -19,10 +19,7 @@ async fn heartbeat_commands_keep_the_interval_and_origin_in_sync() {
         simulator.start_heartbeat(17);
       }
       simulator
-        .handle_common_command(
-          SimulatorCommand::StartHeartbeat { seconds: 20 },
-          false,
-        )
+        .handle_common_command(Command::StartHeartbeat { seconds: 20 }, false)
         .unwrap();
       assert_eq!(simulator.heartbeat.as_ref().unwrap().seconds, 20);
       let entry =
@@ -31,7 +28,7 @@ async fn heartbeat_commands_keep_the_interval_and_origin_in_sync() {
       assert_eq!(entry.origin, ConfigurationOrigin::Local);
       let expected = entry.clone();
       simulator
-        .handle_common_command(SimulatorCommand::StopHeartbeat, false)
+        .handle_common_command(Command::StopHeartbeat, false)
         .unwrap();
       assert!(simulator.heartbeat.is_none());
       assert_eq!(
@@ -55,10 +52,7 @@ async fn invalid_heartbeat_commands_preserve_the_running_timer() {
   for seconds in [0, 2_147_483_648, u64::MAX] {
     assert!(
       simulator
-        .handle_common_command(
-          SimulatorCommand::StartHeartbeat { seconds },
-          false,
-        )
+        .handle_common_command(Command::StartHeartbeat { seconds }, false,)
         .is_err()
     );
     assert_eq!(simulator.heartbeat.as_ref().unwrap().seconds, 10);
@@ -82,7 +76,7 @@ fn local_configuration_queries_show_origins_without_side_effects() {
       .unwrap();
     simulator
       .handle_common_command(
-        SimulatorCommand::SetConfiguration {
+        Command::SetConfiguration {
           key: "authorizeremotetxrequests".to_string(),
           value: "false".to_string(),
         },
@@ -96,10 +90,7 @@ fn local_configuration_queries_show_origins_without_side_effects() {
     let original = simulator.configuration.clone();
 
     simulator
-      .handle_common_command(
-        SimulatorCommand::GetConfiguration { key: None },
-        connected,
-      )
+      .handle_common_command(Command::GetConfiguration { key: None }, connected)
       .unwrap();
     let lines = drain_log_messages(&mut events);
     assert_eq!(lines.len(), simulator.configuration.len());
@@ -120,7 +111,7 @@ fn local_configuration_queries_show_origins_without_side_effects() {
 
     simulator
       .handle_common_command(
-        SimulatorCommand::GetConfiguration {
+        Command::GetConfiguration {
           key: Some("heartbeat-interval".to_string()),
         },
         connected,
@@ -155,7 +146,7 @@ fn local_configuration_changes_are_visible_to_csms_queries() {
     ] {
       simulator
         .handle_common_command(
-          SimulatorCommand::SetConfiguration {
+          Command::SetConfiguration {
             key: key.to_string(),
             value: value.to_string(),
           },
@@ -222,7 +213,7 @@ fn invalid_local_configuration_changes_preserve_state() {
       assert!(
         simulator
           .handle_common_command(
-            SimulatorCommand::SetConfiguration {
+            Command::SetConfiguration {
               key: key.to_string(),
               value: value.to_string(),
             },
@@ -257,7 +248,7 @@ async fn local_configuration_write_restarts_active_heartbeat() {
   simulator.start_heartbeat(10);
   simulator
     .handle_common_command(
-      SimulatorCommand::SetConfiguration {
+      Command::SetConfiguration {
         key: "HeartbeatInterval".to_string(),
         value: "25".to_string(),
       },
@@ -499,10 +490,7 @@ fn get_variables_v2_x_reads_configuration() {
   });
 }
 
-fn assert_get_variables_reads_configuration(
-  simulator: &Simulator,
-  schema: &str,
-) {
+fn assert_get_variables_reads_configuration(simulator: &Engine, schema: &str) {
   let response = simulator
     .get_variables_v2_x(&json!({
       "getVariableData": [
@@ -568,7 +556,7 @@ fn set_variables_v2_x_updates_configuration() {
 }
 
 fn assert_set_variables_updates_configuration(
-  mut simulator: Simulator,
+  mut simulator: Engine,
   schema: &str,
 ) {
   let response = simulator
@@ -614,7 +602,7 @@ fn assert_set_variables_updates_configuration(
 
 #[test]
 fn data_transfer_v1_6_rejects_missing_vendor() {
-  let error = Simulator::data_transfer_v1_6(&json!({}))
+  let error = Engine::data_transfer_v1_6(&json!({}))
     .expect_err("missing vendorId should fail");
   assert!(error.to_string().contains("vendorId is required"));
 }
@@ -622,7 +610,7 @@ fn data_transfer_v1_6_rejects_missing_vendor() {
 #[test]
 fn data_transfer_v2_x_rejects_missing_vendor() {
   for _protocol in v2_x_protocols() {
-    let error = Simulator::data_transfer_v2_x(&json!({}))
+    let error = Engine::data_transfer_v2_x(&json!({}))
       .expect_err("missing vendorId should fail");
     assert!(error.to_string().contains("vendorId is required"));
   }

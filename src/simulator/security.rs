@@ -3,6 +3,8 @@ use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 
+use anyhow::Context;
+
 use super::payloads::{
   CertificateHashDataChainPayload, CertificateHashDataPayload,
   GetInstalledCertificateIds_V2_X_Response,
@@ -15,13 +17,14 @@ use super::types::{
   SecurityEventNotificationState,
 };
 use super::{
-  CertificateType, OcppVersion, OutgoingAction, PendingContext, ResponseStatus,
-  Result, Simulator, UiLogLevel, Value, anyhow, normalize_identifier,
-  now_timestamp, required_i64_field, required_string_field,
+  CertificateType, Engine, LogLevel, OcppVersion, OutgoingAction,
+  PendingContext, ResponseStatus, Result, SimulatorConfig, Value, anyhow,
+  normalize_identifier, now_timestamp, required_i64_field,
+  required_string_field,
 };
-use anyhow::Context as _;
 use base64::Engine as _;
 use http::HeaderValue;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ClientConfig, PeerIncompatible, RootCertStore};
 use tokio_tungstenite::Connector;
@@ -42,47 +45,143 @@ const SIMULATED_CSR: &str = concat!(
 );
 const MAX_INSTALL_CERTIFICATE_LENGTH: usize = 5_500;
 
-impl Simulator {
+/// Validates an embedded instance's target without opening files or sockets.
+pub(in crate::simulator) fn validate_configured_connection(
+  config: &SimulatorConfig,
+) -> Result<()> {
+  if config.client_cert_path.is_some() != config.client_key_path.is_some() {
+    return Err(anyhow!(
+      "Client certificate authentication requires both a certificate and \
+      private key."
+    ));
+  }
+  let url = match (config.ws_url.as_deref(), config.cp_id.as_deref()) {
+    (None, None) => None,
+    (Some(_), Some(_)) => {
+      let url = config
+        .connection_url()
+        .map_err(|error| anyhow!("Invalid WebSocket URL: {error}."))?;
+      if !matches!(url.scheme(), "ws" | "wss") || url.host_str().is_none() {
+        return Err(anyhow!("WebSocket URL must use ws:// or wss://."));
+      }
+      Some(url)
+    }
+    _ => {
+      return Err(anyhow!(
+        "A connection target requires both a WebSocket URL and charge point ID."
+      ));
+    }
+  };
+  validate_connection_security(
+    config.security_profile,
+    config.basic_auth_password.as_deref(),
+    config.cp_id.as_deref(),
+    config.client_cert_path.as_deref(),
+    config.client_key_path.as_deref(),
+    url.as_ref(),
+  )
+}
+
+fn validate_connection_security(
+  profile: Option<u8>,
+  password: Option<&str>,
+  cp_id: Option<&str>,
+  client_cert: Option<&Path>,
+  client_key: Option<&Path>,
+  url: Option<&Url>,
+) -> Result<()> {
+  let Some(profile) = profile else {
+    return Ok(());
+  };
+  match profile {
+    1 if url.is_some_and(|url| url.scheme() != "ws") => Err(anyhow!(
+      "Security profile 1 requires a ws:// URL with HTTP Basic \
+      authentication."
+    )),
+    2 | 3 if url.is_some_and(|url| url.scheme() != "wss") => {
+      Err(anyhow!("Security profile {profile} requires a wss:// URL."))
+    }
+    1 | 2 => {
+      if password.is_none() {
+        return Err(anyhow!(
+          "Security profile {profile} requires a basic auth password."
+        ));
+      }
+      if let Some(url) = url {
+        validate_basic_auth_url_identity(profile, url, cp_id)?;
+      }
+      Ok(())
+    }
+    3 => {
+      if client_cert.is_none() || client_key.is_none() {
+        return Err(anyhow!(
+          "Security profile 3 requires --client-cert and --client-key."
+        ));
+      }
+      Ok(())
+    }
+    _ => Err(anyhow!("Unsupported security profile {profile}.")),
+  }
+}
+
+fn validated_basic_auth_identity(
+  profile: u8,
+  cp_id: Option<&str>,
+) -> Result<&str> {
+  let Some(cp_id) = cp_id else {
+    return Err(anyhow!(
+      "Security profile {profile} requires a charge point ID."
+    ));
+  };
+  if cp_id.contains(':') {
+    return Err(anyhow!(
+      "Security profile {profile} requires a charge point ID without `:` \
+      for HTTP Basic authentication."
+    ));
+  }
+  Ok(cp_id)
+}
+
+fn validate_basic_auth_url_identity(
+  profile: u8,
+  url: &Url,
+  cp_id: Option<&str>,
+) -> Result<()> {
+  let cp_id = validated_basic_auth_identity(profile, cp_id)?;
+  let url_identity = final_path_segment(url).ok_or_else(|| {
+    anyhow!(
+      "Security profile {profile} requires an OCPP-J URL path identity \
+      matching the charge point ID."
+    )
+  })?;
+  let Some(decoded_identity) = percent_decode_path_segment(url_identity) else {
+    return Err(anyhow!(
+      "Security profile {profile} requires a valid UTF-8 OCPP-J URL path \
+      identity."
+    ));
+  };
+  if decoded_identity == cp_id {
+    return Ok(());
+  }
+  Err(anyhow!(
+    "Security profile {profile} requires the Basic Auth username to match \
+    the final OCPP-J URL path identity."
+  ))
+}
+
+impl Engine {
   pub(in crate::simulator) fn validate_connection_security(
     &self,
     url: &Url,
   ) -> Result<()> {
-    let Some(profile) = self.security.security_profile else {
-      return Ok(());
-    };
-    let scheme = url.scheme();
-    match profile {
-      1 if scheme != "ws" => {
-        return Err(anyhow!(
-          "Security profile 1 requires a ws:// URL with HTTP Basic \
-          authentication."
-        ));
-      }
-      2 | 3 if scheme != "wss" => {
-        return Err(anyhow!(
-          "Security profile {profile} requires a wss:// URL."
-        ));
-      }
-      1 | 2 => {
-        if self.security.basic_auth_password.is_none() {
-          return Err(anyhow!(
-            "Security profile {profile} requires a basic auth password."
-          ));
-        }
-        self.validate_basic_auth_url_identity(profile, url)?;
-      }
-      3 => {
-        if self.config.client_cert_path.is_none()
-          || self.config.client_key_path.is_none()
-        {
-          return Err(anyhow!(
-            "Security profile 3 requires --client-cert and --client-key."
-          ));
-        }
-      }
-      _ => return Err(anyhow!("Unsupported security profile {profile}.")),
-    }
-    Ok(())
+    validate_connection_security(
+      self.security.security_profile,
+      self.security.basic_auth_password.as_deref(),
+      self.config.cp_id.as_deref(),
+      self.config.client_cert_path.as_deref(),
+      self.config.client_key_path.as_deref(),
+      Some(url),
+    )
   }
 
   pub(in crate::simulator) fn basic_auth_header(
@@ -127,55 +226,14 @@ impl Simulator {
     &self,
     profile: u8,
   ) -> Result<&str> {
-    let Some(cp_id) = self.config.cp_id.as_deref() else {
-      return Err(anyhow!(
-        "Security profile {profile} requires a charge point ID."
-      ));
-    };
-    if cp_id.contains(':') {
-      return Err(anyhow!(
-        "Security profile {profile} requires a charge point ID without `:` \
-        for HTTP Basic authentication."
-      ));
-    }
-    Ok(cp_id)
-  }
-
-  fn validate_basic_auth_url_identity(
-    &self,
-    profile: u8,
-    url: &Url,
-  ) -> Result<()> {
-    let cp_id = self.validated_basic_auth_identity(profile)?;
-    let url_identity = final_path_segment(url).ok_or_else(|| {
-      anyhow!(
-        "Security profile {profile} requires an OCPP-J URL path identity \
-        matching the charge point ID."
-      )
-    })?;
-    let Some(decoded_identity) = percent_decode_path_segment(url_identity)
-    else {
-      return Err(anyhow!(
-        "Security profile {profile} requires a valid UTF-8 OCPP-J URL path \
-        identity."
-      ));
-    };
-
-    if decoded_identity == cp_id {
-      return Ok(());
-    }
-
-    Err(anyhow!(
-      "Security profile {profile} requires the Basic Auth username to match \
-      the final OCPP-J URL path identity."
-    ))
+    validated_basic_auth_identity(profile, self.config.cp_id.as_deref())
   }
 
   /// Own the TLS inputs so the engine can service commands during file I/O.
   pub(super) fn websocket_connector(
     &self,
     url: &Url,
-  ) -> impl Future<Output = Result<Option<Connector>>> + use<> {
+  ) -> impl Future<Output = Result<Connector>> + use<> {
     let files = (url.scheme() == "wss").then(|| {
       (
         self.config.ca_cert_path.clone(),
@@ -183,14 +241,11 @@ impl Simulator {
         self.config.client_key_path.clone(),
       )
     });
-    let diagnostics = self.ui_tx.clone();
+    let diagnostics = self.diagnostics.clone();
     async move {
       let Some((ca, cert, key)) = files else {
-        return Ok(Some(Connector::Plain));
+        return Ok(Connector::Plain);
       };
-      if ca.is_none() && cert.is_none() && key.is_none() {
-        return Ok(None);
-      }
       // Dropping the attempt also cancels preparation still waiting for a
       // blocking worker. An OS file read already in progress can finish there.
       let mut preparation = tokio::task::JoinSet::new();
@@ -209,12 +264,10 @@ impl Simulator {
         .await
         .expect("one TLS preparation task")?;
       if let Some(warning) = warning {
-        let _ = diagnostics.send(super::UiEvent::Log {
-          level: UiLogLevel::Warn,
-          message: crate::sensitive::sanitize_log_text(&warning),
-        });
+        let _ =
+          diagnostics.send(super::Diagnostic::log(LogLevel::Warn, &warning));
       }
-      result.map(Some)
+      result
     }
   }
 
@@ -244,7 +297,24 @@ impl Simulator {
       }
     }
 
-    let builder = ClientConfig::builder().with_root_certificates(root_store);
+    // Prefer AWS-LC when Cargo unifies both fallback features.
+    let provider = CryptoProvider::get_default().cloned();
+    #[cfg(feature = "tls-aws-lc-rs")]
+    let provider = provider.or_else(|| {
+      Some(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+    });
+    #[cfg(feature = "tls-ring")]
+    let provider = provider
+      .or_else(|| Some(Arc::new(rustls::crypto::ring::default_provider())));
+    let provider = provider.ok_or_else(|| {
+      anyhow!(
+        "Install a rustls provider or enable the tls-ring or tls-aws-lc-rs \
+         feature for TLS."
+      )
+    })?;
+    let builder = ClientConfig::builder_with_provider(provider)
+      .with_safe_default_protocol_versions()?
+      .with_root_certificates(root_store);
     let config = match (client_cert, client_key) {
       (Some(cert_path), Some(key_path)) => builder
         .with_client_auth_cert(
@@ -388,7 +458,7 @@ impl Simulator {
 
     if dropped_unsent > 0 {
       self.log(
-        UiLogLevel::Warn,
+        LogLevel::Warn,
         format!(
           "Security event limit {limit} reached; dropped {dropped_unsent} \
           unsent event(s)."
@@ -643,7 +713,7 @@ impl Simulator {
       .and_then(Value::as_str)
       .ok_or_else(|| anyhow!("log.remoteLocation is required."))?;
     self.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       format!(
         "Received {log_type} GetLog request for {}",
         redact_url_secrets(location)
@@ -661,7 +731,7 @@ impl Simulator {
         .as_deref()
         .map_or_default(|info| format!(" ({info})"));
       self.log(
-        UiLogLevel::Info,
+        LogLevel::Info,
         format!(
           "Including {} recorded security event(s) in log export; \
             latest={} at {}{}.",
@@ -730,7 +800,7 @@ impl Simulator {
     }
 
     self.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       format!(
         "Received SignedUpdateFirmware request from {}",
         redact_url_secrets(location)

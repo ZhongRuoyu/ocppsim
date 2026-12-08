@@ -7,7 +7,10 @@ use serde_json::Value;
 use crate::ocpp::{ConfigurationKey, OcppVersion, ResponseStatus, StopReason};
 use crate::sensitive::REDACTED_VALUE;
 
-use super::{ConfigurationEntry, ConfigurationOrigin, SimulatorConfig};
+use super::{
+  ConfigurationEntry, ConfigurationOrigin, ErrorKind, OperationError,
+  SimulatorConfig,
+};
 
 pub(in crate::simulator) const REDACTED_SENSITIVE_VALUE: &str = REDACTED_VALUE;
 
@@ -316,19 +319,17 @@ pub(in crate::simulator) fn map_stop_reason_v2_x(
 pub(in crate::simulator) fn validate_negotiated_subprotocol<'a>(
   expected: &str,
   negotiated: Option<&'a str>,
-) -> Result<&'a str> {
-  let Some(actual) = negotiated else {
-    return Err(anyhow!(
-      "CSMS did not negotiate required WebSocket subprotocol `{expected}`."
-    ));
-  };
-  if actual != expected {
-    return Err(anyhow!(
-      "CSMS negotiated WebSocket subprotocol `{actual}` \
-      but `{expected}` was requested."
-    ));
-  }
-  Ok(actual)
+) -> Result<&'a str, OperationError> {
+  negotiated
+    .filter(|actual| *actual == expected)
+    .ok_or_else(|| {
+      OperationError::new(
+        ErrorKind::Protocol,
+        format!(
+          "CSMS did not negotiate required WebSocket subprotocol `{expected}`."
+        ),
+      )
+    })
 }
 
 /// Reads a required non-empty string field from an inbound request payload.

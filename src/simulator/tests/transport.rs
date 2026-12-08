@@ -1,10 +1,107 @@
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll, Wake, Waker};
 
 use futures_util::Sink;
+use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{Error, Message};
 
+use super::ws_lifecycle::in_memory_ws_pair;
 use super::*;
+use crate::simulator::events::Publisher;
+use crate::{EventKind, Observations, SimulatorHandle, Snapshot};
+#[cfg(feature = "terminal")]
+use {
+  crate::simulator::{handle_connected_loop_step, handle_offline_loop_step},
+  crate::terminal::submit_test_disconnect,
+  crate::{ConnectionState, Delivery, ErrorKind},
+  futures_util::{FutureExt, StreamExt},
+  http::header::SEC_WEBSOCKET_PROTOCOL,
+  tokio::net::{TcpListener, TcpStream},
+  tokio_tungstenite::tungstenite::handshake::server::{Request, Response},
+  tokio_tungstenite::{WebSocketStream, accept_hdr_async},
+};
+
+/// Capture the published state at the instant an event wakes a subscriber.
+struct CaptureSnapshot(Observations, OnceLock<Snapshot>);
+
+impl Wake for CaptureSnapshot {
+  fn wake(self: Arc<Self>) {
+    self.1.get_or_init(|| self.0.snapshot());
+  }
+}
+
+async fn snapshot_at_next_event(
+  observations: &Observations,
+  work: impl Future<Output = ()>,
+) -> (EventKind, Snapshot) {
+  let capture =
+    Arc::new(CaptureSnapshot(observations.clone(), OnceLock::new()));
+  let waker = Waker::from(capture.clone());
+  let mut events = observations.subscribe();
+  let mut event = std::pin::pin!(events.recv());
+  assert!(
+    event
+      .as_mut()
+      .poll(&mut Context::from_waker(&waker))
+      .is_pending()
+  );
+  work.await;
+  (event.await.unwrap().kind, capture.1.get().unwrap().clone())
+}
+
+#[tokio::test]
+async fn outgoing_events_publish_the_pending_request_and_applied_config() {
+  let (mut write, _read, _server_write, _server_read) =
+    in_memory_ws_pair().await;
+  let mut engine = simulator_for_tests();
+  let (publisher, observations, _) = Publisher::new(engine.config.protocol);
+  engine.initialize_observations(publisher);
+  engine.connected = true;
+  let (commands, mut queue) = mpsc::unbounded_channel();
+  let (interrupt, _) = tokio::sync::watch::channel(None);
+  let handle = SimulatorHandle::new(commands, interrupt, observations.clone());
+  let heartbeat = handle.heartbeat().unwrap();
+  engine
+    .handle_connected_command(queue.try_recv().unwrap(), &mut write)
+    .await
+    .unwrap();
+  let (event, sent) = snapshot_at_next_event(&observations, async {
+    engine.try_send_next(&mut write).await.unwrap();
+  })
+  .await;
+  let EventKind::Protocol(call) = event else {
+    panic!("expected a CALL")
+  };
+  assert_eq!(sent.queue_depth, 0);
+  let pending = sent.pending.unwrap();
+  assert_eq!(pending.operation_id, Some(heartbeat.id()));
+  assert_eq!(Some(pending.message_id), call.message_id);
+
+  let (event, replied) = snapshot_at_next_event(&observations, async {
+    engine
+      .handle_incoming_call(
+        &mut write,
+        "change",
+        "ChangeConfiguration",
+        json!({"key": "CpoName", "value": "New operator"}),
+      )
+      .await
+      .unwrap();
+  })
+  .await;
+  let EventKind::Protocol(reply) = event else {
+    panic!("expected a reply")
+  };
+  assert_eq!(reply.kind, crate::MessageKind::CallResult);
+  assert_eq!(reply.message_id.as_deref(), Some("change"));
+  assert_eq!(
+    replied.configuration[&crate::ConfigurationKey::CpoName]
+      .value
+      .as_deref(),
+    Some("New operator")
+  );
+}
 
 struct StalledSink;
 
@@ -47,7 +144,7 @@ async fn stalled_text_and_pong_writes_disconnect_on_timeout() {
     simulator.send_text(
       &mut write,
       "[]".to_string(),
-      UiLogLevel::Tx,
+      LogLevel::Tx,
       "test".to_string(),
     ),
   )
@@ -57,6 +154,8 @@ async fn stalled_text_and_pong_writes_disconnect_on_timeout() {
   assert!(error.to_string().contains("WebSocket write timed out"));
 
   let mut outcome = crate::simulator::CommandOutcome::Continue;
+  let (publisher, _, mut events) = Publisher::new(simulator.config.protocol);
+  simulator.observations = Some(publisher);
   let disconnected = tokio::time::timeout(
     Duration::from_secs(1),
     crate::simulator::handle_connected_ws_message(
@@ -72,6 +171,14 @@ async fn stalled_text_and_pong_writes_disconnect_on_timeout() {
     disconnected,
     "a partially written connection must be dropped"
   );
+  let event = timeout(Duration::from_secs(1), events.recv())
+    .await
+    .unwrap()
+    .unwrap();
+  assert!(matches!(
+    event.kind,
+    EventKind::RuntimeError(crate::RuntimeFault::WriteFailed)
+  ));
 }
 
 #[tokio::test]
@@ -91,11 +198,11 @@ async fn dropping_simulator_cancels_heartbeat_task() {
   let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
   let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
   let mut simulator =
-    Simulator::new(simulator_test_config(OcppVersion::V1_6), ui_tx, cmd_tx);
+    Engine::new(simulator_test_config(OcppVersion::V1_6), ui_tx, cmd_tx);
   simulator.start_heartbeat(10);
   assert!(matches!(
     cmd_rx.recv().await,
-    Some(SimulatorCommand::HeartbeatTick)
+    Some(EngineMessage::HeartbeatTick)
   ));
   drop(simulator);
 
@@ -107,27 +214,234 @@ async fn dropping_simulator_cancels_heartbeat_task() {
   );
 }
 
+#[cfg(feature = "terminal")]
+#[tokio::test]
+async fn terminal_disconnect_interrupts_a_stalled_write_and_allows_reconnect() {
+  const DEADLINE: Duration = Duration::from_secs(2);
+  let protocol = OcppVersion::V1_6;
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let mut config = simulator_test_config(protocol);
+  config.ws_url = Some(format!("ws://{}/ocpp", listener.local_addr().unwrap()));
+  let (diagnostics, mut log_rx) = mpsc::unbounded_channel();
+  let (commands, mut cmd_rx) = mpsc::unbounded_channel();
+  let (interrupt, interrupted) = tokio::sync::watch::channel(None);
+  let (publisher, observations, mut events) = Publisher::new(protocol);
+  let handle = SimulatorHandle::new(commands.clone(), interrupt, observations);
+  let mut engine = Engine::new(config, diagnostics, commands);
+  engine.connected = true;
+  engine.observations = Some(publisher);
+  engine.interrupt_write = Some(interrupted);
+  let mut heartbeat = handle.heartbeat().unwrap();
+  engine
+    .handle_connected_command(cmd_rx.try_recv().unwrap(), &mut StalledSink)
+    .await
+    .unwrap();
+
+  {
+    let mut sink = StalledSink;
+    let write = engine.send_next_or_disconnect(&mut sink);
+    tokio::pin!(write);
+    assert!(futures_util::poll!(&mut write).is_pending());
+    submit_test_disconnect(&handle);
+    assert!(!timeout(DEADLINE, write).await.unwrap());
+  }
+  let error = heartbeat.wait_for(DEADLINE).await.unwrap().unwrap_err();
+  assert_eq!(error.kind(), ErrorKind::Interrupted);
+  assert_eq!(error.delivery(), Delivery::Uncertain);
+  assert_eq!(error.message_id(), Some("m1"));
+
+  let mut connection = None;
+  assert!(
+    timeout(
+      DEADLINE,
+      handle_offline_loop_step(&mut engine, &mut cmd_rx, &mut connection),
+    )
+    .await
+    .expect("the queued disconnect must be processed before its deadline")
+  );
+  assert!(
+    cmd_rx.try_recv().is_err(),
+    "repeat disconnect must coalesce"
+  );
+  assert_eq!(
+    handle.observations().snapshot().connection,
+    ConnectionState::Disconnected
+  );
+  assert_eq!(drain_log_messages(&mut log_rx), ["Disconnected."]);
+  while let Some(Ok(event)) = events.recv().now_or_never() {
+    assert!(!matches!(event.kind, EventKind::RuntimeError(_)));
+  }
+  let mut connect = handle.connect().unwrap();
+  let (running, mut peer) = timeout(DEADLINE, async {
+    tokio::join!(
+      handle_offline_loop_step(&mut engine, &mut cmd_rx, &mut connection),
+      accept_reconnect(&listener, protocol),
+    )
+  })
+  .await
+  .unwrap();
+  assert!(running);
+  connect.wait_for(DEADLINE).await.unwrap().unwrap();
+  assert!(
+    !engine
+      .interrupt_write
+      .as_ref()
+      .unwrap()
+      .has_changed()
+      .unwrap()
+  );
+  let write = &mut connection.as_mut().unwrap().write;
+  assert!(
+    timeout(DEADLINE, engine.send_next_or_disconnect(write))
+      .await
+      .unwrap()
+  );
+  let boot = timeout(DEADLINE, peer.next())
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+  assert!(boot.to_text().unwrap().contains("BootNotification"));
+
+  submit_test_disconnect(&handle);
+  timeout(
+    DEADLINE,
+    finish_graceful_close(&mut engine, &mut cmd_rx, &mut connection, &mut peer),
+  )
+  .await
+  .expect("the peer must receive a close frame");
+}
+
+#[cfg(feature = "terminal")]
+async fn finish_graceful_close(
+  engine: &mut Engine,
+  commands: &mut mpsc::UnboundedReceiver<EngineMessage>,
+  connection: &mut Option<super::super::Connection>,
+  peer: &mut WebSocketStream<TcpStream>,
+) {
+  let mut tick = tokio::time::interval(Duration::from_millis(200));
+  while connection.is_some() {
+    assert!(
+      handle_connected_loop_step(engine, commands, &mut tick, connection).await
+    );
+  }
+  assert!(matches!(
+    peer.next().await.unwrap().unwrap(),
+    Message::Close(_)
+  ));
+}
+
+#[cfg(feature = "terminal")]
+#[tokio::test]
+async fn queued_disconnects_acknowledge_only_their_own_writes() {
+  const DEADLINE: Duration = Duration::from_secs(2);
+  let mut engine = simulator_for_tests();
+  let (commands, mut queue) = mpsc::unbounded_channel();
+  let (interrupt, interrupted) = tokio::sync::watch::channel(None);
+  engine.interrupt_write = Some(interrupted);
+  let (_publisher, observations, _events) = Publisher::new(OcppVersion::V1_6);
+  let handle = SimulatorHandle::new(commands, interrupt, observations);
+
+  let mut first = handle.disconnect().unwrap();
+  let _connect = handle.connect().unwrap();
+  // Embedded callers still get a busy result. Terminal input preserves the
+  // later disconnect in FIFO order, even when submitted from another handle.
+  assert_eq!(
+    handle.disconnect().unwrap_err().kind(),
+    ErrorKind::QueueFull
+  );
+  handle.clone().disconnect_for_diagnostics().unwrap();
+  let mut connection = None;
+  timeout(
+    DEADLINE,
+    handle_offline_loop_step(&mut engine, &mut queue, &mut connection),
+  )
+  .await
+  .expect("first disconnect was queued");
+  first.wait_for(DEADLINE).await.unwrap().unwrap();
+  assert_eq!(
+    handle.disconnect().unwrap_err().kind(),
+    ErrorKind::QueueFull
+  );
+
+  // Drive the point after a completed reconnect, before the loop can read the
+  // last command. Its wake-up must still interrupt a blocked socket flush.
+  assert!(matches!(
+    queue.try_recv().unwrap(),
+    EngineMessage::Command(Command::Connect(_), Some(_))
+  ));
+  let mut sink = StalledSink;
+  let error = timeout(
+    DEADLINE,
+    engine.send_ws_message(&mut sink, Message::Ping(Vec::new().into())),
+  )
+  .await
+  .expect("later disconnect still wakes a blocked write")
+  .unwrap_err();
+  assert!(error.is::<super::super::DisconnectRequested>());
+  timeout(
+    DEADLINE,
+    handle_offline_loop_step(&mut engine, &mut queue, &mut connection),
+  )
+  .await
+  .expect("last disconnect was queued");
+  assert!(
+    !engine
+      .interrupt_write
+      .as_ref()
+      .unwrap()
+      .has_changed()
+      .unwrap()
+  );
+  assert!(
+    handle.disconnect().is_ok(),
+    "reserved slot must be released"
+  );
+}
+
+#[cfg(feature = "terminal")]
+async fn accept_reconnect(
+  listener: &TcpListener,
+  protocol: OcppVersion,
+) -> WebSocketStream<TcpStream> {
+  let (stream, _) = listener.accept().await.unwrap();
+  // Tungstenite requires its unboxed error type in this callback.
+  #[allow(clippy::result_large_err)]
+  let handshake = |_: &Request, mut response: Response| {
+    response.headers_mut().insert(
+      SEC_WEBSOCKET_PROTOCOL,
+      protocol.subprotocol().parse().unwrap(),
+    );
+    Ok(response)
+  };
+  accept_hdr_async(stream, handshake).await.unwrap()
+}
+
 #[tokio::test]
 async fn a_queued_disconnect_interrupts_a_stalled_write() {
   let mut station = simulator_for_tests();
-  let (sender, mut commands) = crate::simulator::CommandSender::channel();
-  station.interrupt_write = Some(sender.disconnects.subscribe());
-  sender.send(SimulatorCommand::Disconnect).unwrap();
-  let error = tokio::time::timeout(
+  let (sender, mut commands) = mpsc::unbounded_channel();
+  let (interrupt, interrupted) = tokio::sync::watch::channel(None);
+  let (_publisher, observations, _) = Publisher::new(OcppVersion::V1_6);
+  let handle = SimulatorHandle::new(sender, interrupt, observations);
+  station.interrupt_write = Some(interrupted);
+  let mut disconnect = handle.disconnect().unwrap();
+  let error = timeout(
     Duration::from_secs(1),
     station.send_ws_message(&mut StalledSink, Message::Pong(Vec::new().into())),
   )
   .await
   .unwrap()
   .unwrap_err();
-  assert!(error.is::<crate::simulator::DisconnectRequested>());
+  assert!(error.is::<super::super::DisconnectRequested>());
   let command = commands.recv().await.unwrap();
   station
     .handle_offline_command(command, &mut commands)
     .await
     .unwrap();
+  disconnect.wait().await.unwrap();
   assert!(
-    tokio::time::timeout(
+    timeout(
       Duration::from_millis(10),
       station
         .send_ws_message(&mut StalledSink, Message::Pong(Vec::new().into()))

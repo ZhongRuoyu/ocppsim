@@ -157,7 +157,7 @@ fn soc_updates_are_local_when_sending_is_unavailable() {
       simulator.boot_registration_status = BootRegistrationStatus::Pending;
       simulator
         .handle_common_command(
-          SimulatorCommand::UpdateMeterValue {
+          Command::UpdateMeterValue {
             connector: 1,
             update: MeterUpdate::Set(MeterReading::soc(75.5).unwrap()),
           },
@@ -166,7 +166,7 @@ fn soc_updates_are_local_when_sending_is_unavailable() {
         .unwrap();
       simulator
         .handle_common_command(
-          SimulatorCommand::SendMeterValue {
+          Command::SendMeterValue {
             connector: 1,
             measurand: Measurand::Soc,
             update: None,
@@ -331,7 +331,7 @@ fn generic_readings_are_filtered_when_the_protocol_changes() {
 }
 
 fn soc_adjustment(delta: f64) -> MeterUpdate {
-  MeterUpdate::Adjust(Measurand::Soc, crate::metering::MeterDelta::Float(delta))
+  MeterUpdate::Adjust(Measurand::Soc, crate::MeterDelta::Float(delta))
 }
 
 #[test]
@@ -342,7 +342,7 @@ fn soc_queries_show_known_and_unset_readings() {
     simulator.boot_registration_status = BootRegistrationStatus::Pending;
     simulator
       .handle_common_command(
-        SimulatorCommand::GetMeterValue {
+        Command::GetMeterValue {
           connector: None,
           measurand: Measurand::Soc,
         },
@@ -360,7 +360,7 @@ fn soc_queries_show_known_and_unset_readings() {
     drain_log_messages(&mut ui_rx);
     simulator
       .handle_common_command(
-        SimulatorCommand::GetMeterValue {
+        Command::GetMeterValue {
           connector: Some(1),
           measurand: Measurand::Soc,
         },
@@ -374,7 +374,7 @@ fn soc_queries_show_known_and_unset_readings() {
 
     simulator
       .handle_common_command(
-        SimulatorCommand::GetMeterValue {
+        Command::GetMeterValue {
           connector: None,
           measurand: Measurand::Soc,
         },
@@ -394,11 +394,11 @@ fn soc_queries_show_known_and_unset_readings() {
 fn soc_adjustments_require_an_existing_reading() {
   let mut simulator = simulator_for_tests();
   for command in [
-    SimulatorCommand::UpdateMeterValue {
+    Command::UpdateMeterValue {
       connector: 1,
       update: soc_adjustment(5.0),
     },
-    SimulatorCommand::SendMeterValue {
+    Command::SendMeterValue {
       connector: 1,
       measurand: Measurand::Soc,
       update: Some(soc_adjustment(5.0)),
@@ -456,11 +456,11 @@ fn invalid_soc_adjustments_leave_the_reading_unchanged_and_cancel_sending() {
       .set_meter_value(1, MeterReading::soc(current).unwrap())
       .unwrap();
     for command in [
-      SimulatorCommand::UpdateMeterValue {
+      Command::UpdateMeterValue {
         connector: 1,
         update: soc_adjustment(delta),
       },
-      SimulatorCommand::SendMeterValue {
+      Command::SendMeterValue {
         connector: 1,
         measurand: Measurand::Soc,
         update: Some(soc_adjustment(delta)),
@@ -497,7 +497,7 @@ fn send_soc_adjustments_report_updated_values_in_all_protocols() {
       simulator.queue.clear();
       simulator
         .handle_common_command(
-          SimulatorCommand::SendMeterValue {
+          Command::SendMeterValue {
             connector: 1,
             measurand: Measurand::Soc,
             update: Some(soc_adjustment(delta)),
@@ -533,7 +533,7 @@ fn send_soc_adjustments_remain_local_when_sending_is_unavailable() {
       .unwrap();
     simulator
       .handle_common_command(
-        SimulatorCommand::SendMeterValue {
+        Command::SendMeterValue {
           connector: 1,
           measurand: Measurand::Soc,
           update: Some(soc_adjustment(2.5)),

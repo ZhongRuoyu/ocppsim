@@ -17,12 +17,13 @@ use crossterm::terminal::{
   self, EndSynchronizedUpdate, disable_raw_mode, enable_raw_mode,
 };
 
+use super::adapter::{
+  ConfigurationSnapshot, ConnectorSnapshot, SimulatorRuntimeState,
+  SimulatorSnapshot, UiEvent,
+};
 use crate::ocpp::OcppVersion;
 use crate::sensitive::{redact_text_secrets, redact_url_secrets};
-use crate::simulator::{
-  ConfigurationSnapshot, ConnectorSnapshot, SimulatorRuntimeState,
-  SimulatorSnapshot, UiEvent, UiLogLevel,
-};
+use crate::simulator::LogLevel;
 
 mod completion;
 mod history;
@@ -132,7 +133,7 @@ pub fn restore_console() {
 #[derive(Debug, Clone)]
 struct LogEntry {
   timestamp: String,
-  level: UiLogLevel,
+  level: LogLevel,
   message: String,
 }
 
@@ -169,7 +170,7 @@ impl FileLogSink {
   fn append_line(
     &mut self,
     timestamp: &str,
-    level: UiLogLevel,
+    level: LogLevel,
     message: &str,
   ) -> io::Result<()> {
     writeln!(self.writer, "{} [{}] {}", timestamp, level.label(), message)?;
@@ -275,18 +276,18 @@ impl TerminalApp {
 
   /// Adds an informational log entry.
   pub fn push_info<S: Into<String>>(&mut self, message: S) {
-    self.push_log(UiLogLevel::Info, message);
+    self.push_log(LogLevel::Info, message);
   }
 
   /// Adds an error log entry.
   pub fn push_error<S: Into<String>>(&mut self, message: S) {
-    self.push_log(UiLogLevel::Error, message);
+    self.push_log(LogLevel::Error, message);
   }
 
   /// Logs a submitted command and stores it in command history.
   pub fn push_user_input(&mut self, message: &str) {
     self.history.record(message);
-    self.push_log(UiLogLevel::Info, format!("> {message}"));
+    self.push_log(LogLevel::Info, format!("> {message}"));
   }
 
   /// Clears pending log redraws and asks the terminal to clear the visible
@@ -748,7 +749,7 @@ impl TerminalApp {
   /// Multi-line messages are split so each line gets its own timestamped
   /// entry. On file write failure, file logging is disabled and an error line
   /// is appended to pending terminal output.
-  fn push_log<S: Into<String>>(&mut self, level: UiLogLevel, message: S) {
+  fn push_log<S: Into<String>>(&mut self, level: LogLevel, message: S) {
     let message = message.into();
     let message = redact_text_secrets(&message);
     let mut sink_error: Option<String> = None;
@@ -775,7 +776,7 @@ impl TerminalApp {
 
     if let Some(error) = sink_error {
       self.log_sink = None;
-      self.push_log(UiLogLevel::Error, error);
+      self.push_log(LogLevel::Error, error);
     }
   }
 
@@ -812,7 +813,7 @@ impl TerminalApp {
     self.protocol = snapshot.protocol;
 
     self.push_log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       format!(
         "CP {} protocol={} connected={} heartbeat={} queue={} pending={}",
         display_taskbar_value(snapshot.cp_id.as_deref().unwrap_or("")),
@@ -825,7 +826,7 @@ impl TerminalApp {
     );
 
     for connector in snapshot.connectors {
-      self.push_log(UiLogLevel::Info, format_connector_line(connector));
+      self.push_log(LogLevel::Info, format_connector_line(connector));
     }
   }
 }
@@ -923,7 +924,7 @@ mod tests {
   use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
   use crate::ocpp::{ConfigurationKey, OcppVersion};
-  use crate::simulator::{
+  use crate::terminal::adapter::{
     ConfigurationSnapshot, SimulatorRuntimeState, UiEvent,
   };
 
@@ -931,6 +932,69 @@ mod tests {
   use super::{InputAction, TerminalApp};
 
   static TEMP_LOG_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+  #[tokio::test]
+  async fn engine_snapshots_keep_terminal_text_and_order() {
+    use crate::{MeterReading, MeterUpdate, Simulator, SimulatorSettings};
+
+    for protocol in [OcppVersion::V1_6, OcppVersion::V2_1] {
+      let settings = SimulatorSettings::builder()
+        .protocol(protocol)
+        .connectors(1)
+        .build()
+        .unwrap();
+      let (sender, mut diagnostics) = tokio::sync::mpsc::unbounded_channel();
+      let (simulator, _) =
+        Simulator::start_with_diagnostics(settings, sender).unwrap();
+      let handle = simulator.handle();
+      let started = handle
+        .start_transaction(1, "driver")
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+      for reading in
+        [MeterReading::energy(42), MeterReading::soc(75.0).unwrap()]
+      {
+        handle
+          .update_meter(1, MeterUpdate::Set(reading))
+          .unwrap()
+          .wait()
+          .await
+          .unwrap();
+      }
+      handle
+        .submit_for_diagnostics(crate::simulator::Command::Status)
+        .unwrap();
+      simulator.shutdown().await.unwrap();
+      let mut app = TerminalApp::new(protocol);
+      while let Some(event) = diagnostics.recv().await {
+        app.apply(event.into());
+      }
+      let lines: Vec<_> = app
+        .drain_pending_logs()
+        .into_iter()
+        .map(|entry| entry.message)
+        .collect();
+      let summary = format!(
+        "CP - protocol={} connected=false heartbeat=- queue=0 pending=-",
+        protocol.label()
+      );
+      let detail = if protocol == OcppVersion::V1_6 {
+        "Charging meter=42Wh SoC=75.0Percent tx=local=1 remote=-".to_owned()
+      } else {
+        let uid = started.transaction.transaction_uid.unwrap();
+        format!("Occupied meter=42Wh SoC=75.0Percent tx=id={uid}")
+      };
+      let connector = format!("Connector 1 status={detail}");
+      assert!(
+        lines
+          .windows(2)
+          .any(|pair| pair == [summary.as_str(), connector.as_str()]),
+        "{lines:?}"
+      );
+    }
+  }
 
   #[test]
   /// Verifies UI log entries are appended to configured log file sink.
@@ -1424,7 +1488,7 @@ mod tests {
       press(&mut app, KeyCode::Tab);
       assert_eq!(app.input, format!("{command}{expected}"));
       assert_eq!(app.cursor, command.len() + completed.len());
-      assert!(crate::commands::parse_command(&app.input).is_ok());
+      assert!(crate::terminal::commands::parse_command(&app.input).is_ok());
     }
   }
 

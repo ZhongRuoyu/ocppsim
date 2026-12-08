@@ -17,7 +17,7 @@ const ROOT_CERTIFICATE: &str =
   "-----BEGIN CERTIFICATE-----ROOT-----END CERTIFICATE-----";
 
 fn change_configuration_v1_6(
-  simulator: &mut Simulator,
+  simulator: &mut Engine,
   payload: &Value,
 ) -> ResponseStatus {
   simulator
@@ -26,7 +26,7 @@ fn change_configuration_v1_6(
 }
 
 fn assert_change_configuration_status(
-  simulator: &mut Simulator,
+  simulator: &mut Engine,
   key: &str,
   value: &str,
   expected: ResponseStatus,
@@ -430,7 +430,7 @@ fn security_profile_rejects_ambiguous_basic_auth_identity() {
   config.cp_id = Some("CP:TEST".to_string());
   let (ui_tx, _ui_rx) = tokio::sync::mpsc::unbounded_channel();
   let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-  let mut simulator = Simulator::new(config, ui_tx, cmd_tx);
+  let mut simulator = Engine::new(config, ui_tx, cmd_tx);
 
   assert_change_configuration_status(
     &mut simulator,
@@ -951,6 +951,34 @@ fn sign_certificate_v2_1_ignores_dropped_queue_entries() {
   );
 }
 
+#[cfg(all(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+#[tokio::test]
+async fn mixed_tls_features_use_the_aws_lc_fallback() {
+  use rustls::crypto::{CryptoProvider, aws_lc_rs};
+  use tokio_tungstenite::Connector;
+
+  let url = url::Url::parse("wss://localhost").unwrap();
+  let connector = simulator_for_tests()
+    .websocket_connector(&url)
+    .await
+    .unwrap();
+  let Connector::Rustls(config) = connector else {
+    panic!("expected a rustls connector");
+  };
+  // The two backends offer different key exchange groups.
+  let groups = |provider: &CryptoProvider| {
+    provider
+      .kx_groups
+      .iter()
+      .map(|group| group.name())
+      .collect::<Vec<_>>()
+  };
+  assert_eq!(
+    groups(config.crypto_provider()),
+    groups(&aws_lc_rs::default_provider())
+  );
+}
+
 #[tokio::test]
 async fn local_tls_setup_failure_does_not_record_security_event() {
   let path = write_temp_security_file("not a certificate");
@@ -1160,7 +1188,7 @@ fn basic_auth_v1_6_rejects_partial_key_bytes() {
   }
 }
 
-fn basic_auth_credentials(simulator: &Simulator) -> Vec<u8> {
+fn basic_auth_credentials(simulator: &Engine) -> Vec<u8> {
   let header = simulator
     .basic_auth_header()
     .expect("valid authentication header")
@@ -1258,7 +1286,7 @@ fn always_read_only_security_keys() -> [ConfigurationKey; 3] {
 }
 
 fn configuration_is_read_only(
-  simulator: &Simulator,
+  simulator: &Engine,
   key: ConfigurationKey,
 ) -> bool {
   simulator

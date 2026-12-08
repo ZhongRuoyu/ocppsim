@@ -397,9 +397,9 @@ Prefer storing them in a protected profile file over passing them on the
 command line, because shell history and process listings can expose CLI
 arguments.
 
-When certificate paths are configured, the simulator builds a rustls connector
-using the WebPKI root store, the optional `--ca-cert`, and the optional client
-certificate and key.
+For `wss://` targets, the simulator builds a rustls connector using the WebPKI
+root store, the optional `--ca-cert`, and the optional client certificate and
+key.
 For OCPP-level security-profile upgrades, a configured CA path counts as the
 Central System root prerequisite and configured client certificate/key paths
 count as the profile 3 Charge Point certificate material.

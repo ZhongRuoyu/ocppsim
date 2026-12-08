@@ -3,13 +3,45 @@
 `ocppsim` is organized around a stateful simulator event loop.
 The event loop bridges three streams of work:
 
-- user commands from the terminal UI,
+- commands submitted by applications or the terminal,
 - outbound OCPP CALL messages queued by simulator workflows,
 - inbound WebSocket frames from the CSMS.
 
 ## Runtime Model
 
-The Tokio runtime owns one `Simulator` value for the active session.
+Each public `Simulator` owns one engine task on the caller's Tokio runtime.
+A cloneable handle submits typed operations and reads state for that instance.
+The terminal translates interactive commands into the same engine workflows.
+It owns CLI parsing, the panic hook, rendering, and diagnostic presentation.
+
+Each submitted operation has a receipt independent of its event observers.
+A local operation completes once its changes are visible in a snapshot.
+A transmitted command waits for its directly requested OCPP response.
+A successful start receipt returns a `TransactionStart` with the transaction
+and the message ID of its acknowledged request for an online start.
+The transaction retains the identifiers assigned under its starting protocol
+across profile changes.
+Local transaction numbers start at one per instance.
+Guarded stops check this number when the engine processes the command, so a
+stale controller cannot stop the next transaction on the same connector.
+Each OCPP 2.x transaction gets a fresh UUID, including after a station restart.
+A dropped wait can be resumed with the same receipt.
+After a partial write, response timeout, or disconnect, the receipt reports
+the available evidence about delivery.
+The `DataTransfer` receipt returns vendor reply data with an accepted
+response or a CSMS rejection. Shared operation events omit that data.
+Periodic heartbeats and follow-up notifications remain observable separately.
+
+The initial snapshot contains all configured connectors.
+The initial subscription observes changes from the start of the engine task.
+Subsequent subscriptions see new events from the point of subscription.
+A slow observer receives an explicit count of missed events when its buffer
+overflows.
+A subscriber can rebuild its view with `snapshot_with_sequence()` and apply
+events whose sequence exceeds the one returned with the snapshot.
+Each event includes its instance, sequence number, wall time and elapsed time.
+Protocol events include selected redacted fields independently of trace logs.
+
 The simulator stores protocol-neutral operating state, pending CALL context,
 and an outbound queue.
 Feature-specific state, such as reservations, charging profiles, certificates,
@@ -77,7 +109,6 @@ Outbound workflow methods translate that state into version-specific OCPP
 payloads at enqueue time.
 OCPP 1.6 uses `StartTransaction` and `StopTransaction`; OCPP 2.0.1 and OCPP
 2.1 use `TransactionEvent`.
-Each OCPP 2.x transaction receives a fresh UUID, including after a restart.
 Transaction workflows keep enough pending context to roll back, finish, or
 advance local state after the corresponding CSMS response, error, or timeout.
 
@@ -124,7 +155,7 @@ so profile changes can refresh defaults while preserving overrides.
 Accepted writes update the origin even if the value is unchanged.
 Rejected writes preserve it, and security-profile rollback restores the previous
 origin along with the value.
-This metadata remains internal and is not included in OCPP responses.
+Snapshots expose these origins to local callers.
 TOML values are validated before startup or a connection-profile change.
 Explicit profile values replace runtime overrides; omitted values from the
 previous profile fall back to defaults without clearing unrelated runtime edits.
@@ -154,8 +185,8 @@ Supporting multiple physical connectors per EVSE would require a richer EVSE
 model and separate connector state beneath each EVSE.
 
 Security extension behavior is modeled at the simulator boundary.
-When CA or client certificate paths are provided, the connection uses a custom
-rustls connector with WebPKI roots plus the configured PEM files.
+Secure connections use a rustls connector with WebPKI roots and any
+configured PEM files.
 Configured CA and client certificate/key paths are treated as the OCPP-level
 certificate prerequisites for security-profile upgrades, because those files
 are the real transport trust and identity material used by rustls.
@@ -174,14 +205,14 @@ Detailed security support, retention, and firmware limitations are documented in
 ## Command Catalog
 
 Canonical names, aliases, and completion order are declared together in
-`src/commands/catalog.rs`.
+`src/terminal/commands/catalog.rs`.
 Parsing and argument completion dispatch on the resulting command enum.
 
 ## Terminal UI
 
 The terminal UI renders inline to preserve normal terminal scrollback.
 Rendering, completion, and command history are separated into focused
-submodules under `src/app/`.
+submodules under `src/terminal/app/`.
 
 The renderer retains prepared views to skip unchanged frames.
 Completion menus use temporary overlays and a bounded log cache to restore

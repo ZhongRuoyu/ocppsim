@@ -11,8 +11,11 @@ The current split is worth preserving:
 - `src/ocpp.rs` owns OCPP-J frame parsing, protocol metadata, action
   manifests, and version labels.
 - `src/metering.rs` owns protocol-neutral readings keyed by measurand.
-- `src/simulator/types.rs` owns public simulator configuration/UI types and
-  internal state types.
+- `src/lib.rs` exports the simulator API.
+- `src/simulator/runtime.rs` owns the simulator lifecycle and command handle.
+- `src/simulator/settings.rs`, `operation.rs`, and `events.rs` define public
+  settings, operation receipts, and observations.
+- `src/simulator/types.rs` contains private engine state and commands.
 - `src/simulator/support.rs` owns protocol-neutral helper functions for
   defaults, timestamps, parsing, status mapping, and subprotocol validation.
 - `src/simulator/incoming/` owns inbound CALL dispatch and request extraction.
@@ -20,7 +23,8 @@ The current split is worth preserving:
   WebSocket I/O helpers, transaction workflows, and CALLRESULT/CALLERROR
   side effects.
 - `src/simulator/payloads.rs` owns typed serde payload structs.
-- `src/app/` owns terminal UI rendering, completion, and command history.
+- `src/terminal/` adapts CLI input and simulator diagnostics for the terminal.
+  Its `app/` modules own rendering, completion, and command history.
 
 Prefer protocol-neutral state and version-specific translation at the edge.
 Connector state, transactions, reservations, charging profiles, and
@@ -121,10 +125,28 @@ Run these checks before merging behavior changes:
 
 ```sh
 cargo fmt --all --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-targets --all-features
+cargo build --locked --all-targets --all-features
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-targets --all-features
+cargo test --locked --all-targets --no-default-features \
+  --features terminal --features serde_json/arbitrary_precision
+cargo test --locked --all-targets --test simulator --test tls-provider
+cargo test --locked --all-targets --no-default-features \
+  --features tls-ring --test simulator --test tls-provider
+cargo test --locked --all-features --doc
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
 docker build .
 ```
+
+The all-features run enables both TLS fallbacks.
+The second test run disables both to exercise the missing-provider
+error.
+It also enables `serde_json/arbitrary_precision` to check that `MeterDelta`
+preserves `i128` integers and rejects out-of-range values.
+The single-provider runs test the default AWS-LC build and a headless
+ring-only build, including the host's implicit rustls provider selection
+in each.
+Run doctests separately because `--all-targets` skips them.
 
 Keep comments focused on intent or non-obvious behavior.
 Prefer self-documenting names for straightforward assignments and branching.

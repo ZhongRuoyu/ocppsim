@@ -1,10 +1,10 @@
 use super::super::{
-  CertificateType, ExtendedTriggerMessage_V1_6, ResponseStatus, Result,
-  Simulator, TransactionEventRequest, TransactionTriggerReason,
-  TriggerMessage_V1_6, TriggerMessage_V2_X, TxEventType,
+  CertificateType, Engine, ExtendedTriggerMessage_V1_6, ResponseStatus, Result,
+  TransactionEventRequest, TransactionTriggerReason, TriggerMessage_V1_6,
+  TriggerMessage_V2_X, TxEventType,
 };
 
-impl Simulator {
+impl Engine {
   /// Handles OCPP 1.6 `TriggerMessage.req` by enqueueing requested messages.
   pub(in crate::simulator) fn trigger_message_v1_6_standard(
     &mut self,

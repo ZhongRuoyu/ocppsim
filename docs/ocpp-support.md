@@ -372,7 +372,7 @@ Invalid results and overflow leave the reading unchanged.
 `Display.ChargingComplete` and `Display.InletHot` are absolute-only flags,
 so all arithmetic on them is rejected, including zero adjustments.
 Integer arithmetic is exact across signed and unsigned 64-bit values.
-With `serde_json/arbitrary_precision`, the simulator can also apply integer
+With `serde_json/arbitrary_precision`, the library can also apply integer
 deltas within the signed 128-bit range.
 Integer literals and results outside the supported range are rejected
 instead of being rounded to floating point.
@@ -462,12 +462,12 @@ the current boot payload differs from the last queued boot payload, and only
 after any non-accepted boot retry interval has expired.
 All supported versions honor the CSMS interval for `Pending` and `Rejected`
 responses, with a short fallback delay when the interval is zero.
+Boot responses undergo schema validation even in permissive mode.
+An exchange that times out, receives a CALLERROR, or fails response validation
+enters `Failed` and retries after a short delay.
 Changing the connection URL, charge point identity, protocol, or security
 transport settings clears cached registration state so the next connection
 sends `BootNotification` even when the boot payload is otherwise unchanged.
-A boot response must pass schema validation before registration, including in
-permissive mode. A failed exchange enters `Failed` and retries after a short
-backoff.
 Manual `boot` commands respect the retry interval and require any outstanding
 boot to finish first.
 Trigger-message boot requests bypass the interval as allowed by OCPP.
@@ -476,8 +476,7 @@ boot registration is `Rejected` or `Failed`.
 `RemoteStartTransaction` and `RemoteStopTransaction` receive a `Rejected`
 response while registration is `Pending` or awaiting a boot response.
 For OCPP 2.x, `RequestStartTransaction` and `RequestStopTransaction` receive a
-`Rejected` response while registration is `Pending`, `Rejected`, or awaiting a
-boot response.
+`Rejected` response until boot registration is accepted.
 
 Transaction starts are accepted only on known, startable connectors.
 Unavailable, faulted, reserved, occupied, and finishing connectors reject

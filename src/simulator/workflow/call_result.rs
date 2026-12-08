@@ -1,16 +1,16 @@
-use std::time::Instant;
+use tokio::time::Instant;
 
 use crate::ocpp::validate_heartbeat_interval;
 
 use super::super::{
   BootRegistrationStatus, ConfigurationKey, ConfigurationOrigin,
-  ConnectorStatus, DEFAULT_BOOT_RETRY_INTERVAL, MAX_BOOT_RETRY_INTERVAL,
-  PendingContext, REDACTED_SENSITIVE_VALUE, ResponseStatus, Result, Simulator,
-  StopReason, TransactionTriggerReason, TxEventType, UiLogLevel, Value,
-  authorize_status,
+  ConnectorStatus, DEFAULT_BOOT_RETRY_INTERVAL, Engine, LogLevel,
+  MAX_BOOT_RETRY_INTERVAL, PendingContext, REDACTED_SENSITIVE_VALUE,
+  ResponseStatus, Result, StopReason, TransactionTriggerReason, TxEventType,
+  Value, authorize_status,
 };
 
-impl Simulator {
+impl Engine {
   /// Applies side effects for a CALLRESULT based on the originating context.
   pub(in crate::simulator) fn apply_call_result_context(
     &mut self,
@@ -105,7 +105,7 @@ impl Simulator {
       .unwrap_or(ResponseStatus::Unknown);
     let interval = payload.get("interval").and_then(Value::as_u64);
     self.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       format!(
         "BootNotification response status={} interval={}",
         status.as_str(),
@@ -136,6 +136,12 @@ impl Simulator {
     Ok(())
   }
 
+  /// Retries a boot that ended without a usable registration decision.
+  pub(in crate::simulator) fn fail_boot_registration(&mut self) {
+    self.boot_registration_status = BootRegistrationStatus::Failed;
+    self.apply_boot_retry_interval(None);
+  }
+
   /// Schedules registration retry using the response interval or a fallback.
   pub(in crate::simulator) fn apply_boot_retry_interval(
     &mut self,
@@ -148,18 +154,12 @@ impl Simulator {
     self.boot_retry_after = Instant::now().checked_add(retry_interval);
   }
 
-  /// Retries a boot that ended without a usable registration decision.
-  pub(in crate::simulator) fn fail_boot_registration(&mut self) {
-    self.boot_registration_status = BootRegistrationStatus::Failed;
-    self.apply_boot_retry_interval(None);
-  }
-
   fn log_heartbeat_call_result(&mut self, payload: &Value) {
     let time = payload
       .get("currentTime")
       .and_then(Value::as_str)
       .unwrap_or("<unknown>");
-    self.log(UiLogLevel::Info, format!("Heartbeat response time={time}"));
+    self.log(LogLevel::Info, format!("Heartbeat response time={time}"));
   }
 
   fn log_data_transfer_call_result(&mut self, payload: &Value) {
@@ -167,7 +167,7 @@ impl Simulator {
       .get("status")
       .and_then(Value::as_str)
       .unwrap_or(ResponseStatus::Unknown.as_str());
-    self.log(UiLogLevel::Info, format!("DataTransfer status={status}"));
+    self.log(LogLevel::Info, format!("DataTransfer status={status}"));
   }
 
   fn log_sign_certificate_call_result(&mut self, payload: &Value) {
@@ -175,17 +175,17 @@ impl Simulator {
       .get("status")
       .and_then(Value::as_str)
       .unwrap_or(ResponseStatus::Unknown.as_str());
-    self.log(UiLogLevel::Info, format!("SignCertificate status={status}"));
+    self.log(LogLevel::Info, format!("SignCertificate status={status}"));
   }
 
   fn log_acknowledged(&mut self, action: &str) {
-    self.log(UiLogLevel::Info, format!("{action} acknowledged."));
+    self.log(LogLevel::Info, format!("{action} acknowledged."));
   }
 
   fn log_authorize_call_result(&mut self, _id_token: &str, payload: &Value) {
     let status = authorize_status(self.config.protocol, payload);
     self.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       format!("Authorize {REDACTED_SENSITIVE_VALUE} status={status}"),
     );
   }
@@ -199,7 +199,7 @@ impl Simulator {
   ) {
     let status = parse_v1_6_id_tag_status(payload);
     self.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       format!(
         "RemoteStartTransaction authorization {} status={}",
         REDACTED_SENSITIVE_VALUE,
@@ -211,7 +211,7 @@ impl Simulator {
         Self::validate_remote_start_charging_profile(charging_profile)
       {
         self.log(
-          UiLogLevel::Warn,
+          LogLevel::Warn,
           format!(
             "RemoteStartTransaction authorization accepted but charging \
             profile was rejected on connector {connector}: {error}"
@@ -226,7 +226,7 @@ impl Simulator {
         })
       {
         self.log(
-          UiLogLevel::Warn,
+          LogLevel::Warn,
           format!(
             "RemoteStartTransaction authorization accepted but \
             start/profile application failed on connector {connector}: \
@@ -236,7 +236,7 @@ impl Simulator {
       }
     } else {
       self.log(
-        UiLogLevel::Warn,
+        LogLevel::Warn,
         format!(
           "RemoteStartTransaction not started on connector {}: \
           authorization status={}",
@@ -249,7 +249,7 @@ impl Simulator {
 
   fn log_status_notification_call_result(&mut self, connector: u16) {
     self.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       format!("StatusNotification acknowledged for connector {connector}"),
     );
   }
@@ -265,8 +265,8 @@ impl Simulator {
       payload.get("transactionId").and_then(Value::as_i64)
     else {
       self.log(
-        UiLogLevel::Warn,
-        "StartTransaction response omitted transactionId.",
+        LogLevel::Warn,
+        "StartTransaction response has no signed 64-bit transactionId.",
       );
       self.cancel_transaction_start(connector, local_tx_id)?;
       self.enqueue_status_notification(connector)?;
@@ -274,14 +274,16 @@ impl Simulator {
     };
     self.set_v1_6_transaction_id(connector, local_tx_id, transaction_id)?;
     self.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       format!(
         "StartTransaction status={} on connector {connector} \
         transactionId={transaction_id}",
         status.as_str()
       ),
     );
-    if status != ResponseStatus::Accepted {
+    if status == ResponseStatus::Accepted {
+      self.mark_transaction_authorized(connector, local_tx_id);
+    } else {
       self.enqueue_deauthorized_stop_v1_6(connector, local_tx_id)?;
     }
     self.enqueue_status_notification(connector)?;
@@ -321,7 +323,7 @@ impl Simulator {
       true,
     ) {
       self.log(
-        UiLogLevel::Warn,
+        LogLevel::Warn,
         format!(
           "Deauthorized transaction on connector {connector} remains \
           suspended; retry stop after the queue drains: {error}"
@@ -342,7 +344,7 @@ impl Simulator {
     self.complete_transaction_stop(connector, local_tx_id)?;
     self.enqueue_status_notification(connector)?;
     self.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       format!(
         "StopTransaction acknowledged on connector {connector} \
         localTx={local_tx_id}"
@@ -353,7 +355,7 @@ impl Simulator {
 
   fn log_meter_values_call_result(&mut self, connector: u16) {
     self.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       format!("MeterValues acknowledged on connector {connector}"),
     );
   }
@@ -384,7 +386,7 @@ impl Simulator {
       TxEventType::Updated => {}
     }
     self.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       format!(
         "TransactionEvent {event_type:?} acknowledged \
         connector={connector} localTx={local_tx_id}"
@@ -412,7 +414,7 @@ impl Simulator {
     }
 
     self.log(
-      UiLogLevel::Warn,
+      LogLevel::Warn,
       format!(
         "TransactionEvent {event_type:?} authorization status={} \
         connector={connector} localTx={local_tx_id}; stopping transaction.",
@@ -426,8 +428,8 @@ impl Simulator {
   fn mark_transaction_authorized(&mut self, connector: u16, local_tx_id: u64) {
     // A response to an older queued event cannot revive a deauthorized session.
     let Some(transaction) = self
-      .connectors
-      .get_mut(&connector)
+      .connector_mut(connector)
+      .ok()
       .and_then(|state| state.transaction.as_mut())
       .filter(|transaction| {
         transaction.local_id == local_tx_id && !transaction.deauthorized
@@ -444,8 +446,8 @@ impl Simulator {
     local_tx_id: u64,
   ) -> Result<()> {
     let Some(transaction) = self
-      .connectors
-      .get_mut(&connector)
+      .connector_mut(connector)
+      .ok()
       .and_then(|state| state.transaction.as_mut())
       .filter(|transaction| transaction.local_id == local_tx_id)
     else {
@@ -480,7 +482,7 @@ impl Simulator {
       // The CSMS response is valid. Keep the transport alive to drain queued
       // work and allow a later local or remote stop to retry the terminal event.
       self.log(
-        UiLogLevel::Warn,
+        LogLevel::Warn,
         format!(
           "Deauthorized transaction on connector {connector} remains \
           suspended; retry stop after the queue drains: {error}"
@@ -496,7 +498,7 @@ impl Simulator {
   fn apply_boot_heartbeat_interval(&mut self, seconds: u64) {
     if let Err(error) = validate_heartbeat_interval(seconds) {
       self.log(
-        UiLogLevel::Warn,
+        LogLevel::Warn,
         format!(
           "Ignoring BootNotification heartbeat interval {seconds}: {error}"
         ),

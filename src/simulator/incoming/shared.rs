@@ -1,10 +1,10 @@
 use super::super::{
-  ChargingRateUnit, ConnectorStatus, ResponseStatus, Result, Simulator, Value,
+  ChargingRateUnit, ConnectorStatus, Engine, ResponseStatus, Result, Value,
   anyhow,
 };
 use super::request::AvailabilityRequest;
 
-impl Simulator {
+impl Engine {
   /// Applies shared availability semantics after protocol-specific parsing.
   pub(in crate::simulator) fn apply_change_availability(
     &mut self,

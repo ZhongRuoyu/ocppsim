@@ -536,7 +536,7 @@ fn zero_limit_remains_effective_after_stop_failure() {
       simulator.stop_transaction(1, None, false, true).unwrap();
       simulator.pending = Some(PendingCall {
         message_id: "stop".to_string(),
-        sent_at: std::time::Instant::now(),
+        sent_at: tokio::time::Instant::now(),
         call: simulator.queue.pop_front().unwrap(),
       });
       if failure == "timeout" {

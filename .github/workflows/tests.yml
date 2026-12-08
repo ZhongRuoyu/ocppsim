@@ -83,8 +83,18 @@ jobs:
         run: cargo test --locked --all-targets --all-features
       - name: Run additional feature-dependent tests
         run: |
-          cargo test --locked --all-targets --all-features \
+          cargo test --locked --all-targets --no-default-features \
+            --features terminal \
             --features serde_json/arbitrary_precision
+          cargo test --locked --all-targets \
+            --test simulator \
+            --test tls-provider
+          cargo test --locked --all-targets --no-default-features \
+            --features tls-ring \
+            --test simulator \
+            --test tls-provider
+      - name: Run doc tests
+        run: cargo test --locked --all-features --doc
       - name: Build and check docs
         run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
       - name: Prune build artifacts for caching

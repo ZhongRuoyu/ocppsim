@@ -10,7 +10,7 @@ use super::LogEntry;
 use super::render::layout::{
   MAX_COMPLETION_ROWS, PROMPT_BLOCK_LINES, display_width,
 };
-use crate::simulator::UiLogLevel;
+use crate::simulator::LogLevel;
 
 pub(super) struct LogTail {
   entries: VecDeque<LogEntry>,
@@ -121,13 +121,13 @@ fn render_log(entry: &LogEntry, width: usize) -> Vec<LogRow> {
   rows
 }
 
-fn log_level_color(level: UiLogLevel) -> Color {
+fn log_level_color(level: LogLevel) -> Color {
   match level {
-    UiLogLevel::Info => Color::White,
-    UiLogLevel::Warn => Color::Yellow,
-    UiLogLevel::Error => Color::Red,
-    UiLogLevel::Tx => Color::Cyan,
-    UiLogLevel::Rx => Color::Green,
+    LogLevel::Info => Color::White,
+    LogLevel::Warn => Color::Yellow,
+    LogLevel::Error => Color::Red,
+    LogLevel::Tx => Color::Cyan,
+    LogLevel::Rx => Color::Green,
   }
 }
 
@@ -136,13 +136,13 @@ mod tests {
   use crossterm::style::{Color, SetForegroundColor};
 
   use super::{LogTail, render_log};
-  use crate::app::LogEntry;
-  use crate::simulator::UiLogLevel;
+  use crate::simulator::LogLevel;
+  use crate::terminal::app::LogEntry;
 
   fn entry(message: &str) -> LogEntry {
     LogEntry {
       timestamp: "t".to_string(),
-      level: UiLogLevel::Rx,
+      level: LogLevel::Rx,
       message: message.to_string(),
     }
   }

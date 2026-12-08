@@ -1,4 +1,4 @@
-use std::time::Instant;
+use tokio::time::Instant;
 
 use crate::ocpp::{OcppFrame, build_call};
 
@@ -64,8 +64,8 @@ fn failed_boot_requests_retry_after_backoff() {
   }
 }
 
-#[test]
-fn nonaccepted_boot_respects_response_interval() {
+#[tokio::test(start_paused = true)]
+async fn nonaccepted_boot_respects_response_interval() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     for status in ["Pending", "Rejected"] {
       for seconds in [60, 172_800] {
@@ -86,11 +86,11 @@ fn nonaccepted_boot_respects_response_interval() {
         assert!(remaining > Duration::from_secs(seconds - 1));
         simulator.check_boot_retry();
         simulator
-          .handle_common_command(SimulatorCommand::Boot, true)
+          .handle_common_command(Command::Boot, true)
           .expect("manual boot respects interval");
         assert!(simulator.queue.is_empty());
 
-        simulator.boot_retry_after = Some(Instant::now());
+        tokio::time::advance(Duration::from_secs(seconds)).await;
         simulator.check_boot_retry();
         assert_eq!(simulator.queue.len(), 1);
         assert_eq!(simulator.queue[0].action, "BootNotification");
@@ -264,7 +264,7 @@ async fn disconnect_preserves_a_triggered_event_that_passed_a_queued_update() {
 }
 
 async fn start_online_transaction(
-  simulator: &mut Simulator,
+  simulator: &mut Engine,
   write: &mut impl crate::simulator::WsMessageSink,
 ) {
   simulator.connected = true;

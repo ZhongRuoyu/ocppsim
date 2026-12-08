@@ -3,11 +3,12 @@ use std::collections::btree_map::Entry;
 use futures_util::SinkExt;
 
 use crate::ocpp::OcppMessageTypeId;
+use crate::simulator::events::{Direction, EventKind};
 
 use super::super::{
-  BootRegistrationStatus, MAX_INBOUND_MESSAGE_IDS, Message, OcppErrorCode,
-  OcppFrame, OcppVersion, Result, Simulator, UiLogLevel, Value, WsMessageSink,
-  anyhow, build_call_error, json, parse_frame, sanitized_trace_details,
+  BootRegistrationStatus, Engine, LogLevel, MAX_INBOUND_MESSAGE_IDS, Message,
+  OcppErrorCode, OcppFrame, OcppVersion, Result, Value, WsMessageSink, anyhow,
+  build_call_error, json, parse_frame, sanitized_trace_details,
   sanitized_trace_frame, sanitized_trace_payload,
 };
 use super::request::CompositeScheduleRequestV1_6;
@@ -24,7 +25,7 @@ enum IncomingResponseSchemaValidation {
   MissingSchema,
 }
 
-impl Simulator {
+impl Engine {
   /// Handles an inbound WebSocket frame and returns true when the peer closes.
   pub(in crate::simulator) async fn handle_ws_message(
     &mut self,
@@ -41,7 +42,7 @@ impl Simulator {
           |item| item.reason.to_string(),
         );
         self.log(
-          UiLogLevel::Info,
+          LogLevel::Info,
           format!("Connection closed by CSMS: {reason}"),
         );
         // Tungstenite queues the close reply when it reads the peer's frame.
@@ -65,16 +66,26 @@ impl Simulator {
     match parse_frame(&text) {
       Ok(frame) => {
         let frame = frame_supported_for_protocol(self.config.protocol, frame);
+        self.observe_frame(Direction::Incoming, &frame);
         if self.config.trace_frames {
-          self.log(UiLogLevel::Rx, sanitized_trace_frame(&frame));
+          self.log(LogLevel::Rx, sanitized_trace_frame(&frame));
         }
-        self.handle_parsed_ws_frame(frame, write).await?;
+        self.begin_incoming(&frame);
+        let result = self.handle_parsed_ws_frame(frame, write).await;
+        if let Some(observer) = &mut self.observations {
+          observer.reply_to = None;
+        }
+        result?;
         self.emit_runtime_state();
       }
       Err(error) => {
-        if self.config.trace_frames {
-          self.log(UiLogLevel::Rx, "Malformed OCPP frame omitted from trace.");
+        if let Some(observer) = &self.observations {
+          observer.emit(EventKind::MalformedFrame { bytes: text.len() });
         }
+        if self.config.trace_frames {
+          self.log(LogLevel::Rx, "Malformed OCPP frame omitted from trace.");
+        }
+        self.reject_malformed_response(&text);
         self.handle_malformed_ws_frame(write, error).await?;
       }
     }
@@ -100,7 +111,7 @@ impl Simulator {
           )
         {
           self.log(
-            UiLogLevel::Warn,
+            LogLevel::Warn,
             format!(
               "Ignoring inbound CALL {action} while boot registration is {:?}.",
               self.boot_registration_status
@@ -114,7 +125,7 @@ impl Simulator {
         {
           return Ok(());
         }
-        self.log(UiLogLevel::Rx, format!("CALL {message_id} {action}"));
+        self.log(LogLevel::Rx, format!("CALL {message_id} {action}"));
         self
           .handle_incoming_call(write, &message_id, &action, payload)
           .await?;
@@ -169,7 +180,7 @@ impl Simulator {
       } => {
         let id = message_id.unwrap_or_else(|| "-1".to_string());
         self.log(
-          UiLogLevel::Warn,
+          LogLevel::Warn,
           format!("Unsupported message type {message_type}."),
         );
         let error = build_call_error(
@@ -179,7 +190,7 @@ impl Simulator {
           &json!({}),
         );
         self
-          .send_text(write, error, UiLogLevel::Tx, "CALLERROR".to_string())
+          .send_text(write, error, LogLevel::Tx, "CALLERROR".to_string())
           .await?;
       }
     }
@@ -194,12 +205,12 @@ impl Simulator {
     details: &Value,
   ) -> Result<()> {
     self.log(
-      UiLogLevel::Rx,
+      LogLevel::Rx,
       format!("CALLERROR {message_id} {code} {description}"),
     );
     if self.config.trace_frames {
       self.log(
-        UiLogLevel::Rx,
+        LogLevel::Rx,
         format!("CALLERROR details={}", sanitized_trace_details(details)),
       );
     }
@@ -214,6 +225,7 @@ impl Simulator {
     if self.record_inbound_message_id(message_id)? {
       return Ok(true);
     }
+    self.observe_invalid(message_id);
     self.log_duplicate_inbound_message_id(message_id);
     self
       .send_call_error(
@@ -234,6 +246,7 @@ impl Simulator {
     if self.record_inbound_message_id(message_id)? {
       return Ok(true);
     }
+    self.observe_invalid(message_id);
     self.log_duplicate_inbound_message_id(message_id);
     Ok(false)
   }
@@ -255,7 +268,7 @@ impl Simulator {
 
   fn log_duplicate_inbound_message_id(&mut self, message_id: &str) {
     self.log(
-      UiLogLevel::Warn,
+      LogLevel::Warn,
       format!("Duplicate inbound OCPP messageId {message_id}."),
     );
   }
@@ -266,7 +279,7 @@ impl Simulator {
     message_id: &str,
     payload: &Value,
   ) -> Result<()> {
-    self.log(UiLogLevel::Rx, format!("CALLRESULT {message_id}"));
+    self.log(LogLevel::Rx, format!("CALLRESULT {message_id}"));
     let Some((action, error)) =
       self.call_result_schema_error(message_id, payload)
     else {
@@ -274,11 +287,25 @@ impl Simulator {
       return Ok(());
     };
 
+    self.observe_invalid(message_id);
     self.log(
-      UiLogLevel::Warn,
+      LogLevel::Warn,
       format!("Response schema validation failed for {action}: {error}"),
     );
-    if self.config.strict && self.config.protocol == OcppVersion::V2_1 {
+    // The response has already arrived. A failed correction write cannot
+    // change the observed receipt or boot registration outcome.
+    let pending = self.pending.as_ref().expect("validated a pending response");
+    let report_before_reply = pending.has_observable_outcome();
+    let send_correction =
+      self.config.strict && self.config.protocol == OcppVersion::V2_1;
+    if send_correction && let Some(observer) = &mut self.observations {
+      observer.reply_to =
+        Some(super::super::observation::pending_request(pending));
+    }
+    if report_before_reply {
+      self.reject_call_result(message_id);
+    }
+    if send_correction {
       self
         .send_call_result_error(
           write,
@@ -289,7 +316,9 @@ impl Simulator {
         )
         .await?;
     }
-    self.reject_call_result(message_id);
+    if !report_before_reply {
+      self.reject_call_result(message_id);
+    }
     Ok(())
   }
 
@@ -301,12 +330,12 @@ impl Simulator {
     details: &Value,
   ) {
     self.log(
-      UiLogLevel::Warn,
+      LogLevel::Warn,
       format!("Received CALLRESULTERROR {message_id} {code} {description}"),
     );
     if self.config.trace_frames {
       self.log(
-        UiLogLevel::Warn,
+        LogLevel::Warn,
         format!(
           "CALLRESULTERROR details={}",
           sanitized_trace_details(details)
@@ -322,14 +351,42 @@ impl Simulator {
     payload: &Value,
   ) {
     self.log(
-      UiLogLevel::Warn,
+      LogLevel::Warn,
       format!("Received SEND {message_id} {action} (no response expected)"),
     );
     if self.config.trace_frames {
       self.log(
-        UiLogLevel::Rx,
+        LogLevel::Rx,
         format!("SEND payload={}", sanitized_trace_payload(action, payload)),
       );
+    }
+  }
+
+  /// An invalid response envelope can still identify its originating request.
+  /// Leave unidentifiable traffic and unsolicited calls independent.
+  fn reject_malformed_response(&mut self, text: &str) {
+    let Some(pending) =
+      self.pending.as_ref().filter(|p| p.has_observable_outcome())
+    else {
+      return;
+    };
+    let Ok(frame) = serde_json::from_str::<Value>(text) else {
+      return;
+    };
+    let kind = frame
+      .get(0)
+      .and_then(Value::as_i64)
+      .and_then(OcppMessageTypeId::from_i64);
+    let Some(id) = frame.get(1).and_then(Value::as_str) else {
+      return;
+    };
+    if matches!(
+      kind,
+      Some(OcppMessageTypeId::CallResult | OcppMessageTypeId::CallError)
+    ) && pending.message_id == id
+    {
+      self.observe_invalid(id);
+      self.reject_call_result(id);
     }
   }
 
@@ -338,7 +395,7 @@ impl Simulator {
     write: &mut impl WsMessageSink,
     error: impl std::fmt::Display,
   ) -> Result<()> {
-    self.log(UiLogLevel::Warn, format!("Malformed OCPP frame: {error}"));
+    self.log(LogLevel::Warn, format!("Malformed OCPP frame: {error}"));
     let call_error = build_call_error(
       "-1",
       OcppErrorCode::ProtocolError.as_str(),
@@ -346,7 +403,7 @@ impl Simulator {
       &json!({ "reason": error.to_string() }),
     );
     self
-      .send_text(write, call_error, UiLogLevel::Tx, "CALLERROR".to_string())
+      .send_text(write, call_error, LogLevel::Tx, "CALLERROR".to_string())
       .await
   }
 
@@ -372,7 +429,7 @@ impl Simulator {
         Ok(IncomingRequestSchemaValidation::Valid) => {}
         Ok(IncomingRequestSchemaValidation::MissingSchema) => {
           self.log(
-            UiLogLevel::Warn,
+            LogLevel::Warn,
             format!(
               "Strict schema coverage is missing for {} request {action}; \
               payload validation skipped.",
@@ -382,11 +439,11 @@ impl Simulator {
         }
         Err(error) => {
           self.log(
-            UiLogLevel::Warn,
+            LogLevel::Warn,
             format!("Strict schema validation failed for {action}: {error}"),
           );
           self
-            .send_format_violation(write, message_id, &error.to_string())
+            .reject_invalid_request(write, message_id, &error.to_string())
             .await?;
           return Ok(());
         }
@@ -425,7 +482,7 @@ impl Simulator {
         Ok(value) => value,
         Err(error) => {
           self
-            .send_format_violation(write, message_id, &error.to_string())
+            .reject_invalid_request(write, message_id, &error.to_string())
             .await?;
           return Ok(true);
         }
@@ -434,6 +491,7 @@ impl Simulator {
       return Ok(false);
     };
 
+    self.observe_invalid(message_id);
     self
       .send_call_error(
         write,
@@ -488,22 +546,20 @@ impl Simulator {
     payload: &Value,
   ) -> Option<(String, String)> {
     let pending = self.pending.as_ref()?;
-    // Registration gates later traffic, including when schema checks are optional.
-    if !self.config.strict
-      && !matches!(pending.call.context, super::super::PendingContext::Boot)
-    {
-      return None;
-    }
-    if pending.message_id != message_id {
+    let observable = pending.has_observable_outcome();
+    if pending.message_id != message_id || !(self.config.strict || observable) {
       return None;
     }
     let action = pending.call.action.clone();
 
     match self.validate_incoming_response_schema(&action, payload) {
       Ok(IncomingResponseSchemaValidation::Valid) => None,
+      Ok(IncomingResponseSchemaValidation::MissingSchema) if observable => {
+        Some((action, "No response schema is available.".to_owned()))
+      }
       Ok(IncomingResponseSchemaValidation::MissingSchema) => {
         self.log(
-          UiLogLevel::Warn,
+          LogLevel::Warn,
           format!(
             "Strict schema coverage is missing for {} response {action}; \
             payload validation skipped.",

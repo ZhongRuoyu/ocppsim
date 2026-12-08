@@ -1,12 +1,12 @@
 use anyhow::{Result, anyhow, bail};
 
 use super::super::{
-  ConfigurationEntry, ConfigurationKey, ConfigurationOrigin, OcppVersion,
-  REDACTED_SENSITIVE_VALUE, ResponseStatus, Simulator, UiLogLevel,
+  ConfigurationEntry, ConfigurationKey, ConfigurationOrigin, Engine, LogLevel,
+  OcppVersion, REDACTED_SENSITIVE_VALUE, ResponseStatus,
 };
 use crate::ocpp::{is_valid_basic_auth_password, validate_heartbeat_interval};
 
-impl Simulator {
+impl Engine {
   /// Sets a local heartbeat interval and starts the timer, including if paused.
   pub(in crate::simulator) fn start_local_heartbeat(
     &mut self,
@@ -24,6 +24,7 @@ impl Simulator {
   }
 
   /// Displays one or all configuration entries without exposing passwords.
+  #[cfg(any(feature = "terminal", test))]
   pub(in crate::simulator) fn show_configuration(
     &self,
     key: Option<&str>,
@@ -63,6 +64,7 @@ impl Simulator {
         key.as_str()
       );
     }
+    self.mark_operation_applied();
     self.show_configuration_entry(key, &self.configuration[&key]);
     Ok(())
   }
@@ -71,9 +73,13 @@ impl Simulator {
     &self,
     name: &str,
   ) -> Result<ConfigurationKey> {
-    self
-      .configuration_key(name)
-      .ok_or_else(|| anyhow!("Unsupported configuration item: {name}."))
+    self.configuration_key(name).ok_or_else(|| {
+      crate::OperationError::new(
+        crate::ErrorKind::Unsupported,
+        format!("Unsupported configuration item: {name}."),
+      )
+      .into()
+    })
   }
 
   fn show_configuration_entry(
@@ -94,7 +100,7 @@ impl Simulator {
       )
     };
     self.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       format!(
         "{}={value} ({access}, origin={})",
         key.as_str(),

@@ -171,16 +171,22 @@ fn is_v2_0_1_password_string_char(character: char) -> bool {
     )
 }
 
+/// OCPP dialects supported within the simulator's documented protocol subset.
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OcppVersion {
+  /// OCPP 1.6 JSON framing with separate transaction start and stop messages.
   V1_6,
+  /// OCPP 2.0.1 framing and the implemented `TransactionEvent` workflows.
   V2_0_1,
+  /// OCPP 2.1 framing, including its additional message and measurand tokens.
   V2_1,
 }
 
 impl OcppVersion {
   /// Returns the standards label used in human-facing output.
+  #[must_use]
   pub fn label(self) -> &'static str {
     match self {
       Self::V1_6 => "1.6",
@@ -190,6 +196,7 @@ impl OcppVersion {
   }
 
   /// Returns the WebSocket subprotocol token for the selected version.
+  #[must_use]
   pub fn subprotocol(self) -> &'static str {
     match self {
       Self::V1_6 => "ocpp1.6",
@@ -199,6 +206,7 @@ impl OcppVersion {
   }
 }
 
+#[cfg(any(feature = "terminal", test))]
 pub const OCPP_V1_6_SUPPORTED_ACTIONS: &[&str] = &[
   "Authorize",
   "BootNotification",
@@ -241,6 +249,7 @@ pub const OCPP_V1_6_SUPPORTED_ACTIONS: &[&str] = &[
   "UpdateFirmware",
 ];
 
+#[cfg(any(feature = "terminal", test))]
 pub const OCPP_V2_X_COMMON_SUPPORTED_ACTIONS: &[&str] = &[
   "Authorize",
   "BootNotification",
@@ -380,6 +389,7 @@ macro_rules! wire_enum {
     $(#[$enum_attr:meta])*
     $vis:vis enum $name:ident {
       $(
+        $(#[$variant_attr:meta])*
         $variant:ident => $wire:tt,
       )+
     }
@@ -391,18 +401,24 @@ macro_rules! wire_enum {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     $vis enum $name {
       $(
+        $(#[$variant_attr])*
         $variant,
       )+
     }
 
     #[allow(dead_code)]
     impl $name {
+      /// All recognized tokens, in declaration order.
+      ///
+      /// Membership does not establish support in a particular OCPP version.
       pub const ALL: &'static [Self] = &[
         $(
           Self::$variant,
         )+
       ];
 
+      /// Returns the canonical OCPP spelling.
+      #[must_use]
       pub const fn as_str(self) -> &'static str {
         match self {
           $(
@@ -411,6 +427,11 @@ macro_rules! wire_enum {
         }
       }
 
+      /// Parses an exact, case-sensitive OCPP spelling.
+      ///
+      /// Returns `None` for unrecognized tokens.
+      /// Parsing does not check whether the selected protocol accepts the value.
+      #[must_use]
       pub fn parse(value: &str) -> Option<Self> {
         match value {
           $(
@@ -426,68 +447,150 @@ macro_rules! wire_enum {
   (@unwrap $lit:literal) => { $lit };
 }
 
+/// Recognized OCPP configuration keys and aliases.
+///
+/// [`crate::Snapshot::configuration`] lists the keys supported by an instance
+/// and whether each is writable.
+/// Variant descriptions give the standard meanings.
+/// Explicit simulator notes identify implemented effects or values that are
+/// only stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum ConfigurationKey {
+  /// Permission for offline starts with unknown tokens.
+  /// The simulator stores this flag without changing offline authorization.
   AllowOfflineTxForUnknownId,
+  /// Additional CSMS-root installation checks, reported as a capability.
+  /// The simulator does not perform cryptographic certificate-chain checks.
   AdditionalRootCertificateCheck,
+  /// Whether successful authorizations may populate an authorization cache.
   AuthorizationCacheEnabled,
+  /// Write-only Basic Auth secret.
+  /// OCPP 1.6 expects hexadecimal key bytes.
+  /// Updating a connected instance requests a security reconnect.
   AuthorizationKey,
+  /// Whether an OCPP 1.6 remote start first sends an `Authorize` request.
   AuthorizeRemoteTxRequests,
+  /// OCPP 2.x name for the secret shared with [`Self::AuthorizationKey`].
   BasicAuthPassword,
+  /// Number of indicator-light repetitions used to identify a charge point.
   BlinkRepeat,
+  /// Compatibility alias for [`Self::MaxCertificateChainSize`].
   CertificateSignedMaxChainSize,
+  /// Maximum number of certificate entries retained in the simulated store.
   CertificateStoreMaxLength,
+  /// Clock-aligned metering interval, in seconds.
+  /// The standard uses zero to disable clock-aligned sampling.
   ClockAlignedDataInterval,
+  /// Seconds allowed for a vehicle to connect after authorization.
   ConnectionTimeOut,
+  /// Comma-separated connector-to-phase-rotation assignments.
   ConnectorPhaseRotation,
+  /// Maximum number of entries in the connector phase-rotation list.
   ConnectorPhaseRotationMaxLength,
+  /// Security organization name, initially derived from the configured vendor.
   CpoName,
+  /// Certificate-signing retry count.
+  /// The simulator stores it without scheduling automatic retries.
   CertSigningRepeatTimes,
+  /// Minimum certificate-signing retry delay, in seconds.
+  /// The simulator stores it without scheduling automatic retries.
   CertSigningWaitMinimum,
+  /// Maximum number of keys allowed in one `GetConfiguration` request.
   GetConfigurationMaxKeys,
+  /// Positive periodic-heartbeat interval in seconds.
+  /// A simulator configuration write restarts an active timer.
+  /// A paused timer remains paused.
   HeartbeatInterval,
+  /// Indicator-light brightness as a percentage of maximum intensity.
   LightIntensity,
+  /// Whether cached or locally listed tokens may authorize an offline start.
   LocalAuthorizeOffline,
+  /// Whether local authorization may start charging before a CSMS response.
   LocalPreAuthorize,
+  /// Maximum additional energy, in Wh, permitted after token invalidation.
   MaxEnergyOnInvalidId,
+  /// Comma-separated measurands requested for clock-aligned samples.
   MeterValuesAlignedData,
+  /// Maximum number of entries in the clock-aligned measurand list.
   MeterValuesAlignedDataMaxLength,
+  /// Comma-separated measurands requested for periodic samples.
   MeterValuesSampledData,
+  /// Maximum number of entries in the periodic-sample measurand list.
   MeterValuesSampledDataMaxLength,
+  /// Periodic metering interval in seconds.
+  /// The simulator stores it without starting a sampling timer.
   MeterValueSampleInterval,
+  /// Seconds a connector status must persist before it is reported.
   MinimumStatusDuration,
+  /// Physical connector count, excluding connector zero.
+  /// Derived from simulator startup settings and read-only at runtime.
   NumberOfConnectors,
+  /// Number of retries allowed after a failed reset attempt.
   ResetRetries,
+  /// Whether unplugging the vehicle should end its transaction.
   StopTransactionOnEvSideDisconnect,
+  /// Whether a token rejection should stop its active transaction.
   StopTransactionOnInvalidId,
+  /// Clock-aligned measurands to attach to transaction-stop data.
   StopTxnAlignedData,
+  /// Maximum number of clock-aligned transaction-stop measurands.
   StopTxnAlignedDataMaxLength,
+  /// Periodic measurands to attach to transaction-stop data.
   StopTxnSampledData,
+  /// Maximum number of periodic transaction-stop measurands.
   StopTxnSampledDataMaxLength,
+  /// Comma-separated feature families advertised by the charge point.
   SupportedFeatureProfiles,
+  /// Maximum number of entries in the advertised feature-family list.
   SupportedFeatureProfilesMaxLength,
+  /// Maximum send attempts for transaction-related messages.
   TransactionMessageAttempts,
+  /// Delay between transaction-message retries, in seconds.
   TransactionMessageRetryInterval,
+  /// Whether removing the vehicle-side plug should release the cable lock.
   UnlockConnectorOnEvSideDisconnect,
+  /// WebSocket ping interval in seconds.
+  /// The simulator stores it without starting a ping timer.
   WebSocketPingInterval,
+  /// Whether the local authorization list may participate in authorization.
   LocalAuthListEnabled,
+  /// Maximum number of entries retained in the local authorization list.
   LocalAuthListMaxLength,
+  /// Maximum entries accepted in one local-authorization-list update.
   SendLocalListMaxLength,
+  /// Whether reservations may target connector zero instead of one connector.
   ReserveConnectorZeroSupported,
+  /// Selected transport security: 0 unspecified, 1 Basic Auth over WebSocket,
+  /// 2 Basic Auth over TLS, or 3 mutual TLS.
+  /// Read-only for OCPP 2.x writes.
   SecurityProfile,
+  /// Highest supported charging-profile stack level.
   ChargeProfileMaxStackLevel,
+  /// Comma-separated charging-schedule units, such as `A` and `W`.
   ChargingScheduleAllowedChargingRateUnit,
+  /// Maximum number of periods in one charging schedule.
   ChargingScheduleMaxPeriods,
+  /// Whether charging can switch between three-phase and single-phase use.
   ConnectorSwitch3to1PhaseSupported,
+  /// Maximum number of charging profiles retained at once.
   MaxChargingProfilesInstalled,
+  /// Read-only limit on the size of a received certificate-chain string.
   MaxCertificateChainSize,
+  /// Alias for the security organization name stored under [`Self::CpoName`].
   OrganizationName,
+  /// Allowed URI schemes for simulated file transfers.
+  /// Applies to firmware, diagnostics, and security-log workflows.
   SupportedFileTransferProtocols,
+  /// Permission flag for security-profile downgrades.
+  /// The simulator continues to reject OCPP 1.6 downgrades.
   AllowSecurityProfileDowngrade,
 }
 
 impl ConfigurationKey {
-  /// Returns whether the value is a string, including comma-separated lists.
+  /// Returns whether the key uses text rather than a boolean or numeric value.
+  /// Comma-separated configuration lists count as text.
+  #[must_use]
   pub const fn is_string(self) -> bool {
     matches!(
       self,
@@ -507,6 +610,7 @@ impl ConfigurationKey {
   }
 
   /// Returns the shared storage key for configuration aliases.
+  #[must_use]
   pub const fn canonical(self) -> Self {
     match self {
       Self::BasicAuthPassword => Self::AuthorizationKey,
@@ -516,9 +620,12 @@ impl ConfigurationKey {
     }
   }
 
-  /// Returns finite value choices, or an empty slice for free-form values.
+  /// Returns known finite choices, or an empty slice when none are enumerated.
   ///
   /// File-transfer protocol choices describe individual list members.
+  /// Numeric bounds, read-only rules, and protocol checks still apply when
+  /// no choices are listed.
+  #[must_use]
   pub const fn value_options(self) -> &'static [&'static str] {
     match self {
       Self::AllowOfflineTxForUnknownId
@@ -532,12 +639,13 @@ impl ConfigurationKey {
   }
 
   /// Returns whether this key contains a password that must not be displayed.
+  #[must_use]
   pub const fn is_sensitive(self) -> bool {
     matches!(self, Self::AuthorizationKey | Self::BasicAuthPassword)
   }
 
-  // Kept as a manifest of standard keys, including keys this simulator does
-  // not currently expose.
+  /// OCPP 1.6 key catalog, including security-extension names.
+  /// This includes keys the simulator does not implement or expose.
   #[allow(dead_code)]
   pub const V1_6_STANDARD: &'static [Self] = &[
     Self::AllowOfflineTxForUnknownId,
@@ -588,6 +696,9 @@ impl ConfigurationKey {
     Self::MaxChargingProfilesInstalled,
   ];
 
+  /// Returns this key's OCPP spelling, preserving alias names.
+  /// Use [`Self::canonical`] to obtain the shared storage key first.
+  #[must_use]
   pub const fn as_str(self) -> &'static str {
     match self {
       Self::AllowOfflineTxForUnknownId => "AllowOfflineTxForUnknownId",
@@ -667,6 +778,12 @@ impl ConfigurationKey {
     }
   }
 
+  /// Parses a key while ignoring ASCII case and non-alphanumeric characters.
+  ///
+  /// Returns `None` for unknown names and preserves recognized aliases as
+  /// distinct variants.
+  /// Check [`crate::Snapshot::configuration`] for support on an instance.
+  #[must_use]
   pub fn parse(value: &str) -> Option<Self> {
     match normalize_wire_identifier(value).as_str() {
       "allowofflinetxforunknownid" => Some(Self::AllowOfflineTxForUnknownId),
@@ -764,16 +881,32 @@ impl ConfigurationKey {
 
 wire_enum! {
   /// Connector status values carried by OCPP `StatusNotification` messages.
+  ///
+  /// The version-specific accessors check wire-token membership. They do not
+  /// apply the simulator's mapping from detailed charging states to the
+  /// broader OCPP 2.x `Occupied` status.
+  #[non_exhaustive]
   pub enum ConnectorStatus {
+    /// Ready to accept a vehicle for a new charging session.
     Available => "Available",
+    /// A session is being prepared but energy transfer has not begun (1.6).
     Preparing => "Preparing",
+    /// Energy is being transferred to the vehicle (1.6).
     Charging => "Charging",
+    /// Energy transfer is paused by the charging equipment (1.6).
     SuspendedEvse => "SuspendedEVSE",
+    /// The vehicle is not accepting energy while the station offers it (1.6).
     SuspendedEv => "SuspendedEV",
+    /// Charging has ended but the connector is not yet available again (1.6).
     Finishing => "Finishing",
+    /// Held for an existing reservation.
     Reserved => "Reserved",
+    /// Administratively unavailable for charging.
     Unavailable => "Unavailable",
+    /// Unavailable because of a reported fault.
     Faulted => "Faulted",
+    /// In use by a vehicle (OCPP 2.x).
+    /// Includes preparation, charging, and finishing.
     Occupied => "Occupied",
   }
 }
@@ -802,6 +935,7 @@ impl ConnectorStatus {
   ];
 
   /// Returns this value when it is valid for OCPP 1.6 status payloads.
+  #[must_use]
   pub fn as_v1_6(self) -> Option<&'static str> {
     match self {
       Self::Available
@@ -818,6 +952,7 @@ impl ConnectorStatus {
   }
 
   /// Returns this value when it is valid for OCPP 2.x status payloads.
+  #[must_use]
   pub fn as_v2_x(self) -> Option<&'static str> {
     match self {
       Self::Available
@@ -862,29 +997,57 @@ wire_enum! {
 }
 
 wire_enum! {
+  /// Reasons for ending a transaction across the supported OCPP versions.
+  ///
+  /// [`stop_transaction`](crate::SimulatorHandle::stop_transaction) accepts
+  /// an optional reason and checks it against the selected protocol.
+  #[non_exhaustive]
   pub enum StopReason {
+    /// Authorization was withdrawn or the token was rejected.
     DeAuthorized => "DeAuthorized",
+    /// An emergency-stop action ended energy transfer.
     EmergencyStop => "EmergencyStop",
+    /// An energy target or limit was reached.
     EnergyLimitReached => "EnergyLimitReached",
+    /// The vehicle-side cable connection was removed.
     EvDisconnected => "EVDisconnected",
+    /// A ground-fault condition was reported.
     GroundFault => "GroundFault",
+    /// A hard reset interrupted the transaction (OCPP 1.6).
     HardReset => "HardReset",
+    /// An immediate reset interrupted the transaction (OCPP 2.x).
     ImmediateReset => "ImmediateReset",
+    /// A local user or local control action requested the stop.
     Local => "Local",
+    /// Locally managed charging credit was exhausted.
     LocalOutOfCredit => "LocalOutOfCredit",
+    /// A master pass authorized the stop.
     MasterPass => "MasterPass",
+    /// A cause outside the other named categories ended the transaction.
     Other => "Other",
+    /// A current limit was exceeded and reported as a fault.
     OvercurrentFault => "OvercurrentFault",
+    /// The station lost its power supply.
     PowerLoss => "PowerLoss",
+    /// An unacceptable supply-quality condition was reported.
     PowerQuality => "PowerQuality",
+    /// The station restarted while the transaction was active.
     Reboot => "Reboot",
+    /// The central system requested the stop.
     Remote => "Remote",
+    /// The requested energy transfer was rejected (OCPP 2.1).
     ReqEnergyTransferRejected => "ReqEnergyTransferRejected",
+    /// The vehicle reached a state-of-charge limit.
     SocLimitReached => "SOCLimitReached",
+    /// A soft reset ended the transaction (OCPP 1.6).
     SoftReset => "SoftReset",
+    /// The vehicle requested a stop without being unplugged.
     StoppedByEv => "StoppedByEV",
+    /// A charging-duration limit was reached.
     TimeLimitReached => "TimeLimitReached",
+    /// A timeout ended the transaction.
     Timeout => "Timeout",
+    /// An unlock command ended the transaction (OCPP 1.6).
     UnlockCommand => "UnlockCommand",
   }
 }
@@ -905,7 +1068,7 @@ impl StopReason {
     Self::DeAuthorized,
   ];
 
-  /// OCPP 2.0.1 `TransactionEvent.stoppedReason` values.
+  /// OCPP 2.0.1 `TransactionEvent.transactionInfo.stoppedReason` values.
   pub const V2_0_1: &'static [Self] = &[
     Self::DeAuthorized,
     Self::EmergencyStop,
@@ -928,7 +1091,7 @@ impl StopReason {
     Self::Timeout,
   ];
 
-  /// OCPP 2.1 `TransactionEvent.stoppedReason` values.
+  /// OCPP 2.1 `TransactionEvent.transactionInfo.stoppedReason` values.
   pub const V2_1: &'static [Self] = &[
     Self::DeAuthorized,
     Self::EmergencyStop,
@@ -952,6 +1115,8 @@ impl StopReason {
     Self::ReqEnergyTransferRejected,
   ];
 
+  /// Returns this reason when OCPP 1.6 supports it.
+  #[must_use]
   pub fn as_v1_6(self) -> Option<&'static str> {
     match self {
       Self::DeAuthorized
@@ -980,6 +1145,11 @@ impl StopReason {
     }
   }
 
+  /// Returns this reason when the selected OCPP 2.x version supports it.
+  ///
+  /// Pass a 2.x version: the argument distinguishes additions in OCPP 2.1.
+  /// This method does not map OCPP 1.6 reset or unlock reasons to 2.x reasons.
+  #[must_use]
   pub fn as_v2_x(self, version: OcppVersion) -> Option<&'static str> {
     match self {
       Self::DeAuthorized
@@ -1011,6 +1181,12 @@ impl StopReason {
     }
   }
 
+  /// Parses a reason ignoring ASCII case and non-alphanumeric characters.
+  ///
+  /// Also accepts `deauthorised`.
+  /// Returns `None` for an unknown reason.
+  /// Recognition does not establish support in a particular protocol.
+  #[must_use]
   pub fn parse_user_input(value: &str) -> Option<Self> {
     if let Some(reason) = Self::parse(value) {
       return Some(reason);
@@ -1100,72 +1276,150 @@ wire_enum! {
 }
 
 wire_enum! {
+  /// Quantity represented by one stored or transmitted meter reading.
+  ///
+  /// Units below are the canonical units used by [`crate::MeterReading`].
+  /// Supply each reading independently, including energy registers, limits,
+  /// and power measurements.
+  /// Check [`Self::is_supported`] before using a quantity with a protocol.
+  #[non_exhaustive]
   pub enum Measurand {
+    /// Measured current flowing back toward the supply, in amperes.
     CurrentExport => "Current.Export",
+    /// Offered current for export, in amperes (OCPP 2.1).
     CurrentExportOffered => "Current.Export.Offered",
+    /// Reported minimum current for export, in amperes (OCPP 2.1).
     CurrentExportMinimum => "Current.Export.Minimum",
+    /// Measured charging current drawn from the supply, in amperes.
     CurrentImport => "Current.Import",
+    /// Offered current for import, in amperes (OCPP 2.1).
+    /// Stored independently from `CurrentOffered`.
     CurrentImportOffered => "Current.Import.Offered",
+    /// Reported minimum current for import, in amperes (OCPP 2.1).
     CurrentImportMinimum => "Current.Import.Minimum",
+    /// Charging-current offer to the vehicle, in amperes.
     CurrentOffered => "Current.Offered",
+    /// Vehicle display's current charge level, from 0 through 100 percent.
     DisplayPresentSoc => "Display.PresentSOC",
+    /// Vehicle display's minimum charge level, from 0 through 100 percent.
     DisplayMinimumSoc => "Display.MinimumSOC",
+    /// Vehicle display's target charge level, from 0 through 100 percent.
     DisplayTargetSoc => "Display.TargetSOC",
+    /// Vehicle display's maximum charge level, from 0 through 100 percent.
     DisplayMaximumSoc => "Display.MaximumSOC",
+    /// Displayed seconds remaining until the minimum charge level is reached.
     DisplayRemainingTimeToMinimumSoc => "Display.RemainingTimeToMinimumSOC",
+    /// Displayed seconds remaining until the target charge level is reached.
     DisplayRemainingTimeToTargetSoc => "Display.RemainingTimeToTargetSOC",
+    /// Displayed seconds remaining until the maximum charge level is reached.
     DisplayRemainingTimeToMaximumSoc => "Display.RemainingTimeToMaximumSOC",
+    /// Vehicle display flag: 1 when charging is complete, 0 otherwise.
     DisplayChargingComplete => "Display.ChargingComplete",
+    /// Battery energy capacity shown for the vehicle, in watt-hours.
     DisplayBatteryEnergyCapacity => "Display.BatteryEnergyCapacity",
+    /// Vehicle display flag: 1 for a hot charging inlet, 0 otherwise.
     DisplayInletHot => "Display.InletHot",
+    /// Active energy exported during a measurement interval, in watt-hours.
     EnergyActiveExportInterval => "Energy.Active.Export.Interval",
+    /// Cumulative active energy exported, in watt-hours.
     EnergyActiveExportRegister => "Energy.Active.Export.Register",
+    /// Active energy imported during a measurement interval, in watt-hours.
     EnergyActiveImportInterval => "Energy.Active.Import.Interval",
+    /// Cumulative imported active energy, stored as signed whole watt-hours.
+    /// This register supplies OCPP 1.6 transaction boundary readings.
     EnergyActiveImportRegister => "Energy.Active.Import.Register",
+    /// Imported active energy lost in the charging cable, in watt-hours.
+    /// A configured reading resets to zero at transaction start (OCPP 2.1).
     EnergyActiveImportCableLoss => "Energy.Active.Import.CableLoss",
+    /// Cumulative imported active energy from local generation, in watt-hours.
     EnergyActiveImportLocalGenerationRegister => {
       "Energy.Active.Import.LocalGeneration.Register"
     },
+    /// Signed net active-energy reading, in watt-hours.
     EnergyActiveNet => "Energy.Active.Net",
+    /// Active-energy setpoint for a measurement interval, in Wh (OCPP 2.1).
     EnergyActiveSetpointInterval => "Energy.Active.Setpoint.Interval",
+    /// Cumulative apparent energy exported, in volt-ampere-hours.
     EnergyApparentExport => "Energy.Apparent.Export",
+    /// Cumulative apparent energy imported, in volt-ampere-hours.
     EnergyApparentImport => "Energy.Apparent.Import",
+    /// Signed net apparent-energy reading, in volt-ampere-hours.
     EnergyApparentNet => "Energy.Apparent.Net",
+    /// Reactive energy exported during a measurement interval, in varh.
     EnergyReactiveExportInterval => "Energy.Reactive.Export.Interval",
+    /// Cumulative reactive energy exported, in varh.
     EnergyReactiveExportRegister => "Energy.Reactive.Export.Register",
+    /// Reactive energy imported during a measurement interval, in varh.
     EnergyReactiveImportInterval => "Energy.Reactive.Import.Interval",
+    /// Cumulative reactive energy imported, in varh.
     EnergyReactiveImportRegister => "Energy.Reactive.Import.Register",
+    /// Signed net reactive-energy reading, in varh.
     EnergyReactiveNet => "Energy.Reactive.Net",
+    /// Energy requested to reach the vehicle's target charge level, in Wh.
     EnergyRequestTarget => "EnergyRequest.Target",
+    /// Energy to the vehicle's minimum allowed charge level, in watt-hours.
     EnergyRequestMinimum => "EnergyRequest.Minimum",
+    /// Energy needed to reach the vehicle's maximum charge level, in Wh.
     EnergyRequestMaximum => "EnergyRequest.Maximum",
+    /// Energy delta to the lower bidirectional-cycling charge boundary, in Wh.
+    /// Positive when the vehicle's charge level is below that boundary.
     EnergyRequestMinimumV2X => "EnergyRequest.Minimum.V2X",
+    /// Energy delta to the upper bidirectional-cycling charge boundary, in Wh.
+    /// Negative when the vehicle's charge level is above that boundary.
     EnergyRequestMaximumV2X => "EnergyRequest.Maximum.V2X",
+    /// Energy requested to reach the bulk-charge target, in watt-hours.
     EnergyRequestBulk => "EnergyRequest.Bulk",
+    /// AC supply frequency, in hertz.
+    /// The default measurement location is the station inlet.
     Frequency => "Frequency",
+    /// Measured active power flowing back toward the supply, in watts.
     PowerActiveExport => "Power.Active.Export",
+    /// Measured active power drawn for charging, in watts.
     PowerActiveImport => "Power.Active.Import",
+    /// Reported active-power setpoint, in watts (OCPP 2.1).
     PowerActiveSetpoint => "Power.Active.Setpoint",
+    /// Reported residual active power, in watts (OCPP 2.1).
+    /// The simulator stores this value without calculating a residual.
     PowerActiveResidual => "Power.Active.Residual",
+    /// Reported minimum power for export, in watts (OCPP 2.1).
     PowerExportMinimum => "Power.Export.Minimum",
+    /// Offered power for export, in watts (OCPP 2.1).
     PowerExportOffered => "Power.Export.Offered",
+    /// Unitless power-factor ratio, from -1 through 1.
     PowerFactor => "Power.Factor",
+    /// Offered power for import, in watts (OCPP 2.1).
+    /// Stored independently from `PowerOffered`.
     PowerImportOffered => "Power.Import.Offered",
+    /// Reported minimum power for import, in watts (OCPP 2.1).
     PowerImportMinimum => "Power.Import.Minimum",
+    /// Charging-power offer to the vehicle, in watts.
     PowerOffered => "Power.Offered",
+    /// Measured reactive power exported, in volt-amperes reactive.
     PowerReactiveExport => "Power.Reactive.Export",
+    /// Measured reactive power imported, in volt-amperes reactive.
     PowerReactiveImport => "Power.Reactive.Import",
+    /// Vehicle battery state of charge, from 0 through 100 percent.
     Soc => "SoC",
+    /// Station-body temperature, in degrees Celsius (OCPP 1.6 only).
     Temperature => "Temperature",
+    /// Measured voltage, in volts.
     Voltage => "Voltage",
+    /// Reported minimum voltage, in volts (OCPP 2.1).
     VoltageMinimum => "Voltage.Minimum",
+    /// Reported maximum voltage, in volts (OCPP 2.1).
     VoltageMaximum => "Voltage.Maximum",
+    /// Station fan speed, in revolutions per minute (OCPP 1.6 only).
     Rpm => "RPM",
   }
 }
 
 impl Measurand {
-  /// Resolves a user-entered measurand without changing strict wire parsing.
+  /// Parses an OCPP measurand spelling while ignoring ASCII case.
+  ///
+  /// Separators and whitespace are not normalized.
+  /// Returns `None` for unknown names, and does not check protocol support or
+  /// reading-value constraints.
+  #[must_use]
   pub fn parse_case_insensitive(value: &str) -> Option<Self> {
     Self::ALL
       .iter()
@@ -1227,6 +1481,8 @@ impl Measurand {
   ];
 
   /// Returns whether the measurand is defined by the selected OCPP version.
+  /// This checks the schema's name set, not the validity of a numeric reading.
+  #[must_use]
   pub fn is_supported(self, protocol: OcppVersion) -> bool {
     match protocol {
       OcppVersion::V1_6 => Self::V1_6.contains(&self),
@@ -1252,12 +1508,25 @@ wire_enum! {
 }
 
 wire_enum! {
+  /// Position of a sampled value relative to the station and vehicle.
+  ///
+  /// OCPP treats an omitted location as `Outlet`.
+  /// [`crate::MeterReading`] assigns explicit locations for vehicle data and
+  /// station diagnostics.
+  #[non_exhaustive]
   pub enum MeterValueLocation {
+    /// Inside the station enclosure, such as its temperature or fan speed.
     Body => "Body",
+    /// On the cable between the station and the vehicle.
     Cable => "Cable",
+    /// At the vehicle, such as its battery state of charge.
     Ev => "EV",
+    /// At the station's power-supply input.
     Inlet => "Inlet",
+    /// At the station's output toward the vehicle.
+    /// Used when the OCPP location field is omitted.
     Outlet => "Outlet",
+    /// On the supply side upstream of the station inlet (OCPP 2.1 only).
     Upstream => "Upstream",
   }
 }
@@ -1695,6 +1964,41 @@ impl TriggerMessage_V2_X {
       }
       _ => None,
     }
+  }
+}
+
+wire_enum! {
+  /// A CSMS decision that declines or defers a submitted operation.
+  ///
+  /// Returned by [`crate::OperationError::rejection_status`].
+  #[non_exhaustive]
+  pub enum RejectionStatus {
+    /// The authorization token is blocked.
+    Blocked => "Blocked",
+    /// The token already has an ongoing transaction.
+    ConcurrentTx => "ConcurrentTx",
+    /// The authorization token has expired.
+    Expired => "Expired",
+    /// The authorization token is invalid.
+    Invalid => "Invalid",
+    /// The token has insufficient credit.
+    NoCredit => "NoCredit",
+    /// The token cannot be used with this type of EVSE.
+    NotAllowedTypeEvse => "NotAllowedTypeEVSE",
+    /// The token cannot be used at this location.
+    NotAtThisLocation => "NotAtThisLocation",
+    /// The token cannot be used at this time.
+    NotAtThisTime => "NotAtThisTime",
+    /// Boot registration was deferred.
+    Pending => "Pending",
+    /// The CSMS rejected boot registration or the vendor request.
+    Rejected => "Rejected",
+    /// The CSMS does not recognize the authorization token.
+    Unknown => "Unknown",
+    /// The CSMS does not recognize the vendor's message ID.
+    UnknownMessageId => "UnknownMessageId",
+    /// The CSMS does not recognize the vendor ID.
+    UnknownVendorId => "UnknownVendorId",
   }
 }
 
@@ -2181,9 +2485,9 @@ mod tests {
     MeterUnit, MeterValueLocation, MeterValuePhase,
     OCPP_V1_6_SUPPORTED_ACTIONS, OCPP_V2_0_1_UNSUPPORTED_ACTIONS,
     OCPP_V2_1_UNSUPPORTED_ACTIONS, OCPP_V2_X_COMMON_SUPPORTED_ACTIONS,
-    OcppFrame, OcppVersion, ReadingContext, ResponseStatus, SampledValueFormat,
-    StatusNotificationErrorCode, StopReason, TransactionTriggerReason,
-    VariableAttributeType, build_call, parse_frame,
+    OcppFrame, OcppVersion, ReadingContext, RejectionStatus, ResponseStatus,
+    SampledValueFormat, StatusNotificationErrorCode, StopReason,
+    TransactionTriggerReason, VariableAttributeType, build_call, parse_frame,
   };
 
   #[test]
@@ -2262,6 +2566,42 @@ mod tests {
         .unwrap_or_else(|| panic!("missing ResponseStatus for {status}"));
       assert_eq!(parsed.as_str(), status);
     }
+  }
+
+  #[test]
+  fn rejection_status_covers_decisions_on_command_receipts() {
+    let mut statuses = BTreeSet::new();
+    for action in ["BootNotification", "DataTransfer"] {
+      statuses.extend(enum_tokens_at_path(
+        &format!("schemas/1.6/{action}Response.json"),
+        &["properties", "status", "enum"],
+      ));
+    }
+    for action in ["Authorize", "StartTransaction"] {
+      statuses.extend(enum_tokens_at_path(
+        &format!("schemas/1.6/{action}Response.json"),
+        &["properties", "idTagInfo", "properties", "status", "enum"],
+      ));
+    }
+    for version in ["2.0.1", "2.1"] {
+      for (action, definition) in [
+        ("Authorize", "AuthorizationStatusEnumType"),
+        ("BootNotification", "RegistrationStatusEnumType"),
+        ("DataTransfer", "DataTransferStatusEnumType"),
+        ("TransactionEvent", "AuthorizationStatusEnumType"),
+      ] {
+        statuses.extend(definition_enum_tokens(
+          &format!("schemas/{version}/{action}Response.json"),
+          definition,
+        ));
+      }
+    }
+    statuses.remove("Accepted");
+    assert_wire_enum_tokens(
+      statuses,
+      RejectionStatus::parse,
+      RejectionStatus::as_str,
+    );
   }
 
   #[test]

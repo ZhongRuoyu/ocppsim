@@ -159,7 +159,7 @@ pub(super) struct DataTransferRequestPayload<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub message_id: Option<&'a str>,
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub data: Option<&'a str>,
+  pub data: Option<&'a Value>,
 }
 
 #[derive(Serialize)]

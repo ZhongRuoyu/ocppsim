@@ -1,9 +1,7 @@
 use super::super::payloads::{StatusPayload, to_value};
-use super::super::{
-  ResponseStatus, Result, Simulator, UiLogLevel, WsMessageSink,
-};
+use super::super::{Engine, LogLevel, ResponseStatus, Result, WsMessageSink};
 
-impl Simulator {
+impl Engine {
   /// Sends a CALLRESULT with a standard `{ "status": "..." }` payload.
   pub(in crate::simulator) async fn send_status_response(
     &mut self,
@@ -82,7 +80,7 @@ impl Simulator {
     message_id: &str,
   ) -> Result<()> {
     self.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       "Received Reset request. Simulator will acknowledge only.",
     );
     self

@@ -123,7 +123,7 @@ fn generic_queries_select_set_readings_without_mutating_or_sending() {
   drain_log_messages(&mut ui_rx);
   simulator
     .handle_common_command(
-      SimulatorCommand::GetMeasurands {
+      Command::GetMeasurands {
         connector: None,
         measurand: None,
       },
@@ -330,23 +330,27 @@ fn starting_a_transaction_resets_configured_cable_loss_only() {
   assert_eq!(loss["value"], 0);
 }
 
+#[cfg(feature = "terminal")]
 fn apply_generic_update(
-  simulator: &mut Simulator,
+  simulator: &mut Engine,
   input: &str,
 ) -> anyhow::Result<()> {
-  let command =
-    crate::commands::parse_command(input).map_err(anyhow::Error::msg)?;
-  let crate::commands::UserCommand::UpdateMeterValue { connector, update } =
-    command
+  let command = crate::terminal::commands::parse_command(input)
+    .map_err(anyhow::Error::msg)?;
+  let crate::terminal::commands::UserCommand::UpdateMeterValue {
+    connector,
+    update,
+  } = command
   else {
     panic!("expected a measurement update");
   };
   simulator.handle_common_command(
-    SimulatorCommand::UpdateMeterValue { connector, update },
+    Command::UpdateMeterValue { connector, update },
     false,
   )
 }
 
+#[cfg(feature = "terminal")]
 #[test]
 fn generic_relative_updates_apply_both_operators_in_the_stored_unit() {
   let mut simulator = simulator_for_tests_with_protocol(OcppVersion::V2_1);
@@ -377,6 +381,7 @@ fn generic_relative_updates_apply_both_operators_in_the_stored_unit() {
   }
 }
 
+#[cfg(feature = "terminal")]
 #[test]
 fn unsigned_readings_support_large_signed_deltas() {
   let mut simulator = simulator_for_tests_with_protocol(OcppVersion::V2_1);
@@ -456,6 +461,7 @@ fn unsigned_readings_support_large_signed_deltas() {
   );
 }
 
+#[cfg(feature = "terminal")]
 #[test]
 fn generic_overflow_and_precision_loss_leave_all_stored_readings_unchanged() {
   let mut simulator = simulator_for_tests_with_protocol(OcppVersion::V2_1);
@@ -484,6 +490,7 @@ fn generic_overflow_and_precision_loss_leave_all_stored_readings_unchanged() {
   }
 }
 
+#[cfg(feature = "terminal")]
 #[test]
 fn generic_adjustments_use_the_same_result_validation_as_absolute_values() {
   let mut simulator = simulator_for_tests_with_protocol(OcppVersion::V2_1);
@@ -518,6 +525,7 @@ fn generic_adjustments_use_the_same_result_validation_as_absolute_values() {
   }
 }
 
+#[cfg(feature = "terminal")]
 #[test]
 fn generic_adjustments_reject_unset_and_expired_readings_even_for_zero() {
   let mut simulator = simulator_for_tests_with_protocol(OcppVersion::V2_1);
@@ -544,6 +552,7 @@ fn generic_adjustments_reject_unset_and_expired_readings_even_for_zero() {
   assert!(simulator.queue.is_empty());
 }
 
+#[cfg(feature = "terminal")]
 #[test]
 fn generic_boolean_flags_remain_absolute_only_for_every_adjustment() {
   let mut simulator = simulator_for_tests_with_protocol(OcppVersion::V2_1);
@@ -569,6 +578,7 @@ fn generic_boolean_flags_remain_absolute_only_for_every_adjustment() {
   }
 }
 
+#[cfg(feature = "terminal")]
 #[test]
 fn mixed_adjustments_accept_large_integers_when_conversion_is_exact() {
   let mut simulator = simulator_for_tests_with_protocol(OcppVersion::V2_1);
@@ -679,14 +689,15 @@ fn invalid_signed_deltas_and_negation_overflow_are_rejected() {
   }
 }
 
+#[cfg(feature = "terminal")]
 fn send_generic_reading(
-  simulator: &mut Simulator,
+  simulator: &mut Engine,
   input: &str,
   connected: bool,
 ) -> anyhow::Result<()> {
-  let command =
-    crate::commands::parse_command(input).map_err(anyhow::Error::msg)?;
-  let crate::commands::UserCommand::SendMeterValue {
+  let command = crate::terminal::commands::parse_command(input)
+    .map_err(anyhow::Error::msg)?;
+  let crate::terminal::commands::UserCommand::SendMeterValue {
     connector,
     measurand,
     update,
@@ -695,7 +706,7 @@ fn send_generic_reading(
     panic!("expected a measurement send");
   };
   simulator.handle_common_command(
-    SimulatorCommand::SendMeterValue {
+    Command::SendMeterValue {
       connector,
       measurand,
       update,
@@ -704,6 +715,7 @@ fn send_generic_reading(
   )
 }
 
+#[cfg(feature = "terminal")]
 #[test]
 fn send_measurand_sends_only_the_named_reading_with_protocol_context() {
   for protocol in PROTOCOLS {
@@ -777,6 +789,7 @@ fn send_measurand_sends_only_the_named_reading_with_protocol_context() {
   }
 }
 
+#[cfg(feature = "terminal")]
 #[test]
 fn send_measurand_keeps_valid_updates_when_sending_is_unavailable() {
   for connected in [false, true] {
@@ -807,6 +820,7 @@ fn send_measurand_keeps_valid_updates_when_sending_is_unavailable() {
   }
 }
 
+#[cfg(feature = "terminal")]
 #[test]
 fn send_measurand_rejects_unset_expired_and_unsupported_readings() {
   let mut simulator = simulator_for_tests();
@@ -858,6 +872,7 @@ fn send_measurand_rejects_unset_expired_and_unsupported_readings() {
   assert!(simulator.queue.is_empty());
 }
 
+#[cfg(feature = "terminal")]
 #[test]
 fn send_measurand_invalid_updates_cancel_sending_without_mutation() {
   let mut simulator = simulator_for_tests_with_protocol(OcppVersion::V2_1);

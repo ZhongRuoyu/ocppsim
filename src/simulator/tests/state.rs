@@ -1,4 +1,5 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use serde_json::json;
 
@@ -50,9 +51,11 @@ fn offline_transaction_stops_locally_after_switching_protocols() {
 
       simulator
         .handle_common_command(
-          SimulatorCommand::StopTransaction {
+          Command::StopTransaction {
             connector: 1,
+            expected_local_id: None,
             reason: None,
+            require_online: false,
           },
           true,
         )
@@ -244,10 +247,7 @@ async fn connect_without_target_warns_and_stays_offline() {
   let (_cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
 
   let outcome = simulator
-    .handle_offline_command(
-      SimulatorCommand::Connect { config: None },
-      &mut cmd_rx,
-    )
+    .handle_offline_command(Command::Connect(None).into(), &mut cmd_rx)
     .await
     .expect("offline connect should be handled");
 
@@ -261,8 +261,8 @@ async fn connect_without_target_warns_and_stays_offline() {
   assert!(events.iter().any(|event| {
     matches!(
       event,
-      UiEvent::Log {
-        level: UiLogLevel::Warn,
+      Diagnostic::Log {
+        level: LogLevel::Warn,
         message,
       } if message.contains("No connection target configured")
     )
@@ -283,7 +283,7 @@ fn meter_queries_show_local_readings_online_and_offline() {
 
     simulator
       .handle_common_command(
-        SimulatorCommand::GetMeterValue {
+        Command::GetMeterValue {
           measurand: Measurand::EnergyActiveImportRegister,
           connector: None,
         },
@@ -297,7 +297,7 @@ fn meter_queries_show_local_readings_online_and_offline() {
 
     simulator
       .handle_common_command(
-        SimulatorCommand::GetMeterValue {
+        Command::GetMeterValue {
           measurand: Measurand::EnergyActiveImportRegister,
           connector: Some(2),
         },
@@ -312,7 +312,7 @@ fn meter_queries_show_local_readings_online_and_offline() {
     drain_log_messages(&mut ui_rx);
     simulator
       .handle_common_command(
-        SimulatorCommand::GetMeterValue {
+        Command::GetMeterValue {
           measurand: Measurand::EnergyActiveImportRegister,
           connector: Some(1),
         },
@@ -370,7 +370,7 @@ fn meter_adjustments_use_the_latest_reading_online_and_offline() {
     ] {
       simulator
         .handle_common_command(
-          SimulatorCommand::UpdateMeterValue {
+          Command::UpdateMeterValue {
             connector: 1,
             update,
           },
@@ -392,14 +392,14 @@ fn invalid_meter_adjustments_do_not_mutate_or_send() {
       .set_meter_value(1, MeterReading::energy(current))
       .unwrap();
     for command in [
-      SimulatorCommand::UpdateMeterValue {
+      Command::UpdateMeterValue {
         connector: 1,
         update: MeterUpdate::Adjust(
           Measurand::EnergyActiveImportRegister,
           (delta).into(),
         ),
       },
-      SimulatorCommand::SendMeterValue {
+      Command::SendMeterValue {
         measurand: Measurand::EnergyActiveImportRegister,
         connector: 1,
         update: Some(MeterUpdate::Adjust(
@@ -434,7 +434,7 @@ fn send_meter_adjustments_update_even_when_sending_is_unavailable() {
       .unwrap();
     simulator
       .handle_common_command(
-        SimulatorCommand::SendMeterValue {
+        Command::SendMeterValue {
           measurand: Measurand::EnergyActiveImportRegister,
           connector: 1,
           update: Some(MeterUpdate::Adjust(
@@ -466,7 +466,7 @@ fn send_meter_adjustments_send_the_updated_reading_in_each_protocol() {
       simulator.queue.clear();
       simulator
         .handle_common_command(
-          SimulatorCommand::SendMeterValue {
+          Command::SendMeterValue {
             measurand: Measurand::EnergyActiveImportRegister,
             connector: 1,
             update: Some(MeterUpdate::Adjust(
@@ -502,7 +502,7 @@ fn meter_query_rejects_unknown_connectors() {
   for connector in [0, 3] {
     let error = simulator
       .handle_common_command(
-        SimulatorCommand::GetMeterValue {
+        Command::GetMeterValue {
           measurand: Measurand::EnergyActiveImportRegister,
           connector: Some(connector),
         },
@@ -519,6 +519,95 @@ fn meter_query_rejects_unknown_connectors() {
 }
 
 #[test]
+fn publishing_a_meter_change_reuses_other_connectors_and_configuration() {
+  use crate::simulator::events::Publisher;
+
+  let mut simulator = simulator_for_tests();
+  let (publisher, observations, _) = Publisher::new(simulator.config.protocol);
+  simulator.observations = Some(publisher);
+  simulator.publish_state();
+  let unchanged_storage = |engine: &Engine| {
+    let state = engine.observations.as_ref().unwrap().latest();
+    (
+      state.connectors[&2].readings.as_ptr(),
+      state.configuration[&ConfigurationKey::CpoName]
+        .value
+        .as_ref()
+        .unwrap()
+        .as_ptr(),
+    )
+  };
+  let before = unchanged_storage(&simulator);
+  simulator
+    .set_meter_value(1, MeterReading::energy(42))
+    .unwrap();
+  simulator.publish_state();
+  assert_eq!(unchanged_storage(&simulator), before);
+  let snapshot = observations.snapshot();
+  assert_eq!(
+    snapshot.connectors[&1].readings[0].value().as_i64(),
+    Some(42)
+  );
+  assert_eq!(
+    snapshot.connectors[&2].readings[0].value().as_i64(),
+    Some(0)
+  );
+}
+
+#[tokio::test]
+async fn a_profile_change_refreshes_connectors_and_preserves_transaction_ids() {
+  use crate::simulator::events::Publisher;
+
+  let mut simulator = simulator_for_tests();
+  let (publisher, observations, _) = Publisher::new(simulator.config.protocol);
+  simulator.observations = Some(publisher);
+  simulator
+    .start_transaction(1, "tag".to_owned(), false, None, false)
+    .unwrap();
+  let old = observations.snapshot();
+  let mut events = observations.subscribe();
+  let mut profile = connection_config_for_state_tests(OcppVersion::V2_1);
+  profile.connectors = 1;
+  profile.heartbeat_seconds = None;
+  assert!(simulator.transaction_conflict(&profile).is_none());
+  simulator.apply_connection_config(profile);
+
+  let new = observations.snapshot();
+  assert_eq!(old.connectors.len(), 2);
+  assert!(
+    old.connectors[&1]
+      .transaction
+      .as_ref()
+      .unwrap()
+      .transaction_uid
+      .is_none()
+  );
+  assert_eq!(new.connectors.len(), 1);
+  assert_eq!(
+    new.connectors[&1].transaction,
+    old.connectors[&1].transaction
+  );
+  assert_eq!(
+    new.configuration[&ConfigurationKey::NumberOfConnectors]
+      .value
+      .as_deref(),
+    Some("1")
+  );
+  tokio::time::timeout(Duration::from_secs(1), async {
+    while !matches!(
+      events.recv().await.unwrap().kind,
+      crate::EventKind::ConnectorChanged {
+        connector: 2,
+        state: None,
+        ..
+      }
+    ) {}
+  })
+  .await
+  .unwrap();
+}
+
+#[test]
 fn emit_snapshot_redacts_connection_url_secrets() {
   let (mut simulator, mut ui_rx) =
     simulator_for_tests_with_protocol_and_ui(OcppVersion::V1_6);
@@ -529,12 +618,12 @@ fn emit_snapshot_redacts_connection_url_secrets() {
 
   let snapshot = loop {
     match ui_rx.try_recv().expect("snapshot event should be emitted") {
-      UiEvent::Snapshot(snapshot) => break snapshot,
-      UiEvent::RuntimeState(_) | UiEvent::Log { .. } => {}
+      Diagnostic::Snapshot(snapshot) => break snapshot,
+      Diagnostic::RuntimeState(_) | Diagnostic::Log { .. } => {}
     }
   };
   assert_eq!(
-    snapshot.connection_url,
+    snapshot.connection_url.as_deref().unwrap(),
     "wss://<redacted>@example.test/ocpp?token=<redacted>"
   );
 }
@@ -1175,7 +1264,7 @@ fn rejected_boot_result_does_not_enqueue_initial_status_notifications() {
   assert!(simulator.queue.is_empty());
 
   simulator
-    .handle_common_command(SimulatorCommand::Boot, true)
+    .handle_common_command(Command::Boot, true)
     .expect("boot command");
 
   assert!(simulator.queue.is_empty());
@@ -1282,9 +1371,10 @@ fn v1_6_commands_wait_for_boot_acceptance() {
 
   simulator
     .handle_common_command(
-      SimulatorCommand::StartTransaction {
+      Command::StartTransaction {
         connector: 1,
         id_token: "TOKEN".to_string(),
+        require_online: false,
       },
       true,
     )
@@ -1311,9 +1401,10 @@ fn v1_6_commands_wait_for_boot_acceptance() {
 
   simulator
     .handle_common_command(
-      SimulatorCommand::StartTransaction {
+      Command::StartTransaction {
         connector: 1,
         id_token: "TOKEN".to_string(),
+        require_online: false,
       },
       true,
     )
@@ -1342,9 +1433,10 @@ fn v2_x_commands_wait_for_boot_acceptance() {
 
     simulator
       .handle_common_command(
-        SimulatorCommand::StartTransaction {
+        Command::StartTransaction {
           connector: 1,
           id_token: "TOKEN".to_string(),
+          require_online: false,
         },
         true,
       )
@@ -1371,9 +1463,10 @@ fn v2_x_commands_wait_for_boot_acceptance() {
 
     simulator
       .handle_common_command(
-        SimulatorCommand::StartTransaction {
+        Command::StartTransaction {
           connector: 1,
           id_token: "TOKEN".to_string(),
+          require_online: false,
         },
         true,
       )
@@ -1417,7 +1510,7 @@ fn change_availability_v2_x_updates_target_evse() {
   });
 }
 
-fn queued_status_connector_ids(simulator: &Simulator) -> Vec<u64> {
+fn queued_status_connector_ids(simulator: &Engine) -> Vec<u64> {
   simulator
     .queue
     .iter()
@@ -1426,7 +1519,7 @@ fn queued_status_connector_ids(simulator: &Simulator) -> Vec<u64> {
     .collect()
 }
 
-fn queued_status_evse_ids(simulator: &Simulator) -> Vec<u64> {
+fn queued_status_evse_ids(simulator: &Engine) -> Vec<u64> {
   simulator
     .queue
     .iter()
@@ -1512,7 +1605,7 @@ fn repeated_pending_timeouts_unblock_queued_calls() {
   simulator.config.request_timeout = std::time::Duration::from_millis(1);
   simulator.enqueue_heartbeat();
   simulator
-    .enqueue_data_transfer("ocppsim", Some("Message"), Some("hello"))
+    .enqueue_data_transfer("ocppsim", Some("Message"), Some(&json!("hello")))
     .expect("data transfer should validate");
   simulator
     .enqueue_authorize("TOKEN".to_string())

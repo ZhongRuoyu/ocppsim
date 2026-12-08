@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use futures_util::stream::{SplitSink, SplitStream};
@@ -9,15 +9,17 @@ use http::HeaderValue;
 use http::header::{AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio::time::MissedTickBehavior;
+use tokio::sync::mpsc::{
+  UnboundedReceiver, UnboundedSender, error::TryRecvError,
+};
+use tokio::time::{Instant, MissedTickBehavior};
+use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::Response;
 use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 use tokio_tungstenite::{
   MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
 };
-use url::Url;
 
 use crate::metering::MeterReadings;
 use crate::ocpp::{
@@ -31,10 +33,38 @@ use crate::ocpp::{
   validate_data_transfer_fields, validate_outbound_id_token,
 };
 use crate::sensitive::redact_url_secrets;
+use crate::simulator::events::Publisher;
+use crate::simulator::operation::{PendingOperation, Submission};
 
+mod events;
+mod observation;
+mod operation;
+mod runtime;
 mod security;
+mod settings;
 mod support;
 mod types;
+
+pub use events::{
+  ConfigurationValue, ConnectionState, Connector, Direction, Event, EventKind,
+  Events, InstanceId, MessageKind, ObservationError, Observations,
+  PendingRequest, ProtocolObservation, RuntimeFault, Snapshot, Transaction,
+};
+pub use operation::{
+  DataTransferError, DataTransferOperation, DataTransferResponse, Delivery,
+  ErrorKind, Operation, OperationError, OperationEvent, OperationId,
+  OperationOutcome, OperationStage, StartTransactionOperation,
+  TransactionStart,
+};
+pub use runtime::{Simulator, SimulatorHandle};
+pub use settings::{
+  SettingsError, SimulatorSettings, SimulatorSettingsBuilder,
+};
+pub use types::{BootRegistrationStatus, ConfigurationOrigin};
+// Commands and diagnostics are the in-process interface to the engine.
+#[cfg(feature = "terminal")]
+pub(crate) use types::ConnectionTarget;
+pub(crate) use types::{Command, Diagnostic, LogLevel};
 
 pub(in crate::simulator) use redaction::{
   sanitized_trace_details, sanitized_trace_frame, sanitized_trace_frame_text,
@@ -47,15 +77,13 @@ pub(in crate::simulator) use support::{
   required_u16_field, required_u64_field, validate_negotiated_subprotocol,
 };
 pub(in crate::simulator) use types::{
-  BootRegistrationStatus, ConfigurationEntry, ConfigurationOrigin,
-  ConnectorState, ConnectorStatus, HeartbeatTask, PendingCall, PendingContext,
-  QueuedCall, SecurityProfileFallback, SecurityState, Simulator,
-  TransactionEventRequest, TransactionState, TxEventType, normalize_identifier,
+  ConfigurationEntry, ConnectorState, ConnectorStatus, Engine, HeartbeatTask,
+  PendingCall, PendingContext, QueuedCall, SecurityProfileFallback,
+  SecurityState, TransactionEventRequest, TransactionState, TxEventType,
+  normalize_identifier,
 };
-pub use types::{
-  ConfigurationSnapshot, ConnectorSnapshot, SimulatorCommand, SimulatorConfig,
-  SimulatorConnectionConfig, SimulatorRuntimeState, SimulatorSnapshot, UiEvent,
-  UiLogLevel,
+use types::{
+  EngineMessage, SimulatorConfig, SimulatorConnectionConfig, WorkState,
 };
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -95,61 +123,59 @@ fn websocket_config() -> WebSocketConfig {
   WebSocketConfig::default().max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
 }
 
-/// Wakes stalled writes while keeping disconnects in command order.
-#[derive(Clone)]
-pub(crate) struct CommandSender {
-  commands: UnboundedSender<SimulatorCommand>,
-  disconnects: tokio::sync::watch::Sender<u64>,
-}
-
-impl CommandSender {
-  pub(crate) fn channel() -> (Self, UnboundedReceiver<SimulatorCommand>) {
-    let (commands, receiver) = tokio::sync::mpsc::unbounded_channel();
-    let (disconnects, _) = tokio::sync::watch::channel(0);
-    (
-      Self {
-        commands,
-        disconnects,
-      },
-      receiver,
-    )
-  }
-
-  pub(crate) fn send(
-    &self,
-    command: SimulatorCommand,
-  ) -> Result<(), tokio::sync::mpsc::error::SendError<SimulatorCommand>> {
-    if matches!(command, SimulatorCommand::Disconnect) {
-      self
-        .disconnects
-        .send_modify(|count| *count = count.wrapping_add(1));
-    }
-    self.commands.send(command)
-  }
-}
-
-/// A requested disconnect interrupted a WebSocket write.
-#[derive(Debug)]
-struct DisconnectRequested;
-
-impl std::fmt::Display for DisconnectRequested {
-  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    formatter.write_str("Connection interrupted.")
-  }
-}
-
-impl std::error::Error for DisconnectRequested {}
-
-/// Runs the simulator event loop and bridges UI commands, WS I/O, and state.
-pub async fn run_simulator(
+/// Starts the single owner of mutable charge-point state.
+fn spawn(
   config: SimulatorConfig,
-  mut cmd_rx: UnboundedReceiver<SimulatorCommand>,
-  ui_tx: UnboundedSender<UiEvent>,
-  control: CommandSender,
-) {
-  let mut simulator = Simulator::new(config, ui_tx, control.commands);
-  simulator.interrupt_write = Some(control.disconnects.subscribe());
-  initialize_simulator_runtime(&mut simulator);
+  diagnostics: UnboundedSender<Diagnostic>,
+  publisher: Option<Publisher>,
+  interrupted: tokio::sync::watch::Receiver<Option<OperationId>>,
+) -> (UnboundedSender<EngineMessage>, tokio::task::JoinHandle<()>) {
+  let (commands, rx) = tokio::sync::mpsc::unbounded_channel();
+  let mut simulator = Engine::new(config, diagnostics, commands.clone());
+  if let Some(publisher) = publisher {
+    simulator.initialize_observations(publisher);
+    simulator.interrupt_write = Some(interrupted);
+  }
+  let owner = EngineTask {
+    commands: rx,
+    simulator,
+  };
+  (commands, tokio::spawn(run_simulator(owner)))
+}
+
+/// Drop queued submissions before the simulator publishes its shutdown event,
+/// including when Tokio cancels the task before polling it for the first time.
+struct EngineTask {
+  commands: UnboundedReceiver<EngineMessage>,
+  simulator: Engine,
+}
+
+impl Drop for EngineTask {
+  fn drop(&mut self) {
+    self.commands.close();
+    // Keep receipts alive until the final local changes are visible.
+    let interrupted = self.simulator.take_interrupted_calls();
+    self.simulator.publish_state();
+    drop(interrupted);
+    // Successful submissions can still be in the channel on cancellation.
+    loop {
+      match self.commands.try_recv() {
+        Ok(EngineMessage::Command(_, Some(submission))) => {
+          drop(submission.accept());
+        }
+        Ok(_) => {}
+        // A concurrent synchronous send reserved its slot before close().
+        Err(TryRecvError::Empty) => std::thread::yield_now(),
+        Err(TryRecvError::Disconnected) => break,
+      }
+    }
+  }
+}
+
+async fn run_simulator(mut owner: EngineTask) {
+  let simulator = &mut owner.simulator;
+  let cmd_rx = &mut owner.commands;
+  initialize_simulator_runtime(simulator);
 
   let mut connection: Option<Connection> = None;
   let mut timeout_tick = tokio::time::interval(Duration::from_millis(200));
@@ -158,8 +184,8 @@ pub async fn run_simulator(
   'outer: loop {
     if connection.is_some() {
       if !handle_connected_loop_step(
-        &mut simulator,
-        &mut cmd_rx,
+        simulator,
+        cmd_rx,
         &mut timeout_tick,
         &mut connection,
       )
@@ -167,12 +193,8 @@ pub async fn run_simulator(
       {
         break 'outer;
       }
-    } else if !handle_offline_loop_step(
-      &mut simulator,
-      &mut cmd_rx,
-      &mut connection,
-    )
-    .await
+    } else if !handle_offline_loop_step(simulator, cmd_rx, &mut connection)
+      .await
     {
       break 'outer;
     }
@@ -182,22 +204,15 @@ pub async fn run_simulator(
 }
 
 async fn handle_connected_loop_step(
-  simulator: &mut Simulator,
-  cmd_rx: &mut UnboundedReceiver<SimulatorCommand>,
+  simulator: &mut Engine,
+  cmd_rx: &mut UnboundedReceiver<EngineMessage>,
   timeout_tick: &mut tokio::time::Interval,
   connection: &mut Option<Connection>,
 ) -> bool {
   let Some(mut io) = connection.take() else {
     return true;
   };
-  if let Err(error) = simulator.try_send_next(&mut io.write).await {
-    if error.is::<DisconnectRequested>() {
-      simulator.security.pending_reconnect = None;
-      simulator.handle_disconnect("Disconnected.");
-    } else {
-      simulator.log(UiLogLevel::Error, format!("Send failed: {error}"));
-      simulator.handle_disconnect("Connection lost while sending.");
-    }
+  if !simulator.send_next_or_disconnect(&mut io.write).await {
     return true;
   }
 
@@ -238,8 +253,12 @@ async fn handle_connected_loop_step(
       }
       true
     }
-    CommandOutcome::Disconnect => {
+    CommandOutcome::Disconnect(operation) => {
       simulator.handle_disconnect("Disconnected.");
+      if let Some(operation) = operation {
+        simulator.acknowledge_disconnect(&operation);
+        operation.complete_local();
+      }
       true
     }
     CommandOutcome::Reconnect => {
@@ -249,7 +268,7 @@ async fn handle_connected_loop_step(
           OfflineOutcome::Connect(new_connection) => {
             *connection = Some(new_connection);
           }
-          OfflineOutcome::Continue => {}
+          OfflineOutcome::Continue | OfflineOutcome::Canceled(_) => {}
           OfflineOutcome::Exit => return false,
         }
       }
@@ -260,8 +279,8 @@ async fn handle_connected_loop_step(
 }
 
 async fn handle_connected_command_result(
-  simulator: &mut Simulator,
-  maybe_command: Option<SimulatorCommand>,
+  simulator: &mut Engine,
+  maybe_command: Option<EngineMessage>,
   write: &mut impl WsMessageSink,
   outcome: &mut CommandOutcome,
 ) {
@@ -272,7 +291,7 @@ async fn handle_connected_command_result(
           *outcome = next;
         }
         Err(error) => {
-          simulator.log(UiLogLevel::Error, format!("Command failed: {error}"));
+          simulator.log(LogLevel::Error, format!("Command failed: {error}"));
         }
       }
     }
@@ -283,7 +302,7 @@ async fn handle_connected_command_result(
 }
 
 async fn handle_connected_ws_message(
-  simulator: &mut Simulator,
+  simulator: &mut Engine,
   message: Option<
     std::result::Result<Message, tokio_tungstenite::tungstenite::Error>,
   >,
@@ -300,34 +319,45 @@ async fn handle_connected_ws_message(
       }
       Err(error) => {
         if error.is::<DisconnectRequested>() {
-          simulator.security.pending_reconnect = None;
+          simulator.record_disconnect_interrupt();
         } else {
-          simulator
-            .log(UiLogLevel::Error, format!("Connection error: {error}"));
+          // The frame was read successfully. A transport error or write
+          // deadline from its handler belongs to the outgoing reply.
+          let write_failed = error.is::<WsError>()
+            || error
+              .downcast_ref::<OperationError>()
+              .is_some_and(|error| error.kind() == ErrorKind::Timeout);
+          simulator.observe_fault(if write_failed {
+            RuntimeFault::WriteFailed
+          } else {
+            RuntimeFault::ReceiveFailed
+          });
+          simulator.log(LogLevel::Error, format!("Connection error: {error}"));
         }
         true
       }
     },
     Some(Err(error)) => {
       simulator
-        .log(UiLogLevel::Error, format!("WebSocket read error: {error}"));
+        .observe_fault(crate::simulator::events::RuntimeFault::ReceiveFailed);
+      simulator.log(LogLevel::Error, format!("WebSocket read error: {error}"));
       true
     }
     None => {
-      simulator.log(UiLogLevel::Warn, "CSMS closed the WebSocket connection.");
+      simulator.log(LogLevel::Warn, "CSMS closed the WebSocket connection.");
       true
     }
   }
 }
 
-fn initialize_simulator_runtime(simulator: &mut Simulator) {
+fn initialize_simulator_runtime(simulator: &mut Engine) {
   simulator.log_config_warnings();
   simulator.log(
-    UiLogLevel::Info,
+    LogLevel::Info,
     "OCPP framing follows CALL/CALLRESULT/CALLERROR arrays from OCPP-J.",
   );
   simulator.log(
-    UiLogLevel::Info,
+    LogLevel::Info,
     format!(
       "Configured WebSocket subprotocol: {}",
       simulator.config.protocol.subprotocol()
@@ -335,7 +365,7 @@ fn initialize_simulator_runtime(simulator: &mut Simulator) {
   );
   if simulator.config.strict {
     simulator.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       "Strict inbound schema validation is enabled.",
     );
   }
@@ -347,21 +377,21 @@ fn initialize_simulator_runtime(simulator: &mut Simulator) {
 }
 
 async fn handle_offline_loop_step(
-  simulator: &mut Simulator,
-  cmd_rx: &mut UnboundedReceiver<SimulatorCommand>,
+  simulator: &mut Engine,
+  cmd_rx: &mut UnboundedReceiver<EngineMessage>,
   connection: &mut Option<Connection>,
 ) -> bool {
   match cmd_rx.recv().await {
     Some(command) => {
       match simulator.handle_offline_command(command, cmd_rx).await {
-        Ok(OfflineOutcome::Continue) => true,
+        Ok(OfflineOutcome::Continue | OfflineOutcome::Canceled(_)) => true,
         Ok(OfflineOutcome::Connect(new_connection)) => {
           *connection = Some(new_connection);
           true
         }
         Ok(OfflineOutcome::Exit) => false,
         Err(error) => {
-          simulator.log(UiLogLevel::Error, format!("Command failed: {error}"));
+          simulator.log(LogLevel::Error, format!("Command failed: {error}"));
           true
         }
       }
@@ -378,6 +408,7 @@ struct Connection {
 
 #[derive(Debug)]
 enum OfflineOutcome {
+  Canceled(PendingOperation),
   Continue,
   Connect(Connection),
   Exit,
@@ -386,21 +417,95 @@ enum OfflineOutcome {
 #[derive(Debug)]
 enum CommandOutcome {
   Continue,
-  Disconnect,
+  Disconnect(Option<PendingOperation>),
   Reconnect,
   Exit,
 }
 
+/// A requested disconnect interrupted a WebSocket write.
+#[derive(Debug)]
+struct DisconnectRequested;
+
+impl std::fmt::Display for DisconnectRequested {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter.write_str("Connection interrupted.")
+  }
+}
+
+impl std::error::Error for DisconnectRequested {}
+
+/// Keeps peer-supplied handshake text and credentials out of public receipts.
+fn connection_failure(error: &anyhow::Error) -> OperationError {
+  use tokio_tungstenite::tungstenite::error::ProtocolError;
+
+  if let Some(cause) = error.downcast_ref::<OperationError>() {
+    return cause.clone();
+  }
+  let Some(cause) = error.downcast_ref::<WsError>() else {
+    // Local TLS errors name the file role. The I/O kind explains failures
+    // such as a missing file or insufficient permissions without its contents.
+    let diagnostic = error.to_string();
+    let message = match error.downcast_ref::<std::io::Error>() {
+      Some(io) => {
+        format!("{} ({}).", diagnostic.trim_end_matches('.'), io.kind())
+      }
+      None => diagnostic,
+    };
+    return OperationError::new(
+      ErrorKind::InvalidInput,
+      crate::sensitive::sanitize_log_text(&message),
+    );
+  };
+  match cause {
+    WsError::Io(io) => {
+      let kind = if io.kind() == std::io::ErrorKind::TimedOut {
+        ErrorKind::Timeout
+      } else {
+        ErrorKind::Unavailable
+      };
+      OperationError::new(
+        kind,
+        format!("Could not reach the CSMS ({}).", io.kind()),
+      )
+    }
+    WsError::Tls(_) => OperationError::new(
+      ErrorKind::Unavailable,
+      "TLS handshake with the CSMS failed.",
+    ),
+    WsError::Http(response) => OperationError::new(
+      ErrorKind::Unavailable,
+      format!(
+        "CSMS rejected the WebSocket handshake with HTTP {}.",
+        response.status().as_u16()
+      ),
+    ),
+    WsError::Url(_) => {
+      OperationError::new(ErrorKind::InvalidInput, "Invalid WebSocket URL.")
+    }
+    WsError::Protocol(ProtocolError::SecWebSocketSubProtocolError(_)) => {
+      OperationError::new(
+        ErrorKind::Protocol,
+        "CSMS did not negotiate the required OCPP subprotocol.",
+      )
+    }
+    _ => OperationError::new(
+      ErrorKind::Protocol,
+      "CSMS did not complete a valid WebSocket handshake.",
+    ),
+  }
+}
+
 async fn reconnect_after_security_change(
-  simulator: &mut Simulator,
+  simulator: &mut Engine,
   connection: &mut Connection,
-  cmd_rx: &mut UnboundedReceiver<SimulatorCommand>,
+  cmd_rx: &mut UnboundedReceiver<EngineMessage>,
 ) -> OfflineOutcome {
   let Some(plan) = simulator.security.pending_reconnect.take() else {
     return OfflineOutcome::Continue;
   };
   simulator.emit_runtime_state();
   if simulator.close_connection(&mut connection.write).await {
+    simulator.record_disconnect_interrupt();
     simulator.handle_disconnect("Disconnected.");
     return OfflineOutcome::Continue;
   }
@@ -410,7 +515,7 @@ async fn reconnect_after_security_change(
     Ok(outcome) => outcome,
     Err(error) => {
       simulator.log(
-        UiLogLevel::Error,
+        LogLevel::Error,
         format!("Reconnect after security parameter change failed: {error}"),
       );
       if let SecurityProfileFallback::Restore { profile, origin } =
@@ -423,15 +528,16 @@ async fn reconnect_after_security_change(
           &profile.unwrap_or(0).to_string(),
           origin,
         );
+        simulator.publish_state();
         simulator.log(
-          UiLogLevel::Warn,
+          LogLevel::Warn,
           "Falling back to the previous security profile.",
         );
         match simulator.connect(cmd_rx).await {
           Ok(outcome) => outcome,
           Err(error) => {
             simulator.log(
-              UiLogLevel::Error,
+              LogLevel::Error,
               format!("Fallback reconnect failed: {error}"),
             );
             OfflineOutcome::Continue
@@ -444,12 +550,12 @@ async fn reconnect_after_security_change(
   }
 }
 
-impl Simulator {
+impl Engine {
   /// Builds an initialized simulator state with default connector entries.
   fn new(
     config: SimulatorConfig,
-    ui_tx: UnboundedSender<UiEvent>,
-    self_cmd_tx: UnboundedSender<SimulatorCommand>,
+    diagnostics: UnboundedSender<Diagnostic>,
+    self_cmd_tx: UnboundedSender<EngineMessage>,
   ) -> Self {
     let configuration = default_configuration_entries(&config);
     let mut connectors = BTreeMap::new();
@@ -469,10 +575,12 @@ impl Simulator {
 
     Self {
       config,
-      ui_tx,
-      self_cmd_tx,
+      diagnostics,
+      snapshot_changes: observation::SnapshotChanges::all(),
+      observations: None,
       interrupt_write: None,
-      handled_disconnects: 0,
+      disconnect_interrupted_write: false,
+      self_cmd_tx,
       incoming_request_validators: BTreeMap::new(),
       incoming_response_validators: BTreeMap::new(),
       incoming_message_ids: BTreeSet::new(),
@@ -481,6 +589,8 @@ impl Simulator {
       reservations: BTreeMap::new(),
       charging_profiles: BTreeMap::new(),
       security,
+      dispatch: None,
+      response_origin: None,
       local_auth_list_version: 0,
       queue: VecDeque::new(),
       pending: None,
@@ -497,36 +607,79 @@ impl Simulator {
   /// Handles a command while disconnected from the CSMS.
   async fn handle_offline_command(
     &mut self,
-    command: SimulatorCommand,
-    cmd_rx: &mut UnboundedReceiver<SimulatorCommand>,
+    message: EngineMessage,
+    cmd_rx: &mut UnboundedReceiver<EngineMessage>,
   ) -> Result<OfflineOutcome> {
+    let (command, operation) = match message {
+      EngineMessage::Command(command, submission) => {
+        (command, submission.map(Submission::accept))
+      }
+      EngineMessage::Shutdown => {
+        return Ok(OfflineOutcome::Exit);
+      }
+      EngineMessage::HeartbeatTick => {
+        return Ok(OfflineOutcome::Continue);
+      }
+    };
     match command {
-      SimulatorCommand::Connect { config } => {
-        if let Some(config) = config {
-          if let Some(reason) = self.transaction_conflict(&config) {
-            self.log(UiLogLevel::Warn, reason);
+      Command::Connect(target) => {
+        if let Some(target) = target {
+          let target = SimulatorConnectionConfig::from(target);
+          if let Some(message) = self.transaction_conflict(&target) {
+            if let Some(operation) = operation {
+              operation.fail(ErrorKind::Unavailable, message);
+            }
+            self.log(LogLevel::Warn, message);
             return Ok(OfflineOutcome::Continue);
           }
-          self.apply_connection_config(*config);
+          self.apply_connection_config(target);
+          if let Some(operation) = &operation {
+            operation.applied();
+          }
         }
         if !self.has_connection_target() {
+          if let Some(operation) = operation {
+            operation.fail(
+              ErrorKind::InvalidInput,
+              "No connection target configured.",
+            );
+          }
           self.log(
-            UiLogLevel::Warn,
+            LogLevel::Warn,
             "No connection target configured. Use `connect <profile>` or \
             `connect <ws-url> <cp-id>`.",
           );
           return Ok(OfflineOutcome::Continue);
         }
-        self.connect(cmd_rx).await
+        let result = self.connect(cmd_rx).await;
+        if let Some(operation) = operation {
+          match &result {
+            Ok(OfflineOutcome::Connect(_)) => operation.complete_local(),
+            Ok(_) => operation
+              .fail(ErrorKind::Interrupted, "Connection attempt canceled."),
+            Err(error) => {
+              let failure = connection_failure(error);
+              operation.fail(failure.kind(), failure.message());
+            }
+          }
+        }
+        result
       }
-      SimulatorCommand::Disconnect => {
-        self.handled_disconnects = self.handled_disconnects.wrapping_add(1);
-        self.log(UiLogLevel::Warn, "Already disconnected.");
+      Command::Disconnect => {
+        let interrupted = if let Some(operation) = operation {
+          let interrupted = self.acknowledge_disconnect(&operation);
+          operation.complete_local();
+          interrupted
+        } else {
+          false
+        };
+        if !interrupted {
+          self.log(LogLevel::Warn, "Already disconnected.");
+        }
         Ok(OfflineOutcome::Continue)
       }
-      SimulatorCommand::Shutdown => Ok(OfflineOutcome::Exit),
       other => {
-        self.handle_common_command(other, false)?;
+        self.dispatch_common(other, false, operation)?;
         Ok(OfflineOutcome::Continue)
       }
     }
@@ -535,25 +688,38 @@ impl Simulator {
   /// Handles a command while connected, including connection-only commands.
   async fn handle_connected_command(
     &mut self,
-    command: SimulatorCommand,
+    message: EngineMessage,
     write: &mut impl WsMessageSink,
   ) -> Result<CommandOutcome> {
+    let (command, operation) = match message {
+      EngineMessage::Command(command, submission) => {
+        (command, submission.map(Submission::accept))
+      }
+      EngineMessage::Shutdown => {
+        self.close_connection(write).await;
+        return Ok(CommandOutcome::Exit);
+      }
+      EngineMessage::HeartbeatTick => {
+        if self.should_enqueue_heartbeat_tick() {
+          self.enqueue_heartbeat();
+        }
+        return Ok(CommandOutcome::Continue);
+      }
+    };
     match command {
-      SimulatorCommand::Connect { .. } => {
-        self.log(UiLogLevel::Warn, "Already connected.");
+      Command::Connect(_) => {
+        if let Some(operation) = operation {
+          operation.fail(ErrorKind::Unavailable, "Already connected.");
+        }
+        self.log(LogLevel::Warn, "Already connected.");
         Ok(CommandOutcome::Continue)
       }
-      SimulatorCommand::Disconnect => {
+      Command::Disconnect => {
         self.close_connection(write).await;
-        self.handled_disconnects = self.handled_disconnects.wrapping_add(1);
-        Ok(CommandOutcome::Disconnect)
-      }
-      SimulatorCommand::Shutdown => {
-        self.close_connection(write).await;
-        Ok(CommandOutcome::Exit)
+        Ok(CommandOutcome::Disconnect(operation))
       }
       other => {
-        self.handle_common_command(other, true)?;
+        self.dispatch_common(other, true, operation)?;
         Ok(if self.security.pending_reconnect.is_some() {
           CommandOutcome::Reconnect
         } else {
@@ -563,14 +729,51 @@ impl Simulator {
     }
   }
 
+  /// Consume this disconnect's wake-up before releasing its reserved slot.
+  /// A newer disconnect after a queued connect must still interrupt writes.
+  fn acknowledge_disconnect(&mut self, operation: &PendingOperation) -> bool {
+    if let Some(interrupt) = self.interrupt_write.as_mut() {
+      let current = *interrupt.borrow_and_update();
+      if current != Some(operation.id()) {
+        interrupt.mark_changed();
+      }
+    }
+    std::mem::take(&mut self.disconnect_interrupted_write)
+  }
+
+  fn record_disconnect_interrupt(&mut self) {
+    self.disconnect_interrupted_write = true;
+    // An explicit disconnect supersedes a reconnect triggered by this write.
+    self.security.pending_reconnect = None;
+  }
+
+  fn dispatch_common(
+    &mut self,
+    command: Command,
+    connected: bool,
+    operation: Option<PendingOperation>,
+  ) -> Result<()> {
+    if let Some(operation) = operation {
+      self.handle_operation(command, connected, operation);
+      Ok(())
+    } else {
+      self.handle_common_command(command, connected)
+    }
+  }
+
   fn enqueue_boot_with_registration_state(&mut self) -> Result<()> {
     if self.boot_request_pending_or_queued() {
       let message = "A BootNotification is already outstanding.";
-      self.log(UiLogLevel::Warn, message);
+      self.reject_operation(ErrorKind::Unavailable, message);
+      self.log(LogLevel::Warn, message);
       return Ok(());
     }
     if let Some(remaining) = self.boot_retry_remaining() {
       self.log_boot_retry_wait(remaining);
+      self.reject_operation(
+        ErrorKind::Unavailable,
+        "Boot retry interval is active.",
+      );
       return Ok(());
     }
     self.ensure_outbound_queue_capacity(
@@ -583,6 +786,7 @@ impl Simulator {
     if self.enqueue_boot_notification()? {
       self.boot_registration_status = BootRegistrationStatus::AwaitingResponse;
       self.boot_retry_after = None;
+      self.publish_state();
     }
     Ok(())
   }
@@ -607,7 +811,7 @@ impl Simulator {
 
   fn log_boot_retry_wait(&mut self, remaining: Duration) {
     self.log(
-      UiLogLevel::Warn,
+      LogLevel::Warn,
       format!(
         "BootNotification retry interval has not expired; retry in {}s.",
         remaining.as_secs().max(1)
@@ -634,14 +838,11 @@ impl Simulator {
     }
 
     self.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       "BootNotification retry interval expired; retrying.",
     );
     if let Err(error) = self.queue_boot_with_registration_state() {
-      self.log(
-        UiLogLevel::Error,
-        format!("BootNotification failed: {error}"),
-      );
+      self.log(LogLevel::Error, format!("BootNotification failed: {error}"));
     }
   }
 
@@ -653,8 +854,12 @@ impl Simulator {
     if self.post_boot_ocpp_requests_allowed() {
       return true;
     }
+    self.reject_operation(
+      ErrorKind::Unavailable,
+      "Boot registration is not accepted.",
+    );
     self.log(
-      UiLogLevel::Warn,
+      LogLevel::Warn,
       format!("BootNotification is not Accepted; not sending {action}."),
     );
     false
@@ -668,8 +873,12 @@ impl Simulator {
     if is_connected {
       return true;
     }
+    self.reject_operation(
+      ErrorKind::Unavailable,
+      "The simulator is disconnected.",
+    );
     self.log(
-      UiLogLevel::Warn,
+      LogLevel::Warn,
       format!("Not connected. Connect first to send {action}."),
     );
     false
@@ -684,14 +893,17 @@ impl Simulator {
       && self.ensure_post_boot_ocpp_requests_allowed(action)
   }
 
-  fn ensure_can_mutate_ocpp_transaction(&mut self, is_connected: bool) -> bool {
-    !is_connected
-      || self.ensure_post_boot_ocpp_requests_allowed("TransactionEvent")
+  fn ensure_can_mutate_ocpp_transaction(
+    &mut self,
+    is_connected: bool,
+    require_online: bool,
+  ) -> bool {
+    (!is_connected && !require_online)
+      || self.ensure_can_send_ocpp_command(is_connected, "TransactionEvent")
   }
 
-  fn should_enqueue_heartbeat_tick(&self, is_connected: bool) -> bool {
-    is_connected
-      && self.post_boot_ocpp_requests_allowed()
+  fn should_enqueue_heartbeat_tick(&self) -> bool {
+    self.post_boot_ocpp_requests_allowed()
       && self.pending.is_none()
       && self.queue.is_empty()
   }
@@ -699,31 +911,33 @@ impl Simulator {
   /// Handles commands that are valid in both online and offline states.
   fn handle_common_command(
     &mut self,
-    command: SimulatorCommand,
+    command: Command,
     is_connected: bool,
   ) -> Result<()> {
     match command {
-      SimulatorCommand::Status => self.emit_snapshot(),
-      SimulatorCommand::GetConfiguration { key } => {
+      #[cfg(any(feature = "terminal", test))]
+      Command::Status => self.emit_snapshot(),
+      #[cfg(any(feature = "terminal", test))]
+      Command::GetConfiguration { key } => {
         self.show_configuration(key.as_deref())?;
       }
-      SimulatorCommand::SetConfiguration { key, value } => {
+      Command::SetConfiguration { key, value } => {
         self.set_local_configuration(&key, &value)?;
       }
-      SimulatorCommand::Boot => {
+      Command::Boot => {
         if !self.ensure_connected_for_command(is_connected, "BootNotification")
         {
           return Ok(());
         }
         self.enqueue_boot_with_registration_state()?;
       }
-      SimulatorCommand::Authorize { id_token } => {
+      Command::Authorize { id_token } => {
         if !self.ensure_can_send_ocpp_command(is_connected, "Authorize") {
           return Ok(());
         }
         self.enqueue_authorize(id_token)?;
       }
-      SimulatorCommand::DataTransfer {
+      Command::DataTransfer {
         vendor_id,
         message_id,
         data,
@@ -734,78 +948,138 @@ impl Simulator {
         self.enqueue_data_transfer(
           vendor_id.as_str(),
           message_id.as_deref(),
-          data.as_deref(),
+          data.as_ref(),
         )?;
       }
-      SimulatorCommand::StartTransaction {
+      Command::StartTransaction {
         connector,
         id_token,
+        require_online,
+      } => self.start_transaction_command(
+        connector,
+        id_token,
+        require_online,
+        is_connected,
+      )?,
+      Command::StopTransaction {
+        connector,
+        expected_local_id,
+        reason,
+        require_online,
       } => {
-        self.start_transaction_command(connector, id_token, is_connected)?;
+        self.stop_transaction_command(
+          connector,
+          expected_local_id,
+          reason,
+          require_online,
+          is_connected,
+        )?;
       }
-      SimulatorCommand::StopTransaction { connector, reason } => {
-        let report =
-          is_connected && !self.has_local_only_transaction(connector);
-        if !self.ensure_can_mutate_ocpp_transaction(report) {
-          return Ok(());
-        }
-        self.stop_transaction(connector, reason.as_deref(), false, report)?;
-      }
-      SimulatorCommand::GetMeasurands {
+      #[cfg(any(feature = "terminal", test))]
+      Command::GetMeasurands {
         connector,
         measurand,
       } => self.show_measurands(connector, measurand)?,
-      SimulatorCommand::GetMeterValue {
+      #[cfg(any(feature = "terminal", test))]
+      Command::GetMeterValue {
         connector,
         measurand,
       } => self.show_meter_value(connector, measurand)?,
-      SimulatorCommand::UpdateMeterValue { connector, update } => {
+      Command::UpdateMeterValue { connector, update } => {
         self.update_meter_value(connector, update)?;
       }
-      SimulatorCommand::SendMeterValue {
+      Command::SendMeterValue {
         connector,
         measurand,
         update,
       } => {
         self.send_meter_update(connector, measurand, update, is_connected)?;
       }
-      SimulatorCommand::Heartbeat => {
+      Command::Heartbeat => {
         if !self.ensure_can_send_ocpp_command(is_connected, "Heartbeat") {
           return Ok(());
         }
         self.enqueue_heartbeat();
       }
-      SimulatorCommand::StartHeartbeat { seconds } => {
+      Command::StartHeartbeat { seconds } => {
         self.start_local_heartbeat(seconds)?;
       }
-      SimulatorCommand::StopHeartbeat => self.stop_heartbeat(),
-      SimulatorCommand::SetConnectorStatus { connector, status } => {
+      Command::StopHeartbeat => self.stop_heartbeat(),
+      Command::SetConnectorStatus { connector, status } => {
         let notify = is_connected && self.post_boot_ocpp_requests_allowed();
         self.set_connector_status(connector, &status, notify)?;
       }
-      SimulatorCommand::HeartbeatTick => {
-        if self.should_enqueue_heartbeat_tick(is_connected) {
-          self.enqueue_heartbeat();
-        }
+      Command::Connect(_) | Command::Disconnect => {
+        unreachable!("lifecycle commands are dispatched separately")
       }
-      SimulatorCommand::Connect { .. }
-      | SimulatorCommand::Disconnect
-      | SimulatorCommand::Shutdown => {}
     }
     Ok(())
   }
 
-  /// Applies boot-registration gating to a locally requested transaction start.
+  /// Checks the connection requirements before creating a local transaction.
   fn start_transaction_command(
     &mut self,
     connector: u16,
     id_token: String,
+    require_online: bool,
     is_connected: bool,
   ) -> Result<()> {
-    if !self.ensure_can_mutate_ocpp_transaction(is_connected) {
+    if !self.ensure_can_mutate_ocpp_transaction(is_connected, require_online) {
       return Ok(());
     }
-    self.start_transaction(connector, id_token, false, None, is_connected)
+    self.start_transaction(connector, id_token, false, None, is_connected)?;
+    self.mark_operation_applied();
+    Ok(())
+  }
+
+  /// Chooses local completion or a registered connection for a requested stop.
+  fn stop_transaction_command(
+    &mut self,
+    connector: u16,
+    expected_local_id: Option<u64>,
+    reason: Option<StopReason>,
+    require_online: bool,
+    is_connected: bool,
+  ) -> Result<()> {
+    if let Some(id) = expected_local_id
+      && self
+        .connector_ref(connector)?
+        .transaction
+        .as_ref()
+        .is_none_or(|tx| tx.local_id != id)
+    {
+      return Err(
+        OperationError::new(
+          ErrorKind::TransactionMismatch,
+          format!(
+            "Transaction {id} is no longer active on connector {connector}."
+          ),
+        )
+        .into(),
+      );
+    }
+    let local_only = self.has_local_only_transaction(connector);
+    if require_online && local_only {
+      return Err(
+        OperationError::new(
+          ErrorKind::Unavailable,
+          "This transaction started offline and can only be stopped locally.",
+        )
+        .into(),
+      );
+    }
+    let report = is_connected && !local_only;
+    if !self.ensure_can_mutate_ocpp_transaction(report, require_online) {
+      return Ok(());
+    }
+    self.stop_transaction(
+      connector,
+      reason.map(StopReason::as_str),
+      false,
+      report,
+    )?;
+    self.mark_operation_applied();
+    Ok(())
   }
 
   /// Explains why applying this target would orphan an active transaction.
@@ -833,8 +1107,9 @@ impl Simulator {
       )
   }
 
-  /// Applies an interactive connection target before opening the WebSocket.
+  /// Applies a connection target before opening the WebSocket.
   fn apply_connection_config(&mut self, config: SimulatorConnectionConfig) {
+    self.snapshot_changes.all = true;
     let previous_boot_scope = self.boot_registration_scope();
     self.config.ocpp_configs = config.ocpp_configs;
     self.config.config_warnings = config.config_warnings;
@@ -871,7 +1146,7 @@ impl Simulator {
 
   fn log_config_warnings(&self) {
     for warning in &self.config.config_warnings {
-      self.log(UiLogLevel::Warn, warning.clone());
+      self.log(LogLevel::Warn, warning.clone());
     }
   }
 
@@ -890,6 +1165,7 @@ impl Simulator {
   }
 
   fn reset_boot_registration_state(&mut self) {
+    // Clearing the boot payload publishes None while registration gates traffic.
     self.boot_registration_status = BootRegistrationStatus::Rejected;
     self.last_boot_notification_payload = None;
     self.boot_retry_after = None;
@@ -945,6 +1221,10 @@ impl Simulator {
   }
 
   fn refresh_runtime_configuration_entries(&mut self) {
+    self
+      .snapshot_changes
+      .configuration
+      .extend(self.configuration.keys());
     let mut local_entries = default_configuration_entries(&self.config);
     let refresh_organization = self.security.cpo_name_is_derived
       || self
@@ -1006,7 +1286,28 @@ impl Simulator {
   /// Opens the WebSocket while servicing commands until success or cancellation.
   async fn connect(
     &mut self,
-    cmd_rx: &mut UnboundedReceiver<SimulatorCommand>,
+    cmd_rx: &mut UnboundedReceiver<EngineMessage>,
+  ) -> Result<OfflineOutcome> {
+    use crate::simulator::events::{ConnectionState, RuntimeFault};
+
+    self.observe_connection(ConnectionState::Connecting);
+    let result = self.connect_inner(cmd_rx).await;
+    if !matches!(&result, Ok(OfflineOutcome::Connect(_))) {
+      if result.is_err() {
+        self.observe_fault(RuntimeFault::ConnectionFailed);
+      }
+      self.observe_connection(ConnectionState::Disconnected);
+    }
+    if let Ok(OfflineOutcome::Canceled(operation)) = result {
+      operation.complete_local();
+      return Ok(OfflineOutcome::Continue);
+    }
+    result
+  }
+
+  async fn connect_inner(
+    &mut self,
+    cmd_rx: &mut UnboundedReceiver<EngineMessage>,
   ) -> Result<OfflineOutcome> {
     // TLS file preparation, handshake retries, and commands share one deadline.
     let deadline = tokio::time::sleep(self.config.request_timeout);
@@ -1020,10 +1321,12 @@ impl Simulator {
         tokio::select! {
           result = &mut attempt => break 'handshake result,
           () = &mut deadline => {
-            return Err(anyhow!(
+            return Err(OperationError::new(
+              ErrorKind::Timeout, format!(
                 "WebSocket connection attempt timed out after {}s.",
                 self.config.request_timeout.as_secs_f64()
-            ));
+              ),
+            ).into());
           }
           command = cmd_rx.recv() => {
             if let Some(outcome) = self.handle_connecting_command(command) {
@@ -1032,6 +1335,7 @@ impl Simulator {
             if profile != self.security.security_profile
               || password != self.security.basic_auth_password {
               self.reset_boot_registration_state();
+              self.publish_state();
               break;
             }
           }
@@ -1039,9 +1343,7 @@ impl Simulator {
       }
     };
     let (stream, response) = result.inspect_err(|error| {
-      if let Some(error) =
-        error.downcast_ref::<tokio_tungstenite::tungstenite::Error>()
-      {
+      if let Some(error) = error.downcast_ref::<WsError>() {
         self.record_secure_connection_failure(error);
       }
     })?;
@@ -1066,7 +1368,7 @@ impl Simulator {
     }
 
     self.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       format!(
         "Connecting to {} with subprotocol {} ...",
         redact_url_secrets(url.as_str()),
@@ -1080,7 +1382,7 @@ impl Simulator {
           request,
           Some(websocket_config()),
           false,
-          connector.await?,
+          Some(connector.await?),
         )
         .await?,
       )
@@ -1090,27 +1392,43 @@ impl Simulator {
   /// Handles input during connection setup without restarting its deadline.
   fn handle_connecting_command(
     &mut self,
-    command: Option<SimulatorCommand>,
+    command: Option<EngineMessage>,
   ) -> Option<OfflineOutcome> {
+    let (command, operation) = match command {
+      Some(EngineMessage::Command(command, submission)) => {
+        (command, submission.map(Submission::accept))
+      }
+      Some(EngineMessage::HeartbeatTick) => return None,
+      Some(EngineMessage::Shutdown) | None => {
+        return Some(OfflineOutcome::Exit);
+      }
+    };
     match command {
-      Some(SimulatorCommand::Connect { .. }) => {
+      Command::Connect(_) => {
+        if let Some(operation) = operation {
+          operation.fail(
+            ErrorKind::Unavailable,
+            "A connection attempt is already in progress.",
+          );
+        }
         self.log(
-          UiLogLevel::Warn,
+          LogLevel::Warn,
           "Connection already in progress. Use `disconnect` to cancel it.",
         );
       }
-      Some(SimulatorCommand::Disconnect) => {
-        self.handled_disconnects = self.handled_disconnects.wrapping_add(1);
-        self.log(UiLogLevel::Info, "Connection attempt canceled.");
+      Command::Disconnect => {
+        self.log(LogLevel::Info, "Connection attempt canceled.");
         self.emit_snapshot();
-        return Some(OfflineOutcome::Continue);
+        if let Some(operation) = &operation {
+          self.acknowledge_disconnect(operation);
+        }
+        return Some(
+          operation.map_or(OfflineOutcome::Continue, OfflineOutcome::Canceled),
+        );
       }
-      Some(SimulatorCommand::Shutdown) | None => {
-        return Some(OfflineOutcome::Exit);
-      }
-      Some(command) => {
-        if let Err(error) = self.handle_common_command(command, false) {
-          self.log(UiLogLevel::Error, format!("Command failed: {error}"));
+      command => {
+        if let Err(error) = self.dispatch_common(command, false, operation) {
+          self.log(LogLevel::Error, format!("Command failed: {error}"));
         }
       }
     }
@@ -1136,7 +1454,7 @@ impl Simulator {
     self.queue.clear();
     self.incoming_message_ids.clear();
     self.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       format!("Connected. Negotiated WebSocket subprotocol: {negotiated}"),
     );
 
@@ -1146,7 +1464,7 @@ impl Simulator {
       self.log_boot_retry_wait(remaining);
     } else {
       self.log(
-        UiLogLevel::Info,
+        LogLevel::Info,
         "Skipping BootNotification on reconnect; boot payload is unchanged.",
       );
     }
@@ -1166,10 +1484,6 @@ impl Simulator {
     self.boot_notification_changed()
   }
 
-  fn connection_url(&self) -> Result<Url> {
-    self.config.connection_url()
-  }
-
   /// Tries to flush a close frame and reports an interrupt by disconnect.
   async fn close_connection(&mut self, write: &mut impl WsMessageSink) -> bool {
     self
@@ -1178,14 +1492,12 @@ impl Simulator {
       .is_err_and(|error| error.is::<DisconnectRequested>())
   }
 
-  /// Marks simulator as disconnected, clears pending queue, and logs reason.
-  fn handle_disconnect(&mut self, message: &str) {
-    self.connected = false;
-    self.reset_inflight_security_event_notifications();
-    self.pending = None;
+  /// Unwinds queued transaction changes before interrupting their receipts.
+  fn take_interrupted_calls(&mut self) -> VecDeque<QueuedCall> {
+    let mut queue = std::mem::take(&mut self.queue);
     // Later stops may have observed an earlier stop's Finishing status.
     // A pending call already reached the transport and is excluded here.
-    while let Some(call) = self.queue.pop_back() {
+    for call in queue.iter().rev() {
       self.restore_unsent_stop(&call.context);
       match call.context {
         PendingContext::StartTxV1_6 {
@@ -1202,7 +1514,7 @@ impl Simulator {
             self.cancel_transaction_start(connector, local_tx_id)
           {
             self.log(
-              UiLogLevel::Error,
+              LogLevel::Error,
               format!("Failed to roll back unsent start: {error}"),
             );
           }
@@ -1219,12 +1531,47 @@ impl Simulator {
         _ => {}
       }
     }
+    if let Some(pending) = self.pending.take() {
+      queue.push_front(pending.call);
+    }
     if self.boot_registration_status == BootRegistrationStatus::AwaitingResponse
     {
       self.reset_boot_registration_state();
     }
-    self.log(UiLogLevel::Warn, message);
+    queue
+  }
+
+  /// Marks simulator as disconnected, clears pending queue, and logs reason.
+  fn handle_disconnect(&mut self, message: &str) {
+    self.connected = false;
+    self.reset_inflight_security_event_notifications();
+    let interrupted = self.take_interrupted_calls();
+    self.log(LogLevel::Warn, message);
     self.emit_snapshot();
+    for call in interrupted {
+      if let Some(operation) = call.operation {
+        operation.fail(ErrorKind::Interrupted, "The connection closed.");
+      }
+    }
+  }
+
+  /// Attempts the next queued write and reports whether the socket is usable.
+  async fn send_next_or_disconnect(
+    &mut self,
+    write: &mut impl WsMessageSink,
+  ) -> bool {
+    let Err(error) = self.try_send_next(write).await else {
+      return true;
+    };
+    if error.is::<DisconnectRequested>() {
+      self.record_disconnect_interrupt();
+      self.handle_disconnect("Disconnected.");
+    } else {
+      self.observe_fault(events::RuntimeFault::WriteFailed);
+      self.log(LogLevel::Error, format!("Send failed: {error}"));
+      self.handle_disconnect("Connection lost while sending.");
+    }
+    false
   }
 
   /// Sends the next queued CALL frame when no pending request exists.
@@ -1254,8 +1601,11 @@ impl Simulator {
     }
     if let Err(error) = self.prepare_transaction_write(&mut call) {
       self.emit_runtime_state();
+      if let Some(operation) = &call.operation {
+        operation.fail(ErrorKind::Interrupted, error.to_string());
+      }
       self.log(
-        UiLogLevel::Warn,
+        LogLevel::Warn,
         format!("Discarded queued {}: {error}", call.action),
       );
       return Ok(());
@@ -1264,21 +1614,45 @@ impl Simulator {
 
     let message_id = self.next_message_id();
     let payload = build_call(&message_id, &call.action, &call.payload);
-    self
+    if let Some(operation) = &call.operation {
+      // A partial write can reach the peer even if the transaction rolls back.
+      let transaction_uid = match call.context {
+        PendingContext::TxEvent { connector, .. } => {
+          self.active_transaction_uid(connector)
+        }
+        _ => None,
+      };
+      operation.begin_write(&message_id, transaction_uid);
+    }
+    if let Err(error) = self
       .send_text(
         write,
         payload,
-        UiLogLevel::Tx,
+        LogLevel::Tx,
         format!("CALL {} {}", message_id, call.action),
       )
-      .await?;
-
+      .await
+    {
+      if let Some(operation) = &call.operation {
+        self.publish_state();
+        let kind = error
+          .downcast_ref::<crate::OperationError>()
+          .map_or(ErrorKind::Interrupted, crate::OperationError::kind);
+        operation.fail(kind, "Could not finish writing the OCPP request.");
+      }
+      return Err(error);
+    }
     self.pending = Some(PendingCall {
       message_id,
       sent_at: Instant::now(),
       call,
     });
     self.emit_runtime_state();
+    let pending = self.pending.as_ref().expect("recorded the sent call");
+    self.observe_outgoing_call(&pending.message_id, &pending.call);
+    if let Some(operation) = &pending.call.operation {
+      operation.sent(&pending.call.action, &pending.message_id);
+    }
     Ok(())
   }
 
@@ -1321,26 +1695,32 @@ impl Simulator {
 
   /// Checks the pending request timeout and clears stale pending state.
   fn check_pending_timeout(&mut self) {
-    let Some(pending) = self.pending.as_ref() else {
+    let Some(pending) = self.pending.take_if(|pending| {
+      pending.sent_at.elapsed() >= self.config.request_timeout
+    }) else {
       return;
     };
-    if pending.sent_at.elapsed() < self.config.request_timeout {
-      return;
-    }
 
-    let action = pending.call.action.clone();
-    let message_id = pending.message_id.clone();
-    let context = pending.call.context.clone();
+    self.observe_timeout(&pending);
+    let action = &pending.call.action;
+    let message_id = &pending.message_id;
 
     self.log(
-      UiLogLevel::Warn,
+      LogLevel::Warn,
       format!(
         "Timed out waiting for response to {action} (messageId={message_id})."
       ),
     );
-    let _ = self.handle_pending_failure_context(&context);
-    self.pending = None;
+    let _ = self.with_response_origin(
+      pending.call.operation_id,
+      &pending.call.context,
+      Self::handle_pending_failure_context,
+    );
     self.emit_runtime_state();
+    if let Some(operation) = pending.call.operation {
+      operation
+        .fail(ErrorKind::Timeout, "Timed out awaiting the OCPP response.");
+    }
   }
 
   /// Restores local state for pending calls that failed before a valid response.
@@ -1401,7 +1781,7 @@ impl Simulator {
     };
     if let Err(error) = &result {
       self.log(
-        UiLogLevel::Error,
+        LogLevel::Error,
         format!("Failed to apply pending response rollback: {error}"),
       );
     }

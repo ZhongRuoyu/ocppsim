@@ -15,23 +15,28 @@ use super::*;
 use crate::ocpp::{OcppFrame, parse_frame};
 use crate::simulator::types::SecurityReconnectPlan;
 use crate::simulator::{
-  Connection, OfflineOutcome, reconnect_after_security_change, run_simulator,
+  Connection, OfflineOutcome, reconnect_after_security_change,
 };
 
 const TEST_DEADLINE: Duration = Duration::from_secs(2);
+const SCHEMES: &[&str] = &[
+  "ws",
+  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  "wss",
+];
 
 struct TestRuntime {
-  commands: crate::simulator::CommandSender,
-  events: mpsc::UnboundedReceiver<UiEvent>,
+  commands: mpsc::UnboundedSender<EngineMessage>,
+  events: mpsc::UnboundedReceiver<Diagnostic>,
   task: JoinHandle<()>,
 }
 
 impl TestRuntime {
   fn new(config: SimulatorConfig) -> Self {
-    let (commands, cmd_rx) = crate::simulator::CommandSender::channel();
     let (ui_tx, events) = mpsc::unbounded_channel();
-    let task =
-      tokio::spawn(run_simulator(config, cmd_rx, ui_tx, commands.clone()));
+    let (_, interrupted) = tokio::sync::watch::channel(None);
+    let (commands, task) =
+      crate::simulator::spawn(config, ui_tx, None, interrupted);
     Self {
       commands,
       events,
@@ -39,11 +44,14 @@ impl TestRuntime {
     }
   }
 
-  fn send(&self, command: SimulatorCommand) {
-    self.commands.send(command).expect("send simulator command");
+  fn send(&self, command: impl Into<EngineMessage>) {
+    self
+      .commands
+      .send(command.into())
+      .expect("send simulator command");
   }
 
-  async fn wait_for_event(&mut self, matches: impl Fn(&UiEvent) -> bool) {
+  async fn wait_for_event(&mut self, matches: impl Fn(&Diagnostic) -> bool) {
     timeout(TEST_DEADLINE, async {
       while let Some(event) = self.events.recv().await {
         if matches(&event) {
@@ -59,14 +67,14 @@ impl TestRuntime {
   async fn wait_for_log(&mut self, expected: &str) {
     self
       .wait_for_event(|event| {
-        matches!(event, UiEvent::Log { message, .. }
+        matches!(event, Diagnostic::Log { message, .. }
           if message.contains(expected))
       })
       .await;
   }
 
   async fn shutdown(mut self) {
-    self.send(SimulatorCommand::Shutdown);
+    self.send(EngineMessage::Shutdown);
     timeout(TEST_DEADLINE, &mut self.task)
       .await
       .expect("shutdown must cancel a pending connection")
@@ -85,7 +93,6 @@ async fn pending_connection(
   scheme: &str,
   request_timeout: Duration,
 ) -> (TestRuntime, TcpStream, TcpListener) {
-  crate::install_rustls_provider();
   let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
   let address = listener.local_addr().expect("address");
   let mut config = simulator_test_config(OcppVersion::V1_6);
@@ -93,7 +100,7 @@ async fn pending_connection(
   config.request_timeout = request_timeout;
   config.heartbeat_seconds = None;
   let runtime = TestRuntime::new(config);
-  runtime.send(SimulatorCommand::Connect { config: None });
+  runtime.send(Command::Connect(None));
   let (socket, _) = timeout(TEST_DEADLINE, listener.accept())
     .await
     .expect("connection started")
@@ -117,22 +124,22 @@ async fn assert_connection_closed(socket: &mut TcpStream) {
 
 #[tokio::test]
 async fn pending_handshake_keeps_commands_and_shutdown_responsive() {
-  for scheme in ["ws", "wss"] {
+  for &scheme in SCHEMES {
     let (mut runtime, mut socket, _listener) =
       pending_connection(scheme, Duration::from_secs(30)).await;
-    runtime.send(SimulatorCommand::Connect { config: None });
-    runtime.send(SimulatorCommand::UpdateMeterValue {
+    runtime.send(Command::Connect(None));
+    runtime.send(Command::UpdateMeterValue {
       connector: 1,
       update: MeterUpdate::Set(MeterReading::energy(42)),
     });
-    runtime.send(SimulatorCommand::Status);
+    runtime.send(Command::Status);
     runtime.wait_for_log("Connection already in progress").await;
     runtime
       .wait_for_event(|event| {
-        matches!(event, UiEvent::Snapshot(snapshot)
-        if !snapshot.connected && snapshot.connectors.iter().any(
-          |connector| connector.id == 1 && connector.meter_wh == 42
-        ))
+        matches!(event, Diagnostic::Snapshot(snapshot)
+        if snapshot.connection != crate::ConnectionState::Connected && snapshot.connectors[&1].readings.iter().any(|reading|
+            reading.measurand() == crate::Measurand::EnergyActiveImportRegister
+              && reading.value().as_i64() == Some(42)))
       })
       .await;
     runtime.shutdown().await;
@@ -144,11 +151,11 @@ async fn pending_handshake_keeps_commands_and_shutdown_responsive() {
 async fn disconnect_cancels_handshake_and_allows_a_new_connection() {
   let (mut runtime, mut first_socket, listener) =
     pending_connection("ws", Duration::from_secs(30)).await;
-  runtime.send(SimulatorCommand::Disconnect);
+  runtime.send(Command::Disconnect);
   runtime.wait_for_log("Connection attempt canceled").await;
   assert_connection_closed(&mut first_socket).await;
 
-  runtime.send(SimulatorCommand::Connect { config: None });
+  runtime.send(Command::Connect(None));
   let (socket, _) = timeout(TEST_DEADLINE, listener.accept())
     .await
     .expect("new connection started")
@@ -181,22 +188,22 @@ async fn disconnect_cancels_handshake_and_allows_a_new_connection() {
 
 #[tokio::test]
 async fn handshake_deadline_is_not_reset_by_incoming_commands() {
-  for scheme in ["ws", "wss"] {
+  for &scheme in SCHEMES {
     let (mut runtime, mut socket, _listener) =
       pending_connection(scheme, Duration::from_millis(150)).await;
     let commands = runtime.commands.clone();
     let traffic = tokio::spawn(async move {
-      while commands.send(SimulatorCommand::HeartbeatTick).is_ok() {
+      while commands.send(EngineMessage::HeartbeatTick).is_ok() {
         tokio::time::sleep(Duration::from_millis(10)).await;
       }
     });
     runtime.wait_for_log("connection attempt timed out").await;
     traffic.abort();
     assert_connection_closed(&mut socket).await;
-    runtime.send(SimulatorCommand::Status);
+    runtime.send(Command::Status);
     runtime
       .wait_for_event(|event| {
-        matches!(event, UiEvent::Snapshot(snapshot) if !snapshot.connected)
+        matches!(event, Diagnostic::Snapshot(snapshot) if snapshot.connection != crate::ConnectionState::Connected)
       })
       .await;
     runtime.shutdown().await;
@@ -223,6 +230,9 @@ async fn failed_security_reconnect_restores_configuration_origin() {
     let (write, read) = stream.split();
     let mut connection = Connection { write, read };
     let mut simulator = simulator_for_tests();
+    let (publisher, observations, _) =
+      crate::simulator::events::Publisher::new(simulator.config.protocol);
+    simulator.observations = Some(publisher);
     simulator.connected = true;
     // Fail both connection attempts before network I/O.
     simulator.config.ws_url = Some("invalid URL".to_string());
@@ -253,12 +263,17 @@ async fn failed_security_reconnect_restores_configuration_origin() {
     let entry = &simulator.configuration[&ConfigurationKey::SecurityProfile];
     assert_eq!(entry.value, "0");
     assert_eq!(entry.origin, origin);
+    let snapshot = observations.snapshot();
+    assert_eq!(snapshot.connection, crate::ConnectionState::Disconnected);
+    let restored = &snapshot.configuration[&ConfigurationKey::SecurityProfile];
+    assert_eq!(restored.value.as_deref(), Some("0"));
+    assert_eq!(restored.origin, origin);
   }
 }
 
 #[tokio::test]
 async fn canceling_security_reconnect_does_not_start_fallback() {
-  for command in [SimulatorCommand::Disconnect, SimulatorCommand::Shutdown] {
+  for command in [Command::Disconnect.into(), EngineMessage::Shutdown] {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
     let address = listener.local_addr().expect("address");
     let client = TcpStream::connect(address).await.expect("initial client");
@@ -282,7 +297,7 @@ async fn canceling_security_reconnect_does_not_start_fallback() {
       },
     });
     let (commands, mut cmd_rx) = mpsc::unbounded_channel();
-    let shutdown = matches!(command, SimulatorCommand::Shutdown);
+    let shutdown = matches!(command, EngineMessage::Shutdown);
     let reconnect = Box::pin(reconnect_after_security_change(
       &mut simulator,
       &mut connection,
@@ -314,7 +329,7 @@ async fn canceling_security_reconnect_does_not_start_fallback() {
 async fn password_change_restarts_the_pending_handshake() {
   let (runtime, mut first, listener) =
     pending_connection("ws", Duration::from_secs(30)).await;
-  runtime.send(SimulatorCommand::SetConfiguration {
+  runtime.send(Command::SetConfiguration {
     key: "AuthorizationKey".into(),
     value: "0123456789abcdef0123456789abcdef".into(),
   });

@@ -7,10 +7,10 @@ use crate::metering::{MeterReading, MeterUpdate};
 use crate::ocpp::{Measurand, SecurityEventType};
 
 use super::{
-  BootRegistrationStatus, ConfigurationKey, ConfigurationOrigin,
-  ConnectorStatus, OcppVersion, PendingCall, PendingContext, ResponseStatus,
-  SecurityProfileFallback, Simulator, SimulatorCommand, SimulatorConfig,
-  SimulatorConnectionConfig, TxEventType, UiEvent, UiLogLevel, now_timestamp,
+  BootRegistrationStatus, Command, ConfigurationKey, ConfigurationOrigin,
+  ConnectorStatus, Diagnostic, Engine, EngineMessage, LogLevel, OcppVersion,
+  PendingCall, PendingContext, ResponseStatus, SecurityProfileFallback,
+  SimulatorConfig, SimulatorConnectionConfig, TxEventType, now_timestamp,
   sanitized_trace_frame_text, validate_negotiated_subprotocol,
 };
 
@@ -20,6 +20,7 @@ mod configuration;
 mod connection;
 mod measurands;
 mod metering;
+#[cfg(feature = "terminal")]
 mod profiles;
 mod schema_validation;
 mod security;
@@ -55,30 +56,30 @@ fn simulator_test_config(protocol: OcppVersion) -> SimulatorConfig {
   }
 }
 
-fn simulator_for_tests_with_protocol(protocol: OcppVersion) -> Simulator {
+fn simulator_for_tests_with_protocol(protocol: OcppVersion) -> Engine {
   let (simulator, _ui_rx) = simulator_for_tests_with_protocol_and_ui(protocol);
   simulator
 }
 
 fn simulator_for_tests_with_protocol_and_ui(
   protocol: OcppVersion,
-) -> (Simulator, mpsc::UnboundedReceiver<UiEvent>) {
+) -> (Engine, mpsc::UnboundedReceiver<Diagnostic>) {
   let config = simulator_test_config(protocol);
   let (ui_tx, ui_rx) = mpsc::unbounded_channel();
   let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-  (Simulator::new(config, ui_tx, cmd_tx), ui_rx)
+  (Engine::new(config, ui_tx, cmd_tx), ui_rx)
 }
 
-fn simulator_for_tests() -> Simulator {
+fn simulator_for_tests() -> Engine {
   simulator_for_tests_with_protocol(OcppVersion::V1_6)
 }
 
 fn drain_log_messages(
-  ui_rx: &mut mpsc::UnboundedReceiver<UiEvent>,
+  ui_rx: &mut mpsc::UnboundedReceiver<Diagnostic>,
 ) -> Vec<String> {
   let mut messages = Vec::new();
   while let Ok(event) = ui_rx.try_recv() {
-    if let UiEvent::Log { message, .. } = event {
+    if let Diagnostic::Log { message, .. } = event {
       messages.push(message);
     }
   }
@@ -89,9 +90,7 @@ fn v2_x_protocols() -> [OcppVersion; 2] {
   [OcppVersion::V2_0_1, OcppVersion::V2_1]
 }
 
-fn for_each_v2_x_simulator(
-  mut assert_case: impl FnMut(OcppVersion, Simulator),
-) {
+fn for_each_v2_x_simulator(mut assert_case: impl FnMut(OcppVersion, Engine)) {
   for protocol in v2_x_protocols() {
     assert_case(protocol, simulator_for_tests_with_protocol(protocol));
   }
@@ -123,7 +122,7 @@ fn assert_schema_valid(relative_schema: &str, payload: &Value) {
   );
 }
 
-fn queued_payload(simulator: &Simulator, action: &str) -> Value {
+fn queued_payload(simulator: &Engine, action: &str) -> Value {
   simulator
     .queue
     .iter()

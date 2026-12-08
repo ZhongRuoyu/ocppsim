@@ -2,11 +2,13 @@
 
 use ratatui::text::Line;
 
-use crate::app::completion::CompletionState;
-use crate::app::{TerminalApp, next_char_boundary, previous_char_boundary};
+use crate::terminal::app::completion::CompletionState;
+use crate::terminal::app::{
+  TerminalApp, next_char_boundary, previous_char_boundary,
+};
 
-pub(in crate::app) const MAX_COMPLETION_ROWS: usize = 8;
-pub(in crate::app) const PROMPT_BLOCK_LINES: u16 = 4;
+pub(in crate::terminal::app) const MAX_COMPLETION_ROWS: usize = 8;
+pub(in crate::terminal::app) const PROMPT_BLOCK_LINES: u16 = 4;
 const PROMPT_PREFIX_WIDTH: usize = 2;
 const PROMPT_PLACEHOLDER: &str = "Command";
 
@@ -187,7 +189,7 @@ fn visible_input_view(
 }
 
 /// Returns the terminal columns occupied by Unicode text.
-pub(in crate::app) fn display_width(input: &str) -> usize {
+pub(in crate::terminal::app) fn display_width(input: &str) -> usize {
   Line::raw(input.to_string()).width()
 }
 

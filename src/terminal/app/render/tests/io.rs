@@ -1,8 +1,8 @@
 //! Regression tests for terminal update errors.
 
 use super::super::{InputKind, PromptRenderer};
-use crate::app::TerminalApp;
 use crate::ocpp::OcppVersion;
+use crate::terminal::app::TerminalApp;
 use std::io::{self, Write};
 
 #[derive(Default)]
@@ -99,7 +99,7 @@ fn successful_paint_reports_flush_error() {
 
 #[test]
 fn view_invalidation_covers_input_logs_status_modals_and_resize() {
-  use crate::simulator::{SimulatorRuntimeState, UiEvent};
+  use crate::terminal::adapter::{SimulatorRuntimeState, UiEvent};
   use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
   let mut renderer = PromptRenderer::new(Vec::new());

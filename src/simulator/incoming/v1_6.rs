@@ -4,9 +4,8 @@ use super::super::payloads::{
   GetConfigurationV1_6Response, GetDiagnosticsV1_6Response, to_value,
 };
 use super::super::{
-  ChargingRateUnit, ConfigurationKey, ConfigurationOrigin, ResponseStatus,
-  Result, Simulator, UiLogLevel, Value, anyhow, now_timestamp,
-  required_string_field,
+  ChargingRateUnit, ConfigurationKey, ConfigurationOrigin, Engine, LogLevel,
+  ResponseStatus, Result, Value, anyhow, now_timestamp, required_string_field,
 };
 use super::request::{
   AvailabilityRequest, CancelReservationRequest,
@@ -16,7 +15,7 @@ use super::request::{
 };
 use crate::sensitive::redact_url_secrets;
 
-impl Simulator {
+impl Engine {
   /// Builds `GetConfiguration.conf` data for OCPP 1.6.
   pub(in crate::simulator) fn configuration_response_v1_6(
     &self,
@@ -114,7 +113,7 @@ impl Simulator {
       .and_then(Value::as_str)
       .ok_or_else(|| anyhow!("location is required."))?;
     self.log(
-      UiLogLevel::Info,
+      LogLevel::Info,
       format!(
         "Received GetDiagnostics request for {}",
         redact_url_secrets(location)
