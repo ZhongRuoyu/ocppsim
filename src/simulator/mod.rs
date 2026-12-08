@@ -1144,6 +1144,10 @@ impl Simulator {
         _ => {}
       }
     }
+    if self.boot_registration_status == BootRegistrationStatus::AwaitingResponse
+    {
+      self.reset_boot_registration_state();
+    }
     self.log(UiLogLevel::Warn, message);
     self.emit_snapshot();
   }
@@ -1271,8 +1275,7 @@ impl Simulator {
   ) -> Result<()> {
     let result = match context {
       PendingContext::Boot => {
-        self.boot_registration_status = BootRegistrationStatus::Rejected;
-        self.apply_boot_retry_interval(None);
+        self.fail_boot_registration();
         Ok(())
       }
       PendingContext::StartTxV1_6 {

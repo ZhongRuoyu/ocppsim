@@ -490,6 +490,7 @@ pub(in crate::simulator) enum BootRegistrationStatus {
   AwaitingResponse,
   Pending,
   Rejected,
+  Failed,
 }
 
 #[derive(Debug, Clone)]

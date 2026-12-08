@@ -112,7 +112,17 @@ impl Simulator {
         interval.map_or_else(|| "-".to_string(), |value| value.to_string())
       ),
     );
-    self.apply_boot_registration_status(status);
+    self.boot_registration_status = match status {
+      ResponseStatus::Accepted => BootRegistrationStatus::Accepted,
+      ResponseStatus::Pending => BootRegistrationStatus::Pending,
+      ResponseStatus::Rejected => BootRegistrationStatus::Rejected,
+      // A permissively parsed reply can omit the status or use a token
+      // from another action.
+      _ => {
+        self.fail_boot_registration();
+        return Ok(());
+      }
+    };
     if status == ResponseStatus::Accepted {
       self.boot_retry_after = None;
       if let Some(seconds) = interval {
@@ -138,12 +148,10 @@ impl Simulator {
     self.boot_retry_after = Instant::now().checked_add(retry_interval);
   }
 
-  fn apply_boot_registration_status(&mut self, status: ResponseStatus) {
-    self.boot_registration_status = match status {
-      ResponseStatus::Accepted => BootRegistrationStatus::Accepted,
-      ResponseStatus::Pending => BootRegistrationStatus::Pending,
-      _ => BootRegistrationStatus::Rejected,
-    };
+  /// Retries a boot that ended without a usable registration decision.
+  pub(in crate::simulator) fn fail_boot_registration(&mut self) {
+    self.boot_registration_status = BootRegistrationStatus::Failed;
+    self.apply_boot_retry_interval(None);
   }
 
   fn log_heartbeat_call_result(&mut self, payload: &Value) {

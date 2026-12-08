@@ -8,7 +8,12 @@ use super::*;
 #[test]
 fn failed_boot_requests_retry_after_backoff() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
-    for failure in ["timeout", "call-error", "invalid-response"] {
+    for failure in [
+      "timeout",
+      "call-error",
+      "invalid-response",
+      "unknown-status",
+    ] {
       let mut simulator = simulator_for_tests_with_protocol(protocol);
       simulator.connected = true;
       simulator
@@ -29,10 +34,17 @@ fn failed_boot_requests_retry_after_backoff() {
           .handle_call_error("initial-boot", "InternalError", "Try later")
           .expect("handle failed boot"),
         "invalid-response" => simulator.reject_call_result("initial-boot"),
+        "unknown-status" => simulator
+          .handle_call_result("initial-boot", &json!({"status": "Unknown"}))
+          .expect("handle an unusable boot decision in permissive mode"),
         _ => unreachable!(),
       }
 
       assert!(simulator.pending.is_none(), "{protocol:?}: {failure}");
+      assert_eq!(
+        simulator.boot_registration_status,
+        BootRegistrationStatus::Failed
+      );
       assert!(!simulator.post_boot_ocpp_requests_allowed());
       assert!(simulator.boot_retry_remaining().is_some());
       simulator.check_boot_retry();
@@ -263,4 +275,31 @@ async fn start_online_transaction(
   let start = simulator.pending.as_ref().unwrap().message_id.clone();
   simulator.handle_call_result(&start, &json!({})).unwrap();
   simulator.queue.clear(); // Discard the automatic status notification.
+}
+
+#[tokio::test]
+async fn registration_requires_a_valid_boot_response_in_both_modes() {
+  for strict in [false, true] {
+    for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1]
+    {
+      let mut station = simulator_for_tests_with_protocol(protocol);
+      station.config.strict = strict;
+      station.connected = true;
+      station.enqueue_boot_with_registration_state().unwrap();
+      let (mut write, _read, _server_write, _server_read) =
+        in_memory_ws_pair().await;
+      station.try_send_next(&mut write).await.unwrap();
+      let id = station.pending.as_ref().unwrap().message_id.clone();
+      let payload = json!({"status":"Accepted","interval":30});
+      station
+        .handle_ws_text(json!([3, id, payload]).to_string(), &mut write)
+        .await
+        .unwrap();
+      assert_eq!(
+        station.boot_registration_status,
+        BootRegistrationStatus::Failed
+      );
+      assert!(station.boot_retry_remaining().is_some());
+    }
+  }
 }

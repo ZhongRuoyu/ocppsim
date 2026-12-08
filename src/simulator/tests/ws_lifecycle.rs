@@ -2099,7 +2099,7 @@ async fn strict_mode_sends_call_result_error_for_invalid_v2_1_response() {
   assert!(simulator.pending.is_none());
   assert_eq!(
     simulator.boot_registration_status,
-    BootRegistrationStatus::Rejected
+    BootRegistrationStatus::Failed
   );
   assert!(simulator.boot_retry_remaining().is_some());
   assert!(simulator.queue.is_empty());

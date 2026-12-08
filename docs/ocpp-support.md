@@ -463,10 +463,13 @@ responses, with a short fallback delay when the interval is zero.
 Changing the connection URL, charge point identity, protocol, or security
 transport settings clears cached registration state so the next connection
 sends `BootNotification` even when the boot payload is otherwise unchanged.
+A boot response must pass schema validation before registration, including in
+permissive mode. A failed exchange enters `Failed` and retries after a short
+backoff.
 Manual `boot` commands respect the retry interval.
 Trigger-message boot requests bypass the interval as allowed by OCPP.
 For OCPP 1.6, inbound CSMS calls are ignored without an OCPP response while
-boot registration is `Rejected`.
+boot registration is `Rejected` or `Failed`.
 `RemoteStartTransaction` and `RemoteStopTransaction` receive a `Rejected`
 response while registration is `Pending` or awaiting a boot response.
 For OCPP 2.x, `RequestStartTransaction` and `RequestStopTransaction` receive a

@@ -86,13 +86,16 @@ impl Simulator {
         payload,
       } => {
         if self.config.protocol == OcppVersion::V1_6
-          && self.boot_registration_status == BootRegistrationStatus::Rejected
+          && matches!(
+            self.boot_registration_status,
+            BootRegistrationStatus::Rejected | BootRegistrationStatus::Failed
+          )
         {
           self.log(
             UiLogLevel::Warn,
             format!(
-              "Ignoring inbound CALL {action} while BootNotification is \
-              Rejected."
+              "Ignoring inbound CALL {action} while boot registration is {:?}.",
+              self.boot_registration_status
             ),
           );
           return Ok(());
@@ -257,7 +260,7 @@ impl Simulator {
   ) -> Result<()> {
     self.log(UiLogLevel::Rx, format!("CALLRESULT {message_id}"));
     let Some((action, error)) =
-      self.strict_call_result_schema_error(message_id, payload)
+      self.call_result_schema_error(message_id, payload)
     else {
       self.handle_call_result(message_id, payload)?;
       return Ok(());
@@ -265,9 +268,9 @@ impl Simulator {
 
     self.log(
       UiLogLevel::Warn,
-      format!("Strict response schema validation failed for {action}: {error}"),
+      format!("Response schema validation failed for {action}: {error}"),
     );
-    if self.config.protocol == OcppVersion::V2_1 {
+    if self.config.strict && self.config.protocol == OcppVersion::V2_1 {
       self
         .send_call_result_error(
           write,
@@ -471,15 +474,18 @@ impl Simulator {
     Err(anyhow!(errors.join("; ")))
   }
 
-  fn strict_call_result_schema_error(
+  fn call_result_schema_error(
     &mut self,
     message_id: &str,
     payload: &Value,
   ) -> Option<(String, String)> {
-    if !self.config.strict {
+    let pending = self.pending.as_ref()?;
+    // Registration gates later traffic, including when schema checks are optional.
+    if !self.config.strict
+      && !matches!(pending.call.context, super::super::PendingContext::Boot)
+    {
       return None;
     }
-    let pending = self.pending.as_ref()?;
     if pending.message_id != message_id {
       return None;
     }

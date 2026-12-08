@@ -22,8 +22,10 @@ The outbound queue is capped by `outbound-queue-limit` unless that value is `0`.
 The pending context records what response is expected and how to update local
 state when a CALLRESULT or CALLERROR arrives.
 Request timeouts clear stale pending state so later queued messages can move.
-Failed boot requests leave the response-waiting state and retry after a short
-backoff, including timeouts, CALLERRORs, and schema-invalid responses.
+Boot timeouts, CALLERRORs, and unusable responses enter `Failed` and retry
+after a short backoff.
+An explicit CSMS refusal enters `Rejected` and follows the interval in the
+response.
 All WebSocket writes, including pong and close frames, use the same configured
 request deadline.
 A write timeout discards the connection because the frame may be partly sent.
