@@ -13,16 +13,6 @@ use tokio::time::timeout;
 
 const DEADLINE: Duration = Duration::from_secs(3);
 
-#[cfg(any(
-  all(feature = "tls-aws-lc-rs", not(feature = "tls-ring")),
-  all(feature = "tls-ring", not(feature = "tls-aws-lc-rs")),
-))]
-#[test]
-fn host_can_initialize_rustls_with_its_implicit_provider() {
-  // An ambiguous provider selection would panic in the host's TLS builder.
-  let _ = rustls::ClientConfig::builder();
-}
-
 #[test]
 fn meter_validation_errors_can_be_matched_and_propagated() {
   for (measurand, value, expected) in [

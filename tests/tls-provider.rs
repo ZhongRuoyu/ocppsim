@@ -21,7 +21,7 @@ async fn simulator_leaves_tls_provider_selection_to_the_host() {
   let handle = simulator.handle();
   assert!(CryptoProvider::get_default().is_none());
   let mut attempt = handle.connect().unwrap();
-  if cfg!(any(feature = "tls-aws-lc-rs", feature = "tls-ring")) {
+  if cfg!(feature = "tls-aws-lc-rs") {
     let (mut socket, _) =
       timeout(deadline, listener.accept()).await.unwrap().unwrap();
     // The ClientHello starts with the TLS handshake record type.
@@ -44,15 +44,13 @@ async fn simulator_leaves_tls_provider_selection_to_the_host() {
       .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
     assert!(error.message().contains("rustls provider"));
+    assert!(error.message().contains("tls-aws-lc-rs"));
   }
   assert!(CryptoProvider::get_default().is_none());
 
-  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  #[cfg(feature = "tls-aws-lc-rs")]
   {
     // A host policy with no cipher suites must also apply to ocppsim.
-    #[cfg(feature = "tls-ring")]
-    let mut host = rustls::crypto::ring::default_provider();
-    #[cfg(not(feature = "tls-ring"))]
     let mut host = rustls::crypto::aws_lc_rs::default_provider();
     host.cipher_suites.clear();
     host.install_default().unwrap();

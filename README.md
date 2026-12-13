@@ -17,9 +17,6 @@ meter readings, and OCPP configuration.
   cargo install ocppsim
   ```
 
-  For a ring-only CLI, use
-  `cargo install ocppsim --no-default-features --features terminal,tls-ring`.
-
 - Homebrew
 
   ```sh
@@ -140,25 +137,16 @@ after `--` to exercise the connection.
 Run `cargo doc --no-deps --open` for the API reference for this checkout,
 including command outcomes, meter units, and event subscriptions.
 
-Secure WebSocket connections use the host application's installed rustls
-provider when available.
+For `wss://` connections, the simulator uses the host application's installed
+rustls 0.23 provider when available.
 Otherwise, the default `tls-aws-lc-rs` feature supplies AWS-LC for the
-simulator's own connections.
-AWS-LC is also the fallback when both TLS features are enabled.
+simulator's connections without changing the process default.
 
-For a ring-only build, set `default-features = false` and
-`features = ["tls-ring"]` on your `ocppsim` dependency.
-
-```sh
-cargo add ocppsim --no-default-features --features tls-ring
-```
-
-Cargo combines rustls features across dependencies.
-If your application also depends directly on `rustls`, disable its default
-features and enable its `ring` feature for a ring-only build.
-A host that builds with both backends can select ring process-wide by calling
-`rustls::crypto::ring::default_provider().install_default()` before
-`rustls::ClientConfig::builder()`.
+Use `cargo add ocppsim --no-default-features` for a headless build without
+the AWS-LC fallback.
+Local simulation and `ws://` connections work without a provider.
+For `wss://`, the host must install a provider with
+`rustls::crypto::CryptoProvider::install_default` before connecting.
 
 ## Documentation
 

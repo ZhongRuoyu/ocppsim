@@ -21,7 +21,7 @@ use crate::simulator::{
 const TEST_DEADLINE: Duration = Duration::from_secs(2);
 const SCHEMES: &[&str] = &[
   "ws",
-  #[cfg(any(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
+  #[cfg(feature = "tls-aws-lc-rs")]
   "wss",
 ];
 

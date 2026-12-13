@@ -26,7 +26,6 @@ terminal = [
   "tokio/rt-multi-thread",
 ]
 tls-aws-lc-rs = ["rustls/aws-lc-rs"]
-tls-ring = ["rustls/ring"]
 
 [dependencies]
 anyhow = "1.0.102"

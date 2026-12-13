@@ -128,24 +128,24 @@ cargo fmt --all --check
 cargo build --locked --all-targets --all-features
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-targets --all-features
+cargo test --locked --all-targets --no-default-features
+cargo test --locked --all-targets --no-default-features \
+  --features tls-aws-lc-rs
 cargo test --locked --all-targets --no-default-features \
   --features terminal --features serde_json/arbitrary_precision
-cargo test --locked --all-targets --test simulator --test tls-provider
-cargo test --locked --all-targets --no-default-features \
-  --features tls-ring --test simulator --test tls-provider
 cargo test --locked --all-features --doc
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
 docker build .
 ```
 
-The all-features run enables both TLS fallbacks.
-The second test run disables both to exercise the missing-provider
-error.
-It also enables `serde_json/arbitrary_precision` to check that `MeterDelta`
-preserves `i128` integers and rejects out-of-range values.
-The single-provider runs test the default AWS-LC build and a headless
-ring-only build, including the host's implicit rustls provider selection
-in each.
+Run all test targets for both terminal and headless builds, with and without
+the AWS-LC fallback.
+The TLS tests check that the simulator respects the host's installed provider,
+leaves the process default unchanged, and reports a missing provider when
+neither the host nor the simulator supplies one.
+The terminal run without AWS-LC also enables `serde_json/arbitrary_precision`
+to check that `MeterDelta` preserves `i128` integers and rejects out-of-range
+values.
 Run doctests separately because `--all-targets` skips them.
 
 Keep comments focused on intent or non-obvious behavior.

@@ -297,21 +297,16 @@ impl Engine {
       }
     }
 
-    // Prefer AWS-LC when Cargo unifies both fallback features.
+    // Keep the fallback local so the host can still set its process default.
     let provider = CryptoProvider::get_default().cloned();
     #[cfg(feature = "tls-aws-lc-rs")]
-    let provider = provider.or_else(|| {
-      Some(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+    let provider = provider.unwrap_or_else(|| {
+      Arc::new(rustls::crypto::aws_lc_rs::default_provider())
     });
-    #[cfg(feature = "tls-ring")]
-    let provider = provider
-      .or_else(|| Some(Arc::new(rustls::crypto::ring::default_provider())));
-    let provider = provider.ok_or_else(|| {
-      anyhow!(
-        "Install a rustls provider or enable the tls-ring or tls-aws-lc-rs \
-         feature for TLS."
-      )
-    })?;
+    #[cfg(not(feature = "tls-aws-lc-rs"))]
+    let provider = provider.context(
+      "Install a rustls provider or enable the tls-aws-lc-rs feature for TLS.",
+    )?;
     let builder = ClientConfig::builder_with_provider(provider)
       .with_safe_default_protocol_versions()?
       .with_root_certificates(root_store);

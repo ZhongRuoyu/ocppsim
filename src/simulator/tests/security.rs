@@ -951,34 +951,6 @@ fn sign_certificate_v2_1_ignores_dropped_queue_entries() {
   );
 }
 
-#[cfg(all(feature = "tls-aws-lc-rs", feature = "tls-ring"))]
-#[tokio::test]
-async fn mixed_tls_features_use_the_aws_lc_fallback() {
-  use rustls::crypto::{CryptoProvider, aws_lc_rs};
-  use tokio_tungstenite::Connector;
-
-  let url = url::Url::parse("wss://localhost").unwrap();
-  let connector = simulator_for_tests()
-    .websocket_connector(&url)
-    .await
-    .unwrap();
-  let Connector::Rustls(config) = connector else {
-    panic!("expected a rustls connector");
-  };
-  // The two backends offer different key exchange groups.
-  let groups = |provider: &CryptoProvider| {
-    provider
-      .kx_groups
-      .iter()
-      .map(|group| group.name())
-      .collect::<Vec<_>>()
-  };
-  assert_eq!(
-    groups(config.crypto_provider()),
-    groups(&aws_lc_rs::default_provider())
-  );
-}
-
 #[tokio::test]
 async fn local_tls_setup_failure_does_not_record_security_event() {
   let path = write_temp_security_file("not a certificate");

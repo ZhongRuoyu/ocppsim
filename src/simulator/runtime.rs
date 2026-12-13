@@ -34,10 +34,11 @@ impl Simulator {
   /// Use [`SimulatorHandle::connect`] for the configured target, or
   /// [`SimulatorHandle::connect_with`] to supply one.
   /// Enable Tokio's I/O and time drivers.
-  /// TLS connections use the host's installed rustls provider when available.
-  /// The default `tls-aws-lc-rs` feature supplies the AWS-LC fallback.
-  /// For a ring-only build, disable default features and enable `tls-ring`.
-  /// Enabling both TLS features keeps AWS-LC as the fallback.
+  ///
+  /// For `wss://`, the simulator uses the host's installed rustls 0.23
+  /// provider or falls back to AWS-LC with the default `tls-aws-lc-rs`
+  /// feature.
+  /// Without either, connecting fails with [`ErrorKind::InvalidInput`].
   ///
   /// # Errors
   ///
