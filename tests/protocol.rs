@@ -291,17 +291,14 @@ impl Csms {
     } else {
       "TransactionEvent"
     };
-    let response = if protocol == OcppVersion::V1_6 {
-      json!({ "transactionId": 42, "idTagInfo": { "status": "Accepted" } })
-    } else {
-      json!({ "idTokenInfo": { "status": "Accepted" } })
-    };
     let mut operation = self
       .handle
       .start_transaction(1, "private-test-token")
       .unwrap();
     let request = self.call(action).await;
-    self.reply(&request, response).await;
+    self
+      .reply(&request, accepted_start_response(protocol))
+      .await;
     let TransactionStart {
       transaction,
       message_id,
@@ -349,6 +346,14 @@ impl Csms {
 
 fn boot_response() -> Value {
   json!({ "status": "Accepted", "currentTime": NOW, "interval": 3600 })
+}
+
+fn accepted_start_response(protocol: OcppVersion) -> Value {
+  if protocol == OcppVersion::V1_6 {
+    json!({ "transactionId": 42, "idTagInfo": { "status": "Accepted" } })
+  } else {
+    json!({ "idTokenInfo": { "status": "Accepted" } })
+  }
 }
 
 async fn wait_operation(
@@ -675,14 +680,10 @@ async fn offline_stop_receipts_survive_a_switch_to_ocpp_1_6() {
 
 #[tokio::test]
 async fn online_start_requires_a_registered_connection_at_dispatch() {
-  let accepted = json!({
-    "transactionId": 42,
-    "idTagInfo": { "status": "Accepted" },
-  });
-  for (protocol, action, response) in [
-    (OcppVersion::V1_6, "StartTransaction", accepted),
-    (OcppVersion::V2_0_1, "TransactionEvent", json!({})),
-    (OcppVersion::V2_1, "TransactionEvent", json!({})),
+  for (protocol, action) in [
+    (OcppVersion::V1_6, "StartTransaction"),
+    (OcppVersion::V2_0_1, "TransactionEvent"),
+    (OcppVersion::V2_1, "TransactionEvent"),
   ] {
     let mut peer = Csms::connect(protocol, 100).await;
     let before = peer.handle.observations().snapshot();
@@ -715,7 +716,9 @@ async fn online_start_requires_a_registered_connection_at_dispatch() {
     let mut retry = peer.handle.start_transaction_online(1, "driver").unwrap();
     let request = peer.call(action).await;
     assert!(retry.wait_for(Duration::ZERO).await.is_none());
-    peer.reply(&request, response).await;
+    peer
+      .reply(&request, accepted_start_response(protocol))
+      .await;
     let started = retry.wait_for(DEADLINE).await.unwrap().unwrap();
     assert_eq!(started.message_id.as_deref(), request[1].as_str());
     assert_eq!(started.transaction.local_id, 1);
@@ -1214,10 +1217,7 @@ async fn check_trigger_behind_queued_start(protocol: OcppVersion) {
   if protocol == OcppVersion::V1_6 {
     let request = peer.call("StartTransaction").await;
     peer
-      .reply(
-        &request,
-        json!({"transactionId": 42, "idTagInfo": {"status": "Accepted"}}),
-      )
+      .reply(&request, accepted_start_response(protocol))
       .await;
     start.wait_for(DEADLINE).await.unwrap().unwrap();
     let sample = peer.call("MeterValues").await;
@@ -1225,7 +1225,9 @@ async fn check_trigger_behind_queued_start(protocol: OcppVersion) {
   } else {
     let request = peer.call("TransactionEvent").await;
     assert_eq!(request[3]["eventType"], "Started");
-    peer.reply(&request, json!({})).await;
+    peer
+      .reply(&request, accepted_start_response(protocol))
+      .await;
     start.wait_for(DEADLINE).await.unwrap().unwrap();
     let sample = peer.call("TransactionEvent").await;
     assert_eq!(sample[3]["eventType"], "Updated");
@@ -1526,21 +1528,31 @@ async fn unsolicited_remote_transactions_are_typed_uncorrelated_and_redacted() {
 #[tokio::test]
 async fn invalid_start_responses_roll_back_unsent_transaction_requests() {
   let accepted = json!({"status": "Accepted"});
-  for (protocol, response) in [
+  let extra_field = json!({"idTokenInfo": accepted, "invalid": true});
+  for (protocol, strict, response) in [
     (
       OcppVersion::V1_6,
+      false,
       json!({
         "transactionId": 123, "idTagInfo": accepted, "invalid": true
       }),
     ),
     (
       OcppVersion::V1_6,
+      false,
       json!({"transactionId": u64::MAX, "idTagInfo": accepted}),
     ),
-    (OcppVersion::V2_0_1, json!({"invalid": true})),
-    (OcppVersion::V2_1, json!({"invalid": true})),
+    (OcppVersion::V2_0_1, false, extra_field.clone()),
+    (OcppVersion::V2_1, false, extra_field),
+    (OcppVersion::V2_0_1, false, json!({})),
+    (OcppVersion::V2_0_1, true, json!({})),
+    (OcppVersion::V2_1, false, json!({})),
+    (OcppVersion::V2_1, true, json!({})),
   ] {
-    let mut peer = Csms::connect(protocol, 100).await;
+    let settings = SimulatorSettings::builder()
+      .protocol(protocol)
+      .strict(strict);
+    let mut peer = Csms::connect_with(settings, 100).await;
     let mut start = peer.handle.start_transaction(1, "token").unwrap();
     let (action, status_field) = if protocol == OcppVersion::V1_6 {
       ("StartTransaction", "status")
@@ -1577,6 +1589,12 @@ async fn invalid_start_responses_roll_back_unsent_transaction_requests() {
       error.transaction_uid(),
       request[3]["transactionInfo"]["transactionId"].as_str()
     );
+    if strict && protocol == OcppVersion::V2_1 {
+      let correction = peer.frame().await;
+      assert_eq!(correction[0], 5);
+      assert_eq!(correction[1], request[1]);
+      assert_eq!(correction[2], "FormatViolation");
+    }
 
     peer
       .exchange(heartbeat, "Heartbeat", json!({"currentTime": NOW}))
@@ -1594,6 +1612,38 @@ async fn invalid_start_responses_roll_back_unsent_transaction_requests() {
       matches!(&event.kind, EventKind::Protocol(message)
         if dependents.iter().any(|op| message.operation_id == Some(op.id())))
     }));
+  }
+}
+
+#[tokio::test]
+async fn remote_start_updates_also_require_token_info() {
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 100).await;
+    let mut start = peer.handle.start_transaction(1, "driver").unwrap();
+    let started = peer.call("TransactionEvent").await;
+    // A remote start during authorization supplies a token in an update.
+    peer
+      .send(json!([2, "remote", "RequestStartTransaction", {
+        "evseId": 1, "remoteStartId": 12,
+        "idToken": {"idToken": "remote-token", "type": "Central"}
+      }]))
+      .await;
+    assert_eq!(peer.response("remote").await["status"], "Accepted");
+    peer
+      .reply(&started, accepted_start_response(protocol))
+      .await;
+    start.wait_for(DEADLINE).await.unwrap().unwrap();
+    let update = peer.call("TransactionEvent").await;
+    assert_eq!(update[3]["eventType"], "Updated");
+    assert_eq!(update[3]["idToken"]["idToken"], "remote-token");
+    peer.reply(&update, json!({})).await;
+    peer
+      .event(|event| {
+        matches!(&event.kind, EventKind::ValidationFailed { message_id, .. }
+          if message_id == update[1].as_str().unwrap())
+      })
+      .await;
+    peer.simulator.shutdown().await.unwrap();
   }
 }
 
@@ -1883,11 +1933,9 @@ async fn observed_meter_reports_retain_the_units_on_the_wire() {
 
 #[tokio::test]
 async fn full_queue_preserves_the_next_transaction_event_sequence() {
-  let mut peer = Csms::connect(OcppVersion::V2_0_1, 1).await;
-  let mut start = peer.handle.start_transaction(1, "token").unwrap();
-  let started = peer.call("TransactionEvent").await;
-  peer.reply(&started, json!({})).await;
-  start.wait_for(DEADLINE).await.unwrap().unwrap();
+  let protocol = OcppVersion::V2_0_1;
+  let mut peer = Csms::connect(protocol, 1).await;
+  let (_, started) = peer.start_local_transaction(protocol).await;
   let status = peer.call("StatusNotification").await;
 
   let mut queued = peer.handle.authorize("token").unwrap();

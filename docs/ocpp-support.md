@@ -506,7 +506,12 @@ The local transaction is cleared after the stop is acknowledged.
 If the outbound queue is full or the stop fails, the transaction remains
 suspended with its CSMS ID, and a later local stop retries `DeAuthorized`.
 
-For OCPP 2.x, a non-accepted `TransactionEventResponse.idTokenInfo.status`
+For OCPP 2.x, a `TransactionEvent` that includes an `idToken` requires
+`idTokenInfo.status` in the response, even when strict mode is disabled.
+If the status is missing from the response to a `Started` event, the simulator
+rolls back the local transaction and cancels unsent requests that depend on it.
+
+A non-accepted `TransactionEventResponse.idTokenInfo.status`
 for a `Started` or `Updated` event deauthorizes the transaction before queueing
 an `Ended` event.
 A queued end is reused with its original sequence number, timestamp, and meter

@@ -193,6 +193,28 @@ async fn stalled_close_write_respects_deadline() {
   .expect("close write must respect its deadline");
 }
 
+#[tokio::test(start_paused = true)]
+async fn failed_correction_write_still_rolls_back_a_remote_start() {
+  let mut engine = simulator_for_tests_with_protocol(OcppVersion::V2_1);
+  engine.config.strict = true;
+  engine.connected = true;
+  engine
+    .start_transaction(1, "driver".into(), true, Some(12), true)
+    .unwrap();
+  let (mut write, _read, _server_write, _server_read) =
+    in_memory_ws_pair().await;
+  engine.try_send_next(&mut write).await.unwrap();
+  let id = &engine.pending.as_ref().unwrap().message_id;
+  let response = json!([3, id, {}]).to_string();
+  let error = engine
+    .handle_ws_text(response, &mut StalledSink)
+    .await
+    .unwrap_err();
+  assert!(error.to_string().contains("WebSocket write timed out"));
+  assert!(engine.pending.is_none());
+  assert!(engine.connectors[&1].transaction.is_none());
+}
+
 #[tokio::test]
 async fn dropping_simulator_cancels_heartbeat_task() {
   let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();

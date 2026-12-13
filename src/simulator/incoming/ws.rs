@@ -4,12 +4,13 @@ use futures_util::SinkExt;
 
 use crate::ocpp::OcppMessageTypeId;
 use crate::simulator::events::{Direction, EventKind};
+use crate::simulator::observation::pending_request;
 
 use super::super::{
   BootRegistrationStatus, Engine, LogLevel, MAX_INBOUND_MESSAGE_IDS, Message,
-  OcppErrorCode, OcppFrame, OcppVersion, Result, Value, WsMessageSink, anyhow,
-  build_call_error, json, parse_frame, sanitized_trace_details,
-  sanitized_trace_frame, sanitized_trace_payload,
+  OcppErrorCode, OcppFrame, OcppVersion, PendingContext, Result, Value,
+  WsMessageSink, anyhow, build_call_error, json, parse_frame,
+  sanitized_trace_details, sanitized_trace_frame, sanitized_trace_payload,
 };
 use super::request::CompositeScheduleRequestV1_6;
 
@@ -292,19 +293,14 @@ impl Engine {
       LogLevel::Warn,
       format!("Response schema validation failed for {action}: {error}"),
     );
-    // The response has already arrived. A failed correction write cannot
-    // change the observed receipt or boot registration outcome.
-    let pending = self.pending.as_ref().expect("validated a pending response");
-    let report_before_reply = pending.has_observable_outcome();
     let send_correction =
       self.config.strict && self.config.protocol == OcppVersion::V2_1;
     if send_correction && let Some(observer) = &mut self.observations {
-      observer.reply_to =
-        Some(super::super::observation::pending_request(pending));
+      observer.reply_to = self.pending.as_ref().map(pending_request);
     }
-    if report_before_reply {
-      self.reject_call_result(message_id);
-    }
+    // The response has already arrived. Apply its failure even if writing
+    // the correction times out or the connection closes.
+    self.reject_call_result(message_id);
     if send_correction {
       self
         .send_call_result_error(
@@ -315,9 +311,6 @@ impl Engine {
           json!({}),
         )
         .await?;
-    }
-    if !report_before_reply {
-      self.reject_call_result(message_id);
     }
     Ok(())
   }
@@ -546,8 +539,22 @@ impl Engine {
     payload: &Value,
   ) -> Option<(String, String)> {
     let pending = self.pending.as_ref()?;
+    if pending.message_id != message_id {
+      return None;
+    }
+    // The response schema cannot express a requirement that depends on
+    // whether this particular transaction event carried an idToken.
+    if matches!(pending.call.context, PendingContext::TxEvent { .. })
+      && pending.call.payload.get("idToken").is_some()
+      && !payload["idTokenInfo"]["status"].is_string()
+    {
+      return Some((
+        pending.call.action.clone(),
+        "A TransactionEvent with idToken requires idTokenInfo.status.".into(),
+      ));
+    }
     let observable = pending.has_observable_outcome();
-    if pending.message_id != message_id || !(self.config.strict || observable) {
+    if !self.config.strict && !observable {
       return None;
     }
     let action = pending.call.action.clone();
