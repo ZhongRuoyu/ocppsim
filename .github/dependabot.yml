@@ -7,7 +7,7 @@ updates:
       - dependency-type: all
     schedule:
       interval: weekly
-      day: "saturday"
+      day: saturday
       time: "00:00"
     cooldown:
       default-days: 7
@@ -21,7 +21,7 @@ updates:
       - dependency-type: all
     schedule:
       interval: weekly
-      day: "saturday"
+      day: saturday
       time: "00:00"
     cooldown:
       default-days: 7
@@ -35,7 +35,7 @@ updates:
       - dependency-type: all
     schedule:
       interval: weekly
-      day: "saturday"
+      day: saturday
       time: "00:00"
     cooldown:
       default-days: 7
