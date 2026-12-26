@@ -1,3 +1,5 @@
+//! Dispatches OCPP 2.x actions and writes their replies.
+
 use super::super::payloads::{
   ListVersion_V2_X_Response, RequestStartTransactionResponse, to_value,
 };
@@ -36,6 +38,7 @@ impl Engine {
       .await
   }
 
+  /// Handles station queries, certificates, and remote transactions.
   async fn handle_parsed_incoming_call_v2_x_primary(
     &mut self,
     write: &mut impl WsMessageSink,
@@ -128,6 +131,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Dispatches remaining 2.x actions, including writes and scheduling.
   async fn handle_parsed_incoming_call_v2_x_secondary(
     &mut self,
     write: &mut impl WsMessageSink,
@@ -214,6 +218,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Starts a session or binds the remote request to an existing transaction.
   async fn handle_request_start_transaction_call_v2_x(
     &mut self,
     write: &mut impl WsMessageSink,
@@ -360,6 +365,7 @@ impl Engine {
     )
   }
 
+  /// Requests a stop using the station-generated transaction ID.
   async fn handle_request_stop_transaction_call_v2_x(
     &mut self,
     write: &mut impl WsMessageSink,
@@ -393,6 +399,7 @@ impl Engine {
     self.send_status_response(write, message_id, status).await
   }
 
+  /// Processes a trigger in the active 2.x dialect and replies with its status.
   async fn handle_trigger_message_call_v2_x(
     &mut self,
     write: &mut impl WsMessageSink,
@@ -425,6 +432,7 @@ impl Engine {
     }
   }
 
+  /// Distinguishes unsupported actions in this dialect from unknown names.
   async fn handle_unknown_incoming_action_v2_x(
     &mut self,
     write: &mut impl WsMessageSink,

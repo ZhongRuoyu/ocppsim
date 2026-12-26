@@ -7,25 +7,40 @@ use crate::terminal::app::{
   TerminalApp, next_char_boundary, previous_char_boundary,
 };
 
+/// Maximum number of candidates displayed at once.
 pub(in crate::terminal::app) const MAX_COMPLETION_ROWS: usize = 8;
+/// Rows reserved for the prompt, spacers, and taskbar before reflow.
 pub(in crate::terminal::app) const PROMPT_BLOCK_LINES: u16 = 4;
+/// Columns occupied by the prompt marker before the input.
 const PROMPT_PREFIX_WIDTH: usize = 2;
+/// Hint shown while the command line is empty.
 const PROMPT_PLACEHOLDER: &str = "Command";
 
+/// Prompt contents and column counts prepared for one terminal width.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct PromptView {
+  /// Visible input, empty-line hint, or confirmation text.
   pub(super) input: String,
+  /// Presentation mode used to style the input row.
   pub(super) input_kind: InputKind,
+  /// Display columns occupied by the marker and visible text.
   pub(super) input_width: usize,
+  /// Zero-based terminal column for the insertion point.
   pub(super) cursor_column: usize,
+  /// Connection summary clipped to the available columns.
   pub(super) taskbar: String,
+  /// Display columns occupied by the clipped summary.
   pub(super) taskbar_width: usize,
 }
 
+/// Source of the text currently displayed after the prompt marker.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum InputKind {
+  /// Editable command text.
   Normal,
+  /// Hint displayed for an empty command.
   Placeholder,
+  /// Exit question temporarily replacing the command.
   Confirmation,
 }
 
@@ -72,16 +87,23 @@ impl PromptView {
   }
 }
 
+/// Visible window of completion candidates prepared for painting.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct CompletionMenu {
+  /// Side of the input on which to draw the menu.
   pub(super) placement: CompletionPlacement,
+  /// Clipped candidate labels in display order.
   pub(super) rows: Vec<MenuRow>,
+  /// Selected index relative to the visible rows.
   pub(super) selected: usize,
 }
 
+/// Display-ready label and geometry for one completion.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct MenuRow {
+  /// Indented candidate label with control characters removed.
   pub(super) text: String,
+  /// Number of terminal columns occupied by the label.
   pub(super) width: usize,
 }
 
@@ -122,15 +144,21 @@ impl CompletionMenu {
   }
 }
 
+/// Location of the completion list relative to the input line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CompletionPlacement {
+  /// Cover recent log output above the prompt.
   Above,
+  /// Cover the taskbar area below the prompt.
   Below,
 }
 
+/// Physical rows to erase after accounting for terminal reflow.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct ClearLayout {
+  /// Distance from the cursor to the first row to clear.
   pub(super) lines_above_cursor: usize,
+  /// Total height of the region to erase.
   pub(super) block_lines: usize,
 }
 
@@ -155,11 +183,15 @@ pub(super) fn rows_at_width(
   height
 }
 
+/// Portion of a long command that fits around the insertion point.
 struct VisibleInputView<'a> {
+  /// Slice of the original input bounded by character boundaries.
   text: &'a str,
+  /// Display columns between the visible start and the cursor.
   cursor_width: usize,
 }
 
+/// Clips the input to the available columns while keeping the cursor visible.
 fn visible_input_view(
   input: &str,
   cursor: usize,

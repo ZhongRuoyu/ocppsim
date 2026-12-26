@@ -48,6 +48,19 @@ use commands::{
 /// Returns an error if configuration, runtime setup, terminal I/O, or
 /// opening the optional log file fails.
 /// Writing shell completion output can also return an I/O error.
+///
+/// # Examples
+///
+/// Start the terminal from a binary with Tokio's `macros` and
+/// `rt-multi-thread` features enabled.
+///
+/// ```no_run
+/// #[tokio::main]
+/// async fn main() -> Result<(), Box<dyn std::error::Error>> {
+///   ocppsim::terminal::run().await?;
+///   Ok(())
+/// }
+/// ```
 pub async fn run() -> Result<()> {
   install_panic_hook();
   args::complete_from_env();
@@ -185,6 +198,7 @@ fn log_profile_source(app: &mut TerminalApp, resolved: &ResolvedCliArgs) {
   app.push_info(format!("Loaded profile `{profile}` from {path}"));
 }
 
+/// Substitutes a dash for missing or empty display text.
 fn display_optional(value: Option<&str>) -> &str {
   value.filter(|item| !item.is_empty()).unwrap_or("-")
 }
@@ -298,6 +312,7 @@ fn handle_user_command(
   false
 }
 
+/// Requests a disconnect and signals exit only if the simulator is unavailable.
 fn submit_disconnect(handle: &SimulatorHandle, app: &mut TerminalApp) -> bool {
   match handle.disconnect_for_diagnostics() {
     Ok(()) => false,
@@ -312,6 +327,7 @@ fn submit_disconnect(handle: &SimulatorHandle, app: &mut TerminalApp) -> bool {
   }
 }
 
+/// Resolves a new target or returns `None` to reuse the current configuration.
 fn resolve_connect_target(
   target: ConnectTarget,
   cli_args: &CliArgs,

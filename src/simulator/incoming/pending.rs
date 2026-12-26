@@ -1,3 +1,5 @@
+//! Correlates inbound results and errors with the outstanding call.
+
 use crate::{ErrorKind, OperationError, OperationOutcome};
 
 use super::super::{

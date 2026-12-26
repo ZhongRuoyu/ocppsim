@@ -11,6 +11,7 @@ use ocppsim::{
 use tokio::net::TcpListener;
 use tokio::time::timeout;
 
+/// Maximum wait for a simulator operation, observation, or connection attempt.
 const DEADLINE: Duration = Duration::from_secs(3);
 
 #[test]

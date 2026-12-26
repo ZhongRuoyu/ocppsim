@@ -12,16 +12,24 @@ use super::render::layout::{
 };
 use crate::simulator::LogLevel;
 
+/// Log entries and rendered rows retained to restore a covered prompt area.
 pub(super) struct LogTail {
+  /// Complete entries retained for rewrapping after a resize.
   entries: VecDeque<LogEntry>,
+  /// Rendered rows still visible above the prompt.
   rows: VecDeque<LogRow>,
+  /// Terminal width and height used for the current wrapping.
   size: (u16, u16),
 }
 
+/// One physical terminal row within a logical log line.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct LogRow {
+  /// Printable text with foreground color escape sequences.
   pub(super) text: String,
+  /// Whether this line continues on the next physical row.
   pub(super) wrapped: bool,
+  /// Display columns occupied by the row, excluding escape sequences.
   pub(super) width: usize,
 }
 
@@ -84,6 +92,7 @@ impl LogTail {
     self.rows.iter().skip(start).cloned().collect()
   }
 
+  /// Discards rows that no longer fit above the prompt block.
   fn trim_rows(&mut self) {
     let capacity = usize::from(self.size.1.saturating_sub(PROMPT_BLOCK_LINES));
     self.rows.drain(..self.rows.len().saturating_sub(capacity));
@@ -121,6 +130,7 @@ fn render_log(entry: &LogEntry, width: usize) -> Vec<LogRow> {
   rows
 }
 
+/// Chooses a foreground color by severity or wire direction.
 fn log_level_color(level: LogLevel) -> Color {
   match level {
     LogLevel::Info => Color::White,

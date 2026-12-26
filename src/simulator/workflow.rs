@@ -1,3 +1,5 @@
+//! Coordinates local state changes with outbound calls and their outcomes.
+
 mod call_result;
 mod configuration;
 mod enqueue;

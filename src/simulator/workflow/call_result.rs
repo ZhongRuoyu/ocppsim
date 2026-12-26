@@ -1,3 +1,5 @@
+//! Applies CSMS responses to registration, authorization, and transactions.
+
 use tokio::time::Instant;
 
 use crate::ocpp::validate_heartbeat_interval;
@@ -97,6 +99,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Applies the boot decision and schedules post-boot traffic or a retry.
   fn apply_boot_call_result(&mut self, payload: &Value) -> Result<()> {
     let status = payload
       .get("status")
@@ -154,6 +157,7 @@ impl Engine {
     self.boot_retry_after = Instant::now().checked_add(retry_interval);
   }
 
+  /// Reports the CSMS clock returned by a heartbeat.
   fn log_heartbeat_call_result(&mut self, payload: &Value) {
     let time = payload
       .get("currentTime")
@@ -162,6 +166,7 @@ impl Engine {
     self.log(LogLevel::Info, format!("Heartbeat response time={time}"));
   }
 
+  /// Reports the vendor decision without logging private reply data.
   fn log_data_transfer_call_result(&mut self, payload: &Value) {
     let status = payload
       .get("status")
@@ -170,6 +175,7 @@ impl Engine {
     self.log(LogLevel::Info, format!("DataTransfer status={status}"));
   }
 
+  /// Reports the CSMS decision on a certificate signing request.
   fn log_sign_certificate_call_result(&mut self, payload: &Value) {
     let status = payload
       .get("status")
@@ -178,10 +184,12 @@ impl Engine {
     self.log(LogLevel::Info, format!("SignCertificate status={status}"));
   }
 
+  /// Logs a successful exchange with no additional response fields.
   fn log_acknowledged(&mut self, action: &str) {
     self.log(LogLevel::Info, format!("{action} acknowledged."));
   }
 
+  /// Reports the protocol-specific authorization status with the token masked.
   fn log_authorize_call_result(&mut self, _id_token: &str, payload: &Value) {
     let status = authorize_status(self.config.protocol, payload);
     self.log(
@@ -190,6 +198,7 @@ impl Engine {
     );
   }
 
+  /// Starts an authorized remote session and applies its charging profile.
   fn apply_remote_start_authorize_call_result(
     &mut self,
     connector: u16,
@@ -247,6 +256,7 @@ impl Engine {
     }
   }
 
+  /// Reports which connector's status the CSMS acknowledged.
   fn log_status_notification_call_result(&mut self, connector: u16) {
     self.log(
       LogLevel::Info,
@@ -254,6 +264,7 @@ impl Engine {
     );
   }
 
+  /// Binds a 1.6 start to its CSMS ID and handles rejected authorization.
   fn apply_start_transaction_call_result(
     &mut self,
     connector: u16,
@@ -290,6 +301,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Marks the session deauthorized and reuses a queued stop when possible.
   fn enqueue_deauthorized_stop_v1_6(
     &mut self,
     connector: u16,
@@ -336,6 +348,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Finalizes a 1.6 stop and queues the resulting connector status.
   fn apply_stop_transaction_call_result(
     &mut self,
     connector: u16,
@@ -353,6 +366,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Reports which connector's samples the CSMS acknowledged.
   fn log_meter_values_call_result(&mut self, connector: u16) {
     self.log(
       LogLevel::Info,
@@ -360,6 +374,7 @@ impl Engine {
     );
   }
 
+  /// Applies token decisions and finalizes OCPP 2.x transaction transitions.
   fn apply_transaction_event_call_result(
     &mut self,
     connector: u16,
@@ -395,6 +410,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Returns whether a rejected token required a transaction end.
   fn apply_transaction_event_authorization_status(
     &mut self,
     connector: u16,
@@ -425,6 +441,7 @@ impl Engine {
     Ok(true)
   }
 
+  /// Records acceptance for a matching session unless already deauthorized.
   fn mark_transaction_authorized(&mut self, connector: u16, local_tx_id: u64) {
     // A response to an older queued event cannot revive a deauthorized session.
     let Some(transaction) = self
@@ -440,6 +457,7 @@ impl Engine {
     transaction.authorization_accepted = true;
   }
 
+  /// Suspends the rejected session and queues or revises its final event.
   fn enqueue_deauthorized_transaction_end(
     &mut self,
     connector: u16,
@@ -514,6 +532,7 @@ impl Engine {
   }
 }
 
+/// Reads `idTagInfo.status`, treating missing or unfamiliar values as unknown.
 fn parse_v1_6_id_tag_status(payload: &Value) -> ResponseStatus {
   payload
     .get("idTagInfo")
@@ -524,6 +543,7 @@ fn parse_v1_6_id_tag_status(payload: &Value) -> ResponseStatus {
     .unwrap_or(ResponseStatus::Unknown)
 }
 
+/// Reads the token status when an `idTokenInfo` object is present.
 fn parse_v2_x_id_token_status(payload: &Value) -> Option<ResponseStatus> {
   let info = payload.get("idTokenInfo")?.as_object()?;
   Some(

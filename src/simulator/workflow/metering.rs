@@ -1,3 +1,5 @@
+//! Updates, displays, and reports connector meter readings.
+
 use crate::metering::{MeterReading, MeterUpdate};
 use crate::ocpp::Measurand;
 
@@ -70,6 +72,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Displays a connector reading with its unit or marks it as unset.
   #[cfg(any(feature = "terminal", test))]
   fn log_meter_reading(
     &self,
@@ -203,6 +206,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Rejects quantities outside the active protocol's meter vocabulary.
   fn ensure_measurand_supported(&self, measurand: Measurand) -> Result<()> {
     if !measurand.is_supported(self.config.protocol) {
       return Err(

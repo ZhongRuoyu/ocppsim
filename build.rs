@@ -1,9 +1,13 @@
+//! Records the build information for the optional terminal binary.
+
+/// Tracks changes to this script and emits version data for terminal builds.
 fn main() {
   println!("cargo:rerun-if-changed=build.rs");
   #[cfg(feature = "terminal")]
   terminal::emit_version();
 }
 
+/// Collects the revision, build date, and target for `--version`.
 #[cfg(feature = "terminal")]
 mod terminal {
   use std::process::Command;
@@ -11,6 +15,7 @@ mod terminal {
 
   use chrono::{TimeZone, Utc};
 
+  /// Exports version fields and tells Cargo when to refresh them.
   pub(super) fn emit_version() {
     println!("cargo:rerun-if-changed=.git/HEAD");
     println!("cargo:rerun-if-changed=.git/refs/heads");
@@ -24,6 +29,7 @@ mod terminal {
     println!("cargo:rustc-env=OCPPSIM_TARGET={target}");
   }
 
+  /// Returns the current Git revision or `unknown` outside a checkout.
   fn git_hash() -> String {
     Command::new("git")
       .args(["rev-parse", "HEAD"])
@@ -34,6 +40,7 @@ mod terminal {
       .map_or_else(|| "unknown".to_owned(), |s| s.trim().to_owned())
   }
 
+  /// Formats the UTC build date, honoring `SOURCE_DATE_EPOCH`.
   fn build_date() -> String {
     let secs = if let Ok(epoch) = std::env::var("SOURCE_DATE_EPOCH") {
       epoch.trim().parse().unwrap_or(0)
@@ -51,6 +58,7 @@ mod terminal {
       )
   }
 
+  /// Reads the target triple provided by Cargo.
   fn target() -> String {
     std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_owned())
   }

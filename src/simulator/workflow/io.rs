@@ -1,3 +1,5 @@
+//! Schedules heartbeats, writes WebSocket messages, and emits diagnostics.
+
 use super::super::{
   Diagnostic, DisconnectRequested, Duration, Engine, EngineMessage,
   HeartbeatTask, LogLevel, Message, MissedTickBehavior, OcppErrorCode, Result,

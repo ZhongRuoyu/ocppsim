@@ -1,3 +1,5 @@
+//! Resolves OCPP configuration keys and their native aliases.
+
 use std::collections::BTreeMap;
 
 use anyhow::{Result, anyhow, bail};
@@ -7,21 +9,33 @@ use super::{
 };
 use crate::ocpp::{ConfigurationKey, validate_heartbeat_interval};
 
+/// Merged OCPP settings and their typed simulator equivalents.
 pub(super) struct ConfiguredValues {
+  /// Canonical keys whose winning values came from OCPP settings.
   pub values: BTreeMap<ConfigurationKey, String>,
+  /// Conflicts between native options and OCPP keys in the same scope.
   pub warnings: Vec<String>,
+  /// Physical connector count after checking the supported range.
   pub connectors: Option<u16>,
+  /// Periodic heartbeat interval in seconds, if enabled.
   pub heartbeat_seconds: Option<u64>,
+  /// Selected security profile, with zero mapped to `None`.
   pub security_profile: Option<u8>,
+  /// Password supplied directly or through `AuthorizationKey`.
   pub basic_auth_password: Option<String>,
 }
 
+/// A candidate setting with its origin retained for diagnostics.
 struct ValueSource {
+  /// Text used for comparison and subsequent parsing.
   value: String,
+  /// Option or OCPP key name to report in errors.
   name: String,
+  /// Whether the setting came from an OCPP key.
   ocpp: bool,
 }
 
+/// Merges global, profile, and explicit settings in increasing priority.
 pub(super) fn resolve(
   global: &ConfigFile,
   profile: &ProfileConfig,
@@ -114,6 +128,7 @@ pub(super) fn resolve(
   })
 }
 
+/// Canonicalizes aliases within one scope and rejects conflicting values.
 fn scope_values(
   configs: &BTreeMap<String, toml::Value>,
   native: &ConfigOverrides,
@@ -154,6 +169,7 @@ fn scope_values(
   Ok(values)
 }
 
+/// Applies native options and warns about conflicts in a file scope.
 fn apply_native(
   values: &mut BTreeMap<ConfigurationKey, ValueSource>,
   native: &ConfigOverrides,
@@ -204,6 +220,7 @@ fn apply_native(
   }
 }
 
+/// Parses a present integer using its source name in error messages.
 fn number<T: std::str::FromStr>(
   values: &BTreeMap<ConfigurationKey, ValueSource>,
   key: ConfigurationKey,
@@ -219,6 +236,8 @@ fn number<T: std::str::FromStr>(
     .transpose()
 }
 
+/// Checks for an exact text match, also accepting equal integer values for
+/// `HeartbeatInterval`, `SecurityProfile`, and `NumberOfConnectors`.
 fn equivalent(key: ConfigurationKey, first: &str, second: &str) -> bool {
   if first == second {
     return true;

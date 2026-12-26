@@ -1,3 +1,5 @@
+//! Parses interactive commands and supplies help and usage text.
+
 use std::ops::RangeBounds;
 
 use serde_json::Number;
@@ -13,106 +15,187 @@ mod catalog;
 
 pub(crate) use catalog::CommandName;
 
+/// Syntax for requesting the current simulator snapshot.
 const USAGE_STATUS: &str = "Usage: status";
+/// Accepted forms for listing, reading, and writing configuration.
 const USAGE_CONFIG: &str =
   "Usage: config list | config get <key> | config set <key> <value>";
+/// Syntax for reusing the target or specifying a profile or URL and ID.
 const USAGE_CONNECT: &str = "Usage: connect [<profile> | <ws-url> <cp-id>]";
+/// Usage shown when a disconnect includes extra arguments.
 const USAGE_DISCONNECT: &str = "Usage: disconnect";
+/// Usage for an explicit boot registration request.
 const USAGE_BOOT: &str = "Usage: boot";
+/// Required credential argument for an authorization request.
 const USAGE_AUTHORIZE: &str = "Usage: authorize <idToken>";
+/// Arguments for a vendor transfer with optional message name and data.
 const USAGE_DATA_TRANSFER: &str =
   "Usage: data-transfer <vendorId> [messageId] [data...]";
+/// Connector and credential required to start charging.
 const USAGE_START: &str = "Usage: start <connector> <idToken>";
+/// Connector and optional reason accepted when ending a session.
 const USAGE_STOP: &str = "Usage: stop <connector> [reason]";
+/// Arguments for changing a connector's local status.
 const USAGE_CONNECTOR_STATUS: &str =
   "Usage: connector-status <connector> <status>";
+/// Read, set, and adjustment forms for the energy register in watt-hours.
 const USAGE_METER: &str = "Usage: meter [<connector> [<wh>|+=<wh>|-=<wh>]]";
+/// Syntax for reporting energy with an optional update in watt-hours.
 const USAGE_SEND_METER: &str =
   "Usage: send-meter <connector> [<wh>|+=<wh>|-=<wh>]";
+/// Read, set, and adjustment forms for the battery percentage.
 const USAGE_SOC: &str =
   "Usage: soc [<connector> [<percent>|+=<percent>|-=<percent>]]";
+/// Syntax for reporting state of charge with an optional percentage update.
 const USAGE_SEND_SOC: &str =
   "Usage: send-soc <connector> [<percent>|+=<percent>|-=<percent>]";
+/// Query and update forms for named meter readings.
 const USAGE_MEASURAND: &str =
   "Usage: measurand [<connector> [<measurand> [<value>]]]";
+/// Syntax for reporting a named quantity with an optional update.
 const USAGE_SEND_MEASURAND: &str =
   "Usage: send-measurand <connector> <measurand> [<value>]";
+/// Required interval for enabling periodic heartbeats.
 const USAGE_HEARTBEAT_START: &str = "Usage: heartbeat start <seconds>";
+/// One-shot and periodic heartbeat command forms.
 const USAGE_HEARTBEAT_ALL: &str =
   "Usage: heartbeat | heartbeat start <seconds> | heartbeat stop";
+/// Usage shown when the screen clear command has extra arguments.
 const USAGE_CLEAR: &str = "Usage: clear";
+/// Usage for listing support for the active OCPP version.
 const USAGE_STANDARDS: &str = "Usage: standards";
+/// Usage for displaying the interactive command reference.
 const USAGE_HELP: &str = "Usage: help";
+/// Usage for leaving the interactive session.
 const USAGE_EXIT: &str = "Usage: exit";
 
+/// Parsed terminal input before local handling or submission to the engine.
 #[derive(Debug, Clone)]
 pub enum UserCommand {
+  /// Publish a full diagnostic snapshot.
   Status,
+  /// Display one or all local configuration entries.
   GetConfiguration {
+    /// Key name, or `None` to include every entry.
     key: Option<String>,
   },
+  /// Change a locally writable configuration entry.
   SetConfiguration {
+    /// OCPP key name to resolve in the engine.
     key: String,
+    /// Text to validate for the selected key.
     value: String,
   },
+  /// Connect to the current target or resolve new connection settings.
   Connect {
+    /// Source of the connection settings.
     target: ConnectTarget,
   },
+  /// Close the session or cancel a pending connection.
   Disconnect,
+  /// Request boot registration with the current identity.
   Boot,
+  /// Submit a credential for authorization.
   Authorize {
+    /// ID token supplied at the prompt.
     id_token: String,
   },
+  /// Send a vendor-defined text message.
   DataTransfer {
+    /// Vendor namespace for the exchange.
     vendor_id: String,
+    /// Optional message name within the vendor namespace.
     message_id: Option<String>,
+    /// Remaining words joined as a text payload.
     data: Option<String>,
   },
+  /// Start a session locally or through the connected CSMS.
   Start {
+    /// Physical connector on which to start.
     connector: u16,
+    /// Credential for the new session.
     id_token: String,
   },
+  /// End the active session on a connector.
   Stop {
+    /// Connector whose session should end.
     connector: u16,
+    /// Optional reason text to translate into an OCPP stop reason.
     reason: Option<String>,
   },
+  /// Display stored readings with optional filters.
   GetMeasurands {
+    /// Limit output to this connector when supplied.
     connector: Option<u16>,
+    /// Limit output to this quantity when supplied.
     measurand: Option<Measurand>,
   },
+  /// Display one quantity across the selected connectors.
   GetMeterValue {
+    /// Connector to inspect, or `None` for all connectors.
     connector: Option<u16>,
+    /// Quantity to read from each meter.
     measurand: Measurand,
   },
+  /// Change a stored sample without sending it.
   UpdateMeterValue {
+    /// Connector whose meter to update.
     connector: u16,
+    /// Replacement sample or adjustment to the current value.
     update: MeterUpdate,
   },
+  /// Report a reading, optionally changing it first.
   SendMeterValue {
+    /// Connector supplying the reading.
     connector: u16,
+    /// Quantity to include in the outgoing report.
     measurand: Measurand,
+    /// Local change to apply before capturing the sample.
     update: Option<MeterUpdate>,
   },
+  /// Request a single heartbeat exchange.
   Heartbeat,
+  /// Enable or replace the periodic heartbeat timer.
   HeartbeatStart {
+    /// Interval between ticks in seconds.
     seconds: u64,
   },
+  /// Cancel the periodic heartbeat timer.
   HeartbeatStop,
+  /// Change local connector state and report it when connected and registered.
   SetConnectorStatus {
+    /// Physical connector to change.
     connector: u16,
+    /// Status name parsed when the command reaches the engine.
     status: String,
   },
+  /// Clear the terminal log display.
   Clear,
+  /// Show the active protocol, frame types, and supported action count.
   Standards,
+  /// Print the interactive command reference.
   Help,
+  /// Request exit, subject to confirmation for outstanding work.
   Exit,
 }
 
+/// Connection source selected by the interactive `connect` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectTarget {
+  /// Reuse the engine's current settings.
   Current,
-  Profile { name: String },
-  Direct { ws_url: String, cp_id: String },
+  /// Load a named charge point from the configuration file.
+  Profile {
+    /// Profile name as entered at the prompt.
+    name: String,
+  },
+  /// Specify the connection target on the command line.
+  Direct {
+    /// WebSocket URL of the CSMS.
+    ws_url: String,
+    /// Charge point identity for this connection.
+    cp_id: String,
+  },
 }
 
 /// Parses one user-entered command line into a typed command variant.
@@ -213,6 +296,7 @@ pub fn redact_sensitive_command(input: &str) -> String {
   }
 }
 
+/// Selects the current, named, or explicit target by argument count.
 fn parse_connect_command(parts: &[&str]) -> Result<UserCommand, String> {
   match parts.len() {
     1 => Ok(UserCommand::Connect {
@@ -233,6 +317,7 @@ fn parse_connect_command(parts: &[&str]) -> Result<UserCommand, String> {
   }
 }
 
+/// Parses a single-line configuration command, preserving quoted whitespace.
 fn parse_config_command(
   input: &str,
   parts: &[&str],
@@ -263,6 +348,7 @@ fn parse_config_command(
   }
 }
 
+/// Decodes one bare or JSON-quoted value without echoing secrets in errors.
 fn parse_configuration_argument(
   key: &str,
   value: &str,
@@ -298,6 +384,7 @@ fn parse_configuration_argument(
   })
 }
 
+/// Rejects trailing arguments for a standalone command.
 fn parse_zero_arg_command(
   parts: &[&str],
   usage: &str,
@@ -307,6 +394,7 @@ fn parse_zero_arg_command(
   Ok(command)
 }
 
+/// Requires exactly one credential for authorization.
 fn parse_authorize_command(parts: &[&str]) -> Result<UserCommand, String> {
   ensure_exact(parts, 2, USAGE_AUTHORIZE)?;
   let id_token = parse_required(parts.get(1), USAGE_AUTHORIZE)?;
@@ -315,6 +403,7 @@ fn parse_authorize_command(parts: &[&str]) -> Result<UserCommand, String> {
   })
 }
 
+/// Reads the vendor and optional message name, joining remaining words as data.
 fn parse_data_transfer_command(parts: &[&str]) -> Result<UserCommand, String> {
   ensure_range(parts, 2.., USAGE_DATA_TRANSFER)?;
   let vendor_id = parse_required(parts.get(1), USAGE_DATA_TRANSFER)?;
@@ -331,6 +420,7 @@ fn parse_data_transfer_command(parts: &[&str]) -> Result<UserCommand, String> {
   })
 }
 
+/// Parses a connector number followed by the transaction credential.
 fn parse_start_command(parts: &[&str]) -> Result<UserCommand, String> {
   ensure_exact(parts, 3, USAGE_START)?;
   let connector = parse_u16(parts.get(1), USAGE_START)?;
@@ -341,6 +431,7 @@ fn parse_start_command(parts: &[&str]) -> Result<UserCommand, String> {
   })
 }
 
+/// Reads the target connector and an optional stop reason.
 fn parse_stop_command(parts: &[&str]) -> Result<UserCommand, String> {
   ensure_range(parts, 2..=3, USAGE_STOP)?;
   let connector = parse_u16(parts.get(1), USAGE_STOP)?;
@@ -348,6 +439,7 @@ fn parse_stop_command(parts: &[&str]) -> Result<UserCommand, String> {
   Ok(UserCommand::Stop { connector, reason })
 }
 
+/// Pairs a numeric connector with a status name for engine validation.
 fn parse_connector_status_command(
   parts: &[&str],
 ) -> Result<UserCommand, String> {
@@ -360,6 +452,7 @@ fn parse_connector_status_command(
   })
 }
 
+/// Parses energy and state-of-charge queries, changes, and reports.
 fn parse_meter_command(
   parts: &[&str],
   command: CommandName,
@@ -463,6 +556,7 @@ fn parse_energy_adjustment(
   i64::try_from(delta).map_err(|_| usage.to_string())
 }
 
+/// Parses queries, updates, and reports for a named meter reading.
 fn parse_measurand_command(
   parts: &[&str],
   send: bool,
@@ -556,6 +650,7 @@ fn parse_measurement_number(raw: &str) -> Result<Number, String> {
   Number::from_f64(value).ok_or_else(invalid)
 }
 
+/// Parses one-shot and periodic heartbeats and checks the timer interval.
 fn parse_heartbeat_command(parts: &[&str]) -> Result<UserCommand, String> {
   if parts.len() == 1 {
     return Ok(UserCommand::Heartbeat);

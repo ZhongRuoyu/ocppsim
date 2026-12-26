@@ -1,3 +1,5 @@
+//! Decodes, validates, and routes incoming WebSocket frames.
+
 use std::collections::btree_map::Entry;
 
 use futures_util::SinkExt;
@@ -14,15 +16,21 @@ use super::super::{
 };
 use super::request::CompositeScheduleRequestV1_6;
 
+/// Non-error outcomes of looking up and validating a CALL payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IncomingRequestSchemaValidation {
+  /// The payload conforms to its request schema.
   Valid,
+  /// The active dialect has no bundled schema for this request.
   MissingSchema,
 }
 
+/// Non-error outcomes of looking up and validating a CALLRESULT payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IncomingResponseSchemaValidation {
+  /// The payload conforms to its response schema.
   Valid,
+  /// The active dialect has no bundled schema for this response.
   MissingSchema,
 }
 
@@ -94,6 +102,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Routes frames and applies registration and duplicate checks to requests.
   async fn handle_parsed_ws_frame(
     &mut self,
     frame: OcppFrame,
@@ -198,6 +207,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Logs the peer's error and applies it to the matching pending call.
   fn handle_call_error_frame(
     &mut self,
     message_id: &str,
@@ -218,6 +228,7 @@ impl Engine {
     self.handle_call_error(message_id, code, description)
   }
 
+  /// Records a new CALL ID or sends an occurrence violation for a duplicate.
   async fn accept_unique_inbound_call_id(
     &mut self,
     write: &mut impl WsMessageSink,
@@ -240,6 +251,7 @@ impl Engine {
     Ok(false)
   }
 
+  /// Records a new SEND ID and drops duplicates without replying.
   fn accept_unique_inbound_send_id(
     &mut self,
     message_id: &str,
@@ -252,6 +264,7 @@ impl Engine {
     Ok(false)
   }
 
+  /// Records a message ID for this session or fails at the tracking limit.
   fn record_inbound_message_id(&mut self, message_id: &str) -> Result<bool> {
     if self.incoming_message_ids.contains(message_id) {
       return Ok(false);
@@ -267,6 +280,7 @@ impl Engine {
     Ok(self.incoming_message_ids.insert(message_id.to_string()))
   }
 
+  /// Reports an ID reused within the current connection.
   fn log_duplicate_inbound_message_id(&mut self, message_id: &str) {
     self.log(
       LogLevel::Warn,
@@ -274,6 +288,7 @@ impl Engine {
     );
   }
 
+  /// Validates replies and sends corrections in strict OCPP 2.1 mode.
   async fn handle_call_result_frame(
     &mut self,
     write: &mut impl WsMessageSink,
@@ -315,6 +330,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Logs an OCPP 2.1 error about a previously sent result.
   fn handle_call_result_error_frame(
     &mut self,
     message_id: &str,
@@ -337,6 +353,7 @@ impl Engine {
     }
   }
 
+  /// Traces a one-way OCPP 2.1 message without sending a reply.
   fn handle_send_frame(
     &mut self,
     message_id: &str,
@@ -383,6 +400,8 @@ impl Engine {
     }
   }
 
+  /// Reports a malformed envelope with a protocol error and fallback message
+  /// ID.
   async fn handle_malformed_ws_frame(
     &mut self,
     write: &mut impl WsMessageSink,
@@ -457,6 +476,7 @@ impl Engine {
     }
   }
 
+  /// Handles invalid 1.6 schedule units before general schema validation.
   async fn handle_get_composite_schedule_unit_error(
     &mut self,
     write: &mut impl WsMessageSink,
@@ -533,6 +553,7 @@ impl Engine {
     Err(anyhow!(errors.join("; ")))
   }
 
+  /// Checks matching replies against the request and applicable schema.
   fn call_result_schema_error(
     &mut self,
     message_id: &str,
@@ -624,6 +645,7 @@ impl Engine {
   }
 }
 
+/// Builds the request validator lookup key for the active dialect.
 fn incoming_request_validator_cache_key(
   protocol: OcppVersion,
   action: &str,
@@ -631,10 +653,12 @@ fn incoming_request_validator_cache_key(
   incoming_validator_cache_key(protocol, action)
 }
 
+/// Combines subprotocol and action to isolate cached schemas by version.
 fn incoming_validator_cache_key(protocol: OcppVersion, action: &str) -> String {
   format!("{}:{action}", protocol.subprotocol())
 }
 
+/// Treats SEND and CALLRESULTERROR as unsupported before OCPP 2.1.
 fn frame_supported_for_protocol(
   protocol: OcppVersion,
   frame: OcppFrame,

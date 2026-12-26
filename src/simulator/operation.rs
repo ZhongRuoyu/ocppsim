@@ -18,7 +18,9 @@ use crate::ocpp::RejectionStatus;
 /// Follow-up exchanges can share an operation ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OperationId {
+  /// Simulator that accepted the submission.
   instance: InstanceId,
+  /// Submission number allocated within that instance.
   sequence: u64,
 }
 
@@ -101,7 +103,9 @@ pub enum Delivery {
 /// Identifiers on the operation's own outgoing request once its write begins.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RequestIds {
+  /// Wire ID assigned to the outgoing CALL.
   message_id: String,
+  /// Station-generated transaction ID for a 2.x transaction event.
   transaction_uid: Option<String>,
 }
 
@@ -112,15 +116,22 @@ struct RequestIds {
 /// writing from one whose remote effect is uncertain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationError {
+  /// Category used for programmatic error handling.
   kind: ErrorKind,
+  /// Evidence of how far the request progressed on the wire.
   delivery: Delivery,
+  /// Correlation data retained after a write begins.
   request_ids: Option<RequestIds>,
+  /// Whether the engine applied the command locally before failure.
   applied: bool,
+  /// Decision returned by the CSMS when it declined or deferred the request.
   rejection_status: Option<RejectionStatus>,
+  /// Diagnostic shown by the error's display implementation.
   message: String,
 }
 
 impl OperationError {
+  /// Builds a failure before attaching any recorded delivery evidence.
   pub(super) fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
     Self {
       kind,
@@ -132,6 +143,7 @@ impl OperationError {
     }
   }
 
+  /// Preserves the CSMS decision alongside the action that was rejected.
   pub(super) fn rejected(action: &str, status: RejectionStatus) -> Self {
     Self {
       rejection_status: Some(status),
@@ -251,10 +263,14 @@ pub struct OperationEvent {
   pub stage: OperationStage,
 }
 
+/// Terminal result shared by the receipt and progress events.
 type Completion = Result<OperationOutcome, OperationError>;
 
+/// Private result retained for repeated waits on a receipt.
 struct ReceiptResult {
+  /// Completion also visible to operation observers.
   outcome: Completion,
+  /// Vendor reply available only to the submitting caller.
   vendor_data: Option<Value>,
 }
 
@@ -282,11 +298,14 @@ impl fmt::Debug for ReceiptResult {
 #[derive(Debug)]
 #[must_use]
 pub struct Operation {
+  /// Identifier shared with progress events for this submission.
   id: OperationId,
+  /// Retains the completion so a canceled wait can be resumed.
   result: watch::Receiver<Option<ReceiptResult>>,
 }
 
 impl Operation {
+  /// Creates a receipt and its engine-side submission with a shared ID.
   pub(super) fn pair(
     sequence: u64,
     events: EventSink,
@@ -385,10 +404,12 @@ pub struct TransactionStart {
 #[derive(Debug)]
 #[must_use]
 pub struct StartTransactionOperation {
+  /// Underlying receipt carrying the transaction captured at start.
   operation: Operation,
 }
 
 impl StartTransactionOperation {
+  /// Wraps a submitted start with a transaction-specific wait result.
   pub(super) fn new(operation: Operation) -> Self {
     Self { operation }
   }
@@ -505,10 +526,12 @@ impl std::error::Error for DataTransferError {
 #[derive(Debug)]
 #[must_use]
 pub struct DataTransferOperation {
+  /// Underlying receipt retaining the private vendor response.
   operation: Operation,
 }
 
 impl DataTransferOperation {
+  /// Wraps a submitted transfer so its caller can recover vendor data.
   pub(super) fn new(operation: Operation) -> Self {
     Self { operation }
   }
@@ -560,13 +583,18 @@ impl DataTransferOperation {
 /// A command envelope has no observable effect until the engine receives it.
 #[derive(Debug)]
 pub(super) struct Submission {
+  /// Correlation ID allocated before the command enters the queue.
   id: OperationId,
+  /// Destination for progress events after the engine accepts the command.
   events: EventSink,
+  /// Delivers the result to the caller independently of event subscribers.
   sender: watch::Sender<Option<ReceiptResult>>,
+  /// Reserves submission capacity until completion or abandonment.
   permit: OwnedSemaphorePermit,
 }
 
 impl Submission {
+  /// Transfers the receipt to the engine and announces submission.
   pub(super) fn accept(self) -> PendingOperation {
     let pending = PendingOperation(Arc::new(Pending {
       id: self.id,
@@ -583,32 +611,44 @@ impl Submission {
   }
 }
 
+/// Shared handle to an accepted command awaiting completion.
 #[derive(Clone, Debug)]
 pub(crate) struct PendingOperation(Arc<Pending>);
 
+/// Completes an unfinished receipt as interrupted when its last owner drops.
 #[derive(Debug)]
 struct Pending {
+  /// Identifier shared by the receipt and all progress events.
   id: OperationId,
+  /// Weak publisher for this operation's progress.
   events: EventSink,
+  /// Serializes delivery updates and final completion.
   state: Mutex<State>,
 }
 
+/// Evidence accumulated while an accepted operation is outstanding.
 #[derive(Debug)]
 struct State {
+  /// Latest known stage of the request's transmission.
   delivery: Delivery,
+  /// Identifiers captured when the write began.
   request_ids: Option<RequestIds>,
+  /// Whether the local command took effect.
   applied: bool,
+  /// Result channel and capacity permit taken together on first completion.
   completion:
     Option<(watch::Sender<Option<ReceiptResult>>, OwnedSemaphorePermit)>,
 }
 
 impl Pending {
+  /// Publishes a progress event tagged with this operation's ID.
   fn emit(&self, stage: OperationStage) {
     self
       .events
       .emit(EventKind::Operation(OperationEvent { id: self.id, stage }));
   }
 
+  /// Resolves the receipt once, releasing capacity before waking observers.
   fn finish(&self, mut result: Completion, vendor_data: Option<&Value>) {
     let mut state = self.state.lock().expect("operation state poisoned");
     let Some((result_tx, permit)) = state.completion.take() else {
@@ -642,10 +682,12 @@ impl Drop for Pending {
 }
 
 impl PendingOperation {
+  /// Returns the submission ID for correlating follow-up calls.
   pub(crate) fn id(&self) -> OperationId {
     self.0.id
   }
 
+  /// Records local application before announcing the change.
   pub(crate) fn applied(&self) {
     self
       .0
@@ -656,12 +698,14 @@ impl PendingOperation {
     self.0.emit(OperationStage::Applied);
   }
 
+  /// Reports that the operation's OCPP call entered the outbound queue.
   pub(crate) fn queued(&self, action: &str) {
     self.0.emit(OperationStage::Queued {
       action: action.to_owned(),
     });
   }
 
+  /// Saves correlation IDs and marks delivery uncertain before writing.
   pub(super) fn begin_write(
     &self,
     message_id: &str,
@@ -675,6 +719,7 @@ impl PendingOperation {
     });
   }
 
+  /// Records receipt of a matching response, including an error response.
   pub(super) fn mark_responded(&self) {
     self
       .0
@@ -684,6 +729,7 @@ impl PendingOperation {
       .delivery = Delivery::Responded;
   }
 
+  /// Reports the wire ID and action after a successful write.
   pub(crate) fn sent(&self, action: &str, message_id: &str) {
     self.0.emit(OperationStage::Sent {
       action: action.to_owned(),
@@ -691,14 +737,18 @@ impl PendingOperation {
     });
   }
 
+  /// Resolves a command without waiting for an OCPP response.
+  /// For `connect`, this happens after the WebSocket handshake.
   pub(crate) fn complete_local(&self) {
     self.complete(OperationOutcome::Local);
   }
 
+  /// Resolves a successful operation without private reply data.
   pub(super) fn complete(&self, outcome: OperationOutcome) {
     self.0.finish(Ok(outcome), None);
   }
 
+  /// Completes a remote exchange, retaining vendor data even on rejection.
   pub(super) fn finish_response(
     &self,
     result: Completion,
@@ -707,6 +757,7 @@ impl PendingOperation {
     self.0.finish(result, vendor_data);
   }
 
+  /// Resolves a failure with the delivery evidence collected so far.
   pub(crate) fn fail(&self, kind: ErrorKind, message: impl Into<String>) {
     self.0.finish(Err(OperationError::new(kind, message)), None);
   }

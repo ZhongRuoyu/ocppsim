@@ -1,12 +1,21 @@
 //! Command identities, spellings, and presentation order.
 
-// Keep names and enum variants in one declaration, as with OCPP wire enums.
+/// Defines command variants, names, and aliases together in completion order.
+/// Require documentation here because Clippy skips generated private items.
 macro_rules! command_catalog {
-  ($($variant:ident => $name:literal [$($alias:literal),*]),+ $(,)?) => {
+  (
+    $(
+      $(#[doc = $doc:literal])+
+      $variant:ident => $name:literal [$($alias:literal),*]
+    ),+ $(,)?
+  ) => {
     /// A command name before its arguments are parsed.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum CommandName {
-      $($variant,)+
+      $(
+        $(#[doc = $doc])+
+        $variant,
+      )+
     }
 
     impl CommandName {
@@ -27,26 +36,47 @@ macro_rules! command_catalog {
 }
 
 command_catalog! {
+  /// Display the connection, pending work, and connector states.
   Status => "status" [],
+  /// List configuration entries, read a key, or set a writable value.
   Config => "config" [],
+  /// Connect using the current target, a profile, or a URL and identity.
   Connect => "connect" [],
+  /// Close the active session or cancel a connection attempt.
   Disconnect => "disconnect" [],
+  /// Request boot registration on the current connection.
   Boot => "boot" [],
+  /// Ask the CSMS to authorize an ID token.
   Authorize => "authorize" [],
+  /// Send a vendor request with an optional message ID and text payload.
   DataTransfer => "data-transfer" [],
+  /// Start a transaction on a connector using the supplied credential.
   Start => "start" [],
+  /// End a connector's transaction with an optional stop reason.
   Stop => "stop" [],
+  /// Read, set, or adjust imported energy in watt-hours.
   Meter => "meter" [],
+  /// Report imported energy after an optional local update.
   SendMeter => "send-meter" [],
+  /// Read, set, or adjust the vehicle's state of charge as a percentage.
   Soc => "soc" [],
+  /// Report the vehicle's state of charge after an optional local update.
   SendSoc => "send-soc" [],
+  /// List stored readings or read, set, or adjust a named quantity.
   Measurand => "measurand" [],
+  /// Report one named reading after an optional local update.
   SendMeasurand => "send-measurand" [],
+  /// Send one heartbeat or start or stop the periodic timer.
   Heartbeat => "heartbeat" [],
+  /// Change a connector's local status and report it when registered online.
   ConnectorStatus => "connector-status" [],
+  /// Clear the visible terminal while retaining simulator state.
   Clear => "clear" [],
+  /// Show the active OCPP version, frame types, and action count.
   Standards => "standards" [],
+  /// Display the interactive command reference.
   Help => "help" ["h", "?"],
+  /// Request exit with confirmation when work remains outstanding.
   Exit => "exit" ["quit"],
 }
 

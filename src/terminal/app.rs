@@ -1,3 +1,5 @@
+//! Manages inline rendering, input editing, and session state.
+
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions, create_dir_all};
@@ -36,11 +38,15 @@ use completion::{
 };
 use history::CommandHistory;
 
+/// Maximum number of log lines buffered between draws.
 const MAX_LOG_LINES: usize = 10_000;
+/// Prompt shown before abandoning outstanding simulator work.
 const EXIT_CONFIRMATION_PROMPT: &str =
   "Active CSMS state may remain unfinished. Confirm exit? [y/N]";
 
+/// Owns the inline renderer and restores console modes on drop.
 pub struct TerminalSession {
+  /// Buffered output and the last frame needed to erase the prompt.
   renderer: render::PromptRenderer<BufWriter<Stdout>>,
 }
 
@@ -130,16 +136,23 @@ pub fn restore_console() {
   );
 }
 
+/// One timestamped line awaiting display.
 #[derive(Debug, Clone)]
 struct LogEntry {
+  /// Local wall-clock time when the entry was recorded.
   timestamp: String,
+  /// Severity or traffic direction used for display.
   level: LogLevel,
+  /// Text of the log line without the time and level prefix.
   message: String,
 }
 
+/// Optional append-only destination for terminal diagnostics.
 #[derive(Debug)]
 struct FileLogSink {
+  /// Log file name used to report write failures.
   path: PathBuf,
+  /// Buffered file handle flushed after each line.
   writer: BufWriter<File>,
 }
 
@@ -178,19 +191,28 @@ impl FileLogSink {
   }
 }
 
+/// Outcome of processing input for the terminal event loop.
 pub enum InputAction {
+  /// Continue polling without dispatching a command.
   None,
+  /// Pass the entered line to the command parser.
   Submitted(String),
+  /// Ask the application to check whether it can exit.
   ExitRequested,
 }
 
+/// Exit decision tied to the work outstanding when the prompt appeared.
 #[derive(Debug, Clone)]
 struct ExitConfirmation {
+  /// Runtime state for which the user was asked to confirm.
   signature: SimulatorRuntimeState,
+  /// Whether the user explicitly accepted the exit prompt.
   confirmed: bool,
 }
 
+/// Editable prompt, diagnostic backlog, and simulator state for one session.
 pub struct TerminalApp {
+  /// Active dialect used for suggestions and standards information.
   protocol: OcppVersion,
   /// Profile name displayed in the inline taskbar, when profile mode is used.
   profile_name: Option<String>,
@@ -198,18 +220,31 @@ pub struct TerminalApp {
   ws_url: String,
   /// Latest simulator connection state displayed in the inline taskbar.
   connected: bool,
+  /// Lines waiting to be drawn in arrival order.
   pending_logs: VecDeque<LogEntry>,
+  /// Command line currently being edited.
   input: String,
+  /// Byte offset at a UTF-8 boundary within the input.
   cursor: usize,
+  /// Previously entered commands available for recall.
   history: CommandHistory,
+  /// Connector IDs from the latest snapshot used for completion.
   known_connectors: Vec<u16>,
+  /// Current key names and write permissions used for completion.
   configuration: Vec<ConfigurationSnapshot>,
+  /// Profile names available to the interactive `connect` command.
   profile_completions: Vec<String>,
+  /// Candidates and selection for the active completion cycle.
   completion: Option<CompletionState>,
+  /// Optional file receiving each line as it is recorded.
   log_sink: Option<FileLogSink>,
+  /// Whether the next draw should clear the visible terminal.
   screen_clear_requested: bool,
+  /// Whether a change requires preparing a new frame.
   view_dirty: bool,
+  /// Latest outstanding work used to guard exit.
   runtime_state: SimulatorRuntimeState,
+  /// Pending decision to leave while work remains.
   exit_confirmation: Option<ExitConfirmation>,
 }
 
@@ -344,6 +379,7 @@ impl TerminalApp {
     self.handle_plain_key_event(key)
   }
 
+  /// Consumes keys while an exit prompt is active and accepts an explicit yes.
   fn handle_exit_confirmation_key(
     &mut self,
     key: KeyEvent,
@@ -365,6 +401,7 @@ impl TerminalApp {
     }
   }
 
+  /// Handles editing, history, completion, and submission for ordinary keys.
   fn handle_plain_key_event(&mut self, key: KeyEvent) -> InputAction {
     match key.code {
       KeyCode::BackTab => {
@@ -455,6 +492,7 @@ impl TerminalApp {
     }
   }
 
+  /// Inserts a plain or shifted character and advances the UTF-8 byte offset.
   fn handle_char_key_event(
     &mut self,
     ch: char,
@@ -687,10 +725,12 @@ impl TerminalApp {
     self.view_dirty = true;
   }
 
+  /// Returns and clears the pending redraw flag.
   fn take_view_dirty(&mut self) -> bool {
     std::mem::take(&mut self.view_dirty)
   }
 
+  /// Returns the confirmation text that temporarily covers the editable line.
   fn prompt_shadow(&self) -> Option<&str> {
     self
       .exit_confirmation
@@ -698,6 +738,7 @@ impl TerminalApp {
       .map(|_| EXIT_CONFIRMATION_PROMPT)
   }
 
+  /// Updates the display and invalidates confirmation when work changes.
   fn apply_runtime_state(&mut self, state: SimulatorRuntimeState) {
     self.invalidate_view();
     if self
@@ -711,24 +752,29 @@ impl TerminalApp {
     self.runtime_state = state;
   }
 
+  /// Checks that the confirmed exit still describes the current work.
   fn exit_confirmation_confirmed_for_current_state(&self) -> bool {
     self.exit_confirmation.as_ref().is_some_and(|confirmation| {
       confirmation.confirmed && confirmation.signature == self.runtime_state
     })
   }
 
+  /// Borrows the editable line even when a confirmation covers it.
   fn input(&self) -> &str {
     &self.input
   }
 
+  /// Returns the insertion point as a byte offset into the input.
   fn cursor(&self) -> usize {
     self.cursor
   }
 
+  /// Transfers buffered lines to the renderer in display order.
   fn drain_pending_logs(&mut self) -> Vec<LogEntry> {
     self.pending_logs.drain(..).collect()
   }
 
+  /// Consumes a pending request to clear the terminal.
   fn take_screen_clear_requested(&mut self) -> bool {
     let requested = self.screen_clear_requested;
     self.screen_clear_requested = false;
@@ -859,6 +905,7 @@ fn display_taskbar_value(value: &str) -> &str {
   if value.is_empty() { "-" } else { value }
 }
 
+/// Shows the profile or URL alongside the current connection state.
 fn format_taskbar_line(
   profile_name: Option<&str>,
   ws_url: &str,
@@ -881,6 +928,7 @@ fn display_heartbeat(value: Option<u64>) -> String {
   value.map_or_else(|| "-".to_string(), |seconds| format!("{seconds}s"))
 }
 
+/// Checks for active transactions, a reconnect, or unfinished connected work.
 fn exit_requires_confirmation(state: &SimulatorRuntimeState) -> bool {
   state.active_transactions > 0
     || state.pending_reconnect
@@ -888,6 +936,7 @@ fn exit_requires_confirmation(state: &SimulatorRuntimeState) -> bool {
       && (state.queue_depth > 0 || state.pending_action.is_some()))
 }
 
+/// Accepts an unmodified or shifted `y` as explicit confirmation.
 fn is_exit_confirmation_yes(key: KeyEvent) -> bool {
   matches!(key.code, KeyCode::Char('y' | 'Y'))
     && (key.modifiers == KeyModifiers::NONE

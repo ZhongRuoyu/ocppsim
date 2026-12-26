@@ -1,3 +1,5 @@
+//! Routes recognized CSMS requests to the active protocol handler.
+
 use super::super::payloads::{StatusPayload, to_value};
 use super::super::{Engine, LogLevel, ResponseStatus, Result, WsMessageSink};
 

@@ -1,3 +1,5 @@
+//! Manages local sessions and their outstanding transaction requests.
+
 use super::super::payloads::{
   StartTransactionV1_6Request, StopTransactionV1_6Request, to_value,
 };
@@ -147,6 +149,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Checks the credential length against the active protocol's limit.
   fn validate_transaction_id_token(&self, id_token: &str) -> Result<()> {
     validate_outbound_id_token(self.config.protocol, id_token)
       .map_err(anyhow::Error::msg)
@@ -192,6 +195,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Completes the local stop and warns that the CSMS was not contacted.
   fn stop_transaction_offline(
     &mut self,
     connector: u16,
@@ -204,6 +208,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Captures a 1.6 stop even if the start has yet to supply its CSMS ID.
   fn stop_transaction_v1_6(
     &mut self,
     connector: u16,
@@ -268,6 +273,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Iterates over the in-flight request followed by queued calls.
   fn outstanding_calls(&self) -> impl Iterator<Item = &QueuedCall> {
     self
       .pending
@@ -276,6 +282,7 @@ impl Engine {
       .chain(self.queue.iter())
   }
 
+  /// Checks for a matching 1.6 start whose reply can supply a transaction ID.
   pub(in crate::simulator) fn has_pending_v1_6_start(
     &self,
     connector: u16,
@@ -344,6 +351,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Queues the final event and moves the connector to `Finishing`.
   fn stop_transaction_v2_x(
     &mut self,
     connector: u16,
@@ -389,6 +397,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Identifies the connector whose transaction stopped locally.
   fn log_transaction_stopped(&mut self, connector: u16) {
     self.log(
       LogLevel::Info,

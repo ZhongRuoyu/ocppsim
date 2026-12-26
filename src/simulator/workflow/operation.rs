@@ -12,12 +12,16 @@ use super::super::{
 
 /// Exists only during synchronous dispatch of a caller's command.
 pub(in crate::simulator) struct Dispatch {
+  /// Receipt associated with the command being processed.
   pub(super) operation: PendingOperation,
+  /// Whether dispatch has already changed local state.
   applied: bool,
+  /// Rejection recorded by a handler that reports a diagnostic and returns.
   failure: Option<OperationError>,
 }
 
 impl Engine {
+  /// Publishes local effects before reporting completion or queueing.
   pub(in crate::simulator) fn handle_operation(
     &mut self,
     command: Command,
@@ -116,6 +120,7 @@ impl Engine {
     }
   }
 
+  /// Finds the submission behind a command or a reply's follow-up calls.
   pub(in crate::simulator) fn operation_origin(&self) -> Option<OperationId> {
     self
       .dispatch

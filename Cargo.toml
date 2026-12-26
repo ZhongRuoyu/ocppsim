@@ -70,7 +70,11 @@ chrono = { version = "0.4.44", optional = true }
 [dev-dependencies]
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "test-util"] }
 
+[lints.rust]
+missing_docs = "warn"
+
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 cargo = { level = "warn", priority = -1 }
+missing_docs_in_private_items = "warn"
 multiple_crate_versions = "allow"

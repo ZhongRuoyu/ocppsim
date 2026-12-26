@@ -1,3 +1,5 @@
+//! Filters protocol payloads before logging or publishing them.
+
 use serde_json::Value;
 
 use crate::ocpp::{BootReason, OcppVersion, StopReason};
@@ -8,6 +10,7 @@ use super::{
   build_call_result_error, json, normalize_identifier, parse_frame,
 };
 
+/// Parses a frame for tracing and omits the original text if parsing fails.
 pub(in crate::simulator) fn sanitized_trace_frame_text(text: &str) -> String {
   parse_frame(text).map_or_else(
     |_| "OCPP frame omitted from trace.".to_string(),
@@ -15,6 +18,8 @@ pub(in crate::simulator) fn sanitized_trace_frame_text(text: &str) -> String {
   )
 }
 
+/// Masks recognized sensitive fields in trace payloads and error details.
+/// Error descriptions pass through unchanged.
 pub(in crate::simulator) fn sanitized_trace_frame(frame: &OcppFrame) -> String {
   match frame {
     OcppFrame::Call {
@@ -61,10 +66,12 @@ pub(in crate::simulator) fn sanitized_trace_frame(frame: &OcppFrame) -> String {
   }
 }
 
+/// Formats redacted error details for trace logging.
 pub(in crate::simulator) fn sanitized_trace_details(details: &Value) -> String {
   redact_sensitive_fields(details).to_string()
 }
 
+/// Applies action-specific redaction before formatting a request body.
 pub(in crate::simulator) fn sanitized_trace_payload(
   action: &str,
   payload: &Value,
@@ -72,6 +79,7 @@ pub(in crate::simulator) fn sanitized_trace_payload(
   redact_call_payload(action, payload).to_string()
 }
 
+/// Combines recursive field masking with rules for indirect credential values.
 fn redact_call_payload(action: &str, payload: &Value) -> Value {
   let mut redacted = redact_sensitive_fields(payload);
   match action {
@@ -83,6 +91,7 @@ fn redact_call_payload(action: &str, payload: &Value) -> Value {
   redacted
 }
 
+/// Masks the value when the selected configuration key is sensitive.
 fn redact_change_configuration(payload: &mut Value) {
   let Some(key) = payload.get("key").and_then(Value::as_str) else {
     return;
@@ -97,6 +106,7 @@ fn redact_change_configuration(payload: &mut Value) {
   }
 }
 
+/// Masks attribute values belonging to credential variables in a batch.
 fn redact_set_variables(payload: &mut Value) {
   let Some(entries) = payload
     .get_mut("setVariableData")
@@ -121,6 +131,7 @@ fn redact_set_variables(payload: &mut Value) {
   }
 }
 
+/// Masks the VPN key nested within connection data.
 fn redact_set_network_profile(payload: &mut Value) {
   let Some(vpn) = payload
     .get_mut("connectionData")
@@ -135,6 +146,7 @@ fn redact_set_network_profile(payload: &mut Value) {
   }
 }
 
+/// Copies a JSON tree while masking credentials, tokens, and secrets in URLs.
 fn redact_sensitive_fields(value: &Value) -> Value {
   match value {
     Value::Object(object) => Value::Object(
@@ -159,6 +171,7 @@ fn redact_sensitive_fields(value: &Value) -> Value {
   }
 }
 
+/// Recognizes password and key names after case and separator normalization.
 fn is_secret_variable(value: &str) -> bool {
   matches!(
     normalize_identifier(value).as_str(),
@@ -170,6 +183,7 @@ fn is_secret_variable(value: &str) -> bool {
   )
 }
 
+/// Identifies string credentials while allowing traversal of token objects.
 fn is_token_field(key: &str, value: &Value) -> bool {
   matches!(
     normalize_identifier(key).as_str(),
@@ -222,6 +236,7 @@ pub(super) fn observed_payload(
   Some(projected)
 }
 
+/// Copies permitted nested fields within a shared traversal budget.
 fn project_object(
   protocol: OcppVersion,
   value: &Value,
@@ -265,6 +280,7 @@ fn project_object(
   Ok(Value::Object(fields))
 }
 
+/// Retains recognized numeric fields and bounded, validated text.
 fn project_scalar(
   protocol: OcppVersion,
   key: &str,

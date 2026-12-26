@@ -1,3 +1,5 @@
+//! Validates meter readings and applies per-connector updates.
+
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -75,9 +77,13 @@ pub enum MeterReadingLifetime {
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct MeterReading {
+  /// Quantity measured by the connector.
   pub(crate) measurand: Measurand,
+  /// Numeric sample stored without rounding integer readings.
   pub(crate) value: Number,
+  /// Canonical unit symbol, empty for ratios and flags.
   pub(crate) unit: String,
+  /// Point in the power path where the sample was taken.
   pub(crate) location: Option<MeterValueLocation>,
 }
 
@@ -291,6 +297,7 @@ impl MeterDelta {
     }
   }
 
+  /// Tests for a no-op adjustment in either numeric representation.
   fn is_zero(self) -> bool {
     match self {
       Self::Integer(value) => value == 0,
@@ -298,6 +305,7 @@ impl MeterDelta {
     }
   }
 
+  /// Returns a finite delta, rejecting integers that would lose precision.
   fn float_value(self) -> Result<f64, String> {
     match self {
       Self::Integer(value) => exact_integer_float(value),
@@ -360,6 +368,7 @@ pub enum MeterUpdate {
 /// Connector readings keyed by measurand, with an initialized energy register.
 #[derive(Debug, Clone)]
 pub struct MeterReadings {
+  /// Latest sample for each configured quantity.
   readings: BTreeMap<Measurand, MeterReading>,
 }
 

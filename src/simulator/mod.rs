@@ -1,3 +1,5 @@
+//! Runs the charge point and exposes commands, receipts, and observations.
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -86,29 +88,46 @@ use types::{
   EngineMessage, SimulatorConfig, SimulatorConnectionConfig, WorkState,
 };
 
+/// Negotiated WebSocket over either plain TCP or TLS.
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+/// Write half used to send OCPP and WebSocket control frames.
 type WsWrite = SplitSink<WsStream, Message>;
+/// Read half polled alongside commands and deadlines.
 type WsRead = SplitStream<WsStream>;
 
+/// Maximum size of a reassembled incoming WebSocket message.
 const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 1024 * 1024;
+/// Per-connection bound on the set used to detect duplicate message IDs.
 const MAX_INBOUND_MESSAGE_IDS: usize = 100_000;
+/// Fallback delay when a boot retry has no usable interval.
 const DEFAULT_BOOT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
-// Preserve the full OCPP signed 32-bit interval range without overflowing timers.
+/// Caps retry delays at OCPP's signed 32-bit limit to avoid timer overflow.
 const MAX_BOOT_RETRY_INTERVAL: Duration = Duration::from_secs(0x7fff_ffff);
 
+/// Connection settings whose changes invalidate prior boot registration.
 #[derive(PartialEq, Eq)]
 struct BootRegistrationScope {
+  /// CSMS WebSocket URL before appending the charge point ID.
   ws_url: Option<String>,
+  /// Charge point identity used when connecting to the CSMS.
   cp_id: Option<String>,
+  /// Whether to append the identity as a URL path segment.
   append_cp_id: bool,
+  /// OCPP version used for negotiation and message encoding.
   protocol: OcppVersion,
+  /// OCPP profile governing transport and authentication.
   security_profile: Option<u8>,
+  /// Credential for HTTP Basic authentication.
   basic_auth_password: Option<String>,
+  /// Path to the CA certificates used to verify the CSMS.
   ca_cert_path: Option<PathBuf>,
+  /// Path to the client certificate chain for mutual TLS.
   client_cert_path: Option<PathBuf>,
+  /// Path to the private key for the client certificate.
   client_key_path: Option<PathBuf>,
 }
 
+/// Common interface for WebSocket writers and test sinks.
 pub(in crate::simulator) trait WsMessageSink:
   Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin
 {
@@ -119,6 +138,7 @@ impl<T> WsMessageSink for T where
 {
 }
 
+/// Applies the inbound message size limit to the WebSocket defaults.
 fn websocket_config() -> WebSocketConfig {
   WebSocketConfig::default().max_message_size(Some(MAX_WEBSOCKET_MESSAGE_BYTES))
 }
@@ -146,7 +166,9 @@ fn spawn(
 /// Drop queued submissions before the simulator publishes its shutdown event,
 /// including when Tokio cancels the task before polling it for the first time.
 struct EngineTask {
+  /// Command queue drained before the engine publishes shutdown.
   commands: UnboundedReceiver<EngineMessage>,
+  /// Exclusive owner of the mutable charge point state.
   simulator: Engine,
 }
 
@@ -172,6 +194,7 @@ impl Drop for EngineTask {
   }
 }
 
+/// Drives the connected and offline loops and stops the ticker on exit.
 async fn run_simulator(mut owner: EngineTask) {
   let simulator = &mut owner.simulator;
   let cmd_rx = &mut owner.commands;
@@ -203,6 +226,7 @@ async fn run_simulator(mut owner: EngineTask) {
   simulator.stop_heartbeat();
 }
 
+/// Sends eligible work and handles one command, frame, or timer tick.
 async fn handle_connected_loop_step(
   simulator: &mut Engine,
   cmd_rx: &mut UnboundedReceiver<EngineMessage>,
@@ -278,6 +302,7 @@ async fn handle_connected_loop_step(
   }
 }
 
+/// Dispatches a command or signals exit when the command channel closes.
 async fn handle_connected_command_result(
   simulator: &mut Engine,
   maybe_command: Option<EngineMessage>,
@@ -301,6 +326,7 @@ async fn handle_connected_command_result(
   }
 }
 
+/// Processes a read result and reports whether to drop the connection.
 async fn handle_connected_ws_message(
   simulator: &mut Engine,
   message: Option<
@@ -350,6 +376,7 @@ async fn handle_connected_ws_message(
   }
 }
 
+/// Reports startup state and starts the heartbeat timer if configured.
 fn initialize_simulator_runtime(simulator: &mut Engine) {
   simulator.log_config_warnings();
   simulator.log(
@@ -376,6 +403,7 @@ fn initialize_simulator_runtime(simulator: &mut Engine) {
   }
 }
 
+/// Processes one offline command and keeps a successful connection.
 async fn handle_offline_loop_step(
   simulator: &mut Engine,
   cmd_rx: &mut UnboundedReceiver<EngineMessage>,
@@ -400,25 +428,38 @@ async fn handle_offline_loop_step(
   }
 }
 
+/// Paired halves of the current WebSocket session.
 #[derive(Debug)]
 struct Connection {
+  /// Sink for requests, replies, and control frames.
   write: WsWrite,
+  /// Stream of incoming messages from the CSMS.
   read: WsRead,
 }
 
+/// Next step after handling a command without an established connection.
 #[derive(Debug)]
 enum OfflineOutcome {
+  /// A disconnect canceled the attempt and awaits local completion.
   Canceled(PendingOperation),
+  /// Keep processing commands offline.
   Continue,
+  /// Enter the connected loop with the negotiated socket.
   Connect(Connection),
+  /// Terminate the simulator task.
   Exit,
 }
 
+/// Connection transition requested while processing a connected session.
 #[derive(Debug)]
 enum CommandOutcome {
+  /// Keep the current socket open.
   Continue,
+  /// Close the socket and complete the optional disconnect receipt.
   Disconnect(Option<PendingOperation>),
+  /// Open a new session after a security change.
   Reconnect,
+  /// Stop processing commands and close the session.
   Exit,
 }
 
@@ -495,6 +536,7 @@ fn connection_failure(error: &anyhow::Error) -> OperationError {
   }
 }
 
+/// Reconnects after a security change with optional profile rollback.
 async fn reconnect_after_security_change(
   simulator: &mut Engine,
   connection: &mut Connection,
@@ -741,12 +783,14 @@ impl Engine {
     std::mem::take(&mut self.disconnect_interrupted_write)
   }
 
+  /// Records a write interruption and cancels the planned reconnect.
   fn record_disconnect_interrupt(&mut self) {
     self.disconnect_interrupted_write = true;
     // An explicit disconnect supersedes a reconnect triggered by this write.
     self.security.pending_reconnect = None;
   }
 
+  /// Routes shared commands through receipt tracking when requested.
   fn dispatch_common(
     &mut self,
     command: Command,
@@ -761,6 +805,7 @@ impl Engine {
     }
   }
 
+  /// Checks for duplicate boots, retry delays, and queue capacity.
   fn enqueue_boot_with_registration_state(&mut self) -> Result<()> {
     if self.boot_request_pending_or_queued() {
       let message = "A BootNotification is already outstanding.";
@@ -782,6 +827,7 @@ impl Engine {
     self.queue_boot_with_registration_state()
   }
 
+  /// Publishes the awaiting state only after a boot request enters the queue.
   fn queue_boot_with_registration_state(&mut self) -> Result<()> {
     if self.enqueue_boot_notification()? {
       self.boot_registration_status = BootRegistrationStatus::AwaitingResponse;
@@ -791,6 +837,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Tests whether the last registration outcome calls for another attempt.
   fn registration_needs_retry(&self) -> bool {
     matches!(
       self.boot_registration_status,
@@ -800,6 +847,7 @@ impl Engine {
     )
   }
 
+  /// Returns the positive time left before registration can be retried.
   fn boot_retry_remaining(&self) -> Option<Duration> {
     self
       .boot_retry_after
@@ -809,6 +857,7 @@ impl Engine {
       .filter(|remaining| !remaining.is_zero())
   }
 
+  /// Reports the retry delay with a minimum displayed wait of one second.
   fn log_boot_retry_wait(&mut self, remaining: Duration) {
     self.log(
       LogLevel::Warn,
@@ -819,6 +868,7 @@ impl Engine {
     );
   }
 
+  /// Checks both the in-flight call and waiting queue for a boot request.
   fn boot_request_pending_or_queued(&self) -> bool {
     self.pending.as_ref().is_some_and(|pending| {
       pending.call.action == OutgoingAction::BootNotification.as_str()
@@ -828,6 +878,7 @@ impl Engine {
       .any(|queued| queued.action == OutgoingAction::BootNotification.as_str())
   }
 
+  /// Retries registration when connected, due, and free of outstanding boots.
   fn check_boot_retry(&mut self) {
     if !self.connected
       || !self.registration_needs_retry()
@@ -846,10 +897,12 @@ impl Engine {
     }
   }
 
+  /// Checks whether registration permits ordinary OCPP traffic.
   pub(in crate::simulator) fn post_boot_ocpp_requests_allowed(&self) -> bool {
     self.boot_registration_status == BootRegistrationStatus::Accepted
   }
 
+  /// Rejects the operation and logs the action if registration is incomplete.
   fn ensure_post_boot_ocpp_requests_allowed(&mut self, action: &str) -> bool {
     if self.post_boot_ocpp_requests_allowed() {
       return true;
@@ -865,6 +918,7 @@ impl Engine {
     false
   }
 
+  /// Rejects a command requiring a live connection when offline.
   fn ensure_connected_for_command(
     &mut self,
     is_connected: bool,
@@ -884,6 +938,7 @@ impl Engine {
     false
   }
 
+  /// Requires a connected and registered station for an outgoing command.
   fn ensure_can_send_ocpp_command(
     &mut self,
     is_connected: bool,
@@ -893,6 +948,7 @@ impl Engine {
       && self.ensure_post_boot_ocpp_requests_allowed(action)
   }
 
+  /// Permits offline changes only when the transaction command allows them.
   fn ensure_can_mutate_ocpp_transaction(
     &mut self,
     is_connected: bool,
@@ -902,6 +958,7 @@ impl Engine {
       || self.ensure_can_send_ocpp_command(is_connected, "TransactionEvent")
   }
 
+  /// Sends periodic heartbeats only when registered and otherwise idle.
   fn should_enqueue_heartbeat_tick(&self) -> bool {
     self.post_boot_ocpp_requests_allowed()
       && self.pending.is_none()
@@ -1144,12 +1201,14 @@ impl Engine {
     self.emit_snapshot();
   }
 
+  /// Reports conflicts encountered while resolving the active settings.
   fn log_config_warnings(&self) {
     for warning in &self.config.config_warnings {
       self.log(LogLevel::Warn, warning.clone());
     }
   }
 
+  /// Captures the target and security settings used to compare registrations.
   fn boot_registration_scope(&self) -> BootRegistrationScope {
     BootRegistrationScope {
       ws_url: self.config.ws_url.clone(),
@@ -1164,6 +1223,7 @@ impl Engine {
     }
   }
 
+  /// Clears the boot payload and retry deadline and blocks ordinary traffic.
   fn reset_boot_registration_state(&mut self) {
     // Clearing the boot payload publishes None while registration gates traffic.
     self.boot_registration_status = BootRegistrationStatus::Rejected;
@@ -1171,10 +1231,12 @@ impl Engine {
     self.boot_retry_after = None;
   }
 
+  /// Checks that both the CSMS URL and charge point ID are configured.
   fn has_connection_target(&self) -> bool {
     self.config.ws_url.is_some() && self.config.cp_id.is_some()
   }
 
+  /// Adds connectors or removes obsolete ones and their associated state.
   fn resize_connectors(&mut self, count: u16) {
     let current = self.config.connectors;
     self.config.connectors = count;
@@ -1201,6 +1263,7 @@ impl Engine {
     }
   }
 
+  /// Updates the ticker while preserving a manual pause for unchanged settings.
   fn apply_heartbeat_config(&mut self, heartbeat_seconds: Option<u64>) {
     // An unchanged startup setting may differ from a runtime override.
     // Preserve a manual pause when the startup setting itself is unchanged.
@@ -1220,6 +1283,7 @@ impl Engine {
     }
   }
 
+  /// Reconciles profile settings with runtime values and their origins.
   fn refresh_runtime_configuration_entries(&mut self) {
     self
       .snapshot_changes
@@ -1305,6 +1369,7 @@ impl Engine {
     result
   }
 
+  /// Handles commands during connection attempts under a shared deadline.
   async fn connect_inner(
     &mut self,
     cmd_rx: &mut UnboundedReceiver<EngineMessage>,
@@ -1474,6 +1539,7 @@ impl Engine {
     Ok(Connection { write, read })
   }
 
+  /// Checks retry timing, prior acceptance, and changes to the boot payload.
   fn should_enqueue_boot_on_connect(&self) -> Result<bool> {
     if self.boot_retry_remaining().is_some() {
       return Ok(false);

@@ -1,3 +1,5 @@
+//! Runs the interactive OCPP charge point simulator.
+
 use anyhow::Result;
 
 #[tokio::main]

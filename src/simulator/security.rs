@@ -1,3 +1,5 @@
+//! Validates transport credentials and simulates OCPP security operations.
+
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
@@ -38,11 +40,13 @@ use crate::ocpp::{
 };
 use crate::sensitive::{redact_text_secrets, redact_url_secrets};
 
+/// Placeholder request used to simulate certificate signing.
 const SIMULATED_CSR: &str = concat!(
   "-----BEGIN CERTIFICATE REQUEST-----\n",
   "T0NQUFNJTS1TSU1VTEFURUQtQ1NS\n",
   "-----END CERTIFICATE REQUEST-----"
 );
+/// Maximum certificate size in bytes accepted by `InstallCertificate`.
 const MAX_INSTALL_CERTIFICATE_LENGTH: usize = 5_500;
 
 /// Validates an embedded instance's target without opening files or sockets.
@@ -82,6 +86,7 @@ pub(in crate::simulator) fn validate_configured_connection(
   )
 }
 
+/// Checks the URL scheme and credential requirements of the selected profile.
 fn validate_connection_security(
   profile: Option<u8>,
   password: Option<&str>,
@@ -124,6 +129,7 @@ fn validate_connection_security(
   }
 }
 
+/// Requires a charge point ID compatible with a Basic authentication username.
 fn validated_basic_auth_identity(
   profile: u8,
   cp_id: Option<&str>,
@@ -142,6 +148,7 @@ fn validated_basic_auth_identity(
   Ok(cp_id)
 }
 
+/// Matches the decoded final URL segment against the Basic authentication ID.
 fn validate_basic_auth_url_identity(
   profile: u8,
   url: &Url,
@@ -170,6 +177,7 @@ fn validate_basic_auth_url_identity(
 }
 
 impl Engine {
+  /// Checks the connection URL against live credentials and TLS settings.
   pub(in crate::simulator) fn validate_connection_security(
     &self,
     url: &Url,
@@ -184,6 +192,7 @@ impl Engine {
     )
   }
 
+  /// Builds the authorization header, decoding OCPP 1.6 keys from hexadecimal.
   pub(in crate::simulator) fn basic_auth_header(
     &self,
   ) -> Result<Option<HeaderValue>> {
@@ -222,6 +231,7 @@ impl Engine {
       .map_err(|error| anyhow!("Invalid Authorization header: {error}"))
   }
 
+  /// Checks the configured charge point identity for the active profile.
   pub(in crate::simulator) fn validated_basic_auth_identity(
     &self,
     profile: u8,
@@ -271,6 +281,7 @@ impl Engine {
     }
   }
 
+  /// Loads trust roots and optional client credentials into a TLS connector.
   fn tls_connector(
     ca: Option<&Path>,
     client_cert: Option<&Path>,
@@ -332,6 +343,7 @@ impl Engine {
     Ok(Connector::Rustls(Arc::new(config)))
   }
 
+  /// Records a security event for a recognized TLS handshake failure.
   pub(in crate::simulator) fn record_secure_connection_failure(
     &mut self,
     error: &WsError,
@@ -346,6 +358,8 @@ impl Engine {
     );
   }
 
+  /// Classifies reportable WebSocket setup errors for security profiles 2 and
+  /// 3.
   fn secure_connection_failure_event_type(
     &self,
     error: &WsError,
@@ -361,6 +375,7 @@ impl Engine {
     }
   }
 
+  /// Maps certificate, protocol version, and cipher failures to OCPP events.
   fn rustls_security_event_type(
     &self,
     error: &rustls::Error,
@@ -387,6 +402,7 @@ impl Engine {
     }
   }
 
+  /// Selects the protocol-specific event for a rejected CSMS certificate.
   fn invalid_csms_certificate_event_type(&self) -> SecurityEventType {
     match self.config.protocol {
       OcppVersion::V1_6 => SecurityEventType::InvalidCentralSystemCertificate,
@@ -416,6 +432,7 @@ impl Engine {
     self.enqueue_pending_security_event_notifications();
   }
 
+  /// Evicts sent events first, then queued events, then pending events.
   pub(in crate::simulator) fn enforce_security_event_limit(&mut self) {
     let limit = self.config.security_event_limit;
     if limit == 0 {
@@ -462,6 +479,7 @@ impl Engine {
     }
   }
 
+  /// Queues retained incidents once the station is connected and registered.
   pub(in crate::simulator) fn enqueue_pending_security_event_notifications(
     &mut self,
   ) {
@@ -482,6 +500,7 @@ impl Engine {
     }
   }
 
+  /// Makes unacknowledged notifications eligible for delivery after reconnect.
   pub(in crate::simulator) fn reset_inflight_security_event_notifications(
     &mut self,
   ) {
@@ -492,6 +511,7 @@ impl Engine {
     }
   }
 
+  /// Marks the retained incident as acknowledged by the CSMS.
   pub(in crate::simulator) fn mark_security_event_notification_sent(
     &mut self,
     event_id: u64,
@@ -506,6 +526,7 @@ impl Engine {
     }
   }
 
+  /// Returns an unacknowledged event to the pending set.
   pub(in crate::simulator) fn retry_security_event_notification(
     &mut self,
     event_id: u64,
@@ -521,6 +542,7 @@ impl Engine {
     }
   }
 
+  /// Queues one retained event and updates its state only on success.
   fn enqueue_security_event_notification(&mut self, event_id: u64) {
     let Some((event_type, timestamp, tech_info)) = self
       .security
@@ -556,6 +578,7 @@ impl Engine {
     }
   }
 
+  /// Queues a simulated signing request and tracks its ID in OCPP 2.1.
   pub(in crate::simulator) fn enqueue_sign_certificate(
     &mut self,
     certificate_type: Option<&str>,
@@ -578,6 +601,7 @@ impl Engine {
     }
   }
 
+  /// Checks the certificate field size before updating the simulated store.
   pub(in crate::simulator) fn install_certificate_from_payload(
     &mut self,
     payload: &Value,
@@ -590,6 +614,7 @@ impl Engine {
     Ok(self.install_certificate(certificate_type, certificate))
   }
 
+  /// Removes matching certificate records or reports an unknown hash.
   pub(in crate::simulator) fn delete_certificate_from_payload(
     &mut self,
     payload: &Value,
@@ -608,6 +633,7 @@ impl Engine {
     }
   }
 
+  /// Lists hashes for the single certificate type requested in OCPP 1.6.
   pub(in crate::simulator) fn get_installed_certificate_ids_v1_6(
     &self,
     payload: &Value,
@@ -629,6 +655,7 @@ impl Engine {
     }))
   }
 
+  /// Lists typed certificate identifiers using optional OCPP 2.x filters.
   pub(in crate::simulator) fn get_installed_certificate_ids_v2_x(
     &self,
     payload: &Value,
@@ -654,6 +681,7 @@ impl Engine {
     }))
   }
 
+  /// Processes a signed OCPP 1.6 charge point certificate.
   pub(in crate::simulator) fn certificate_signed_v1_6(
     &mut self,
     payload: &Value,
@@ -665,6 +693,7 @@ impl Engine {
     )
   }
 
+  /// Checks an optional 2.1 request ID before handling the signed chain.
   pub(in crate::simulator) fn certificate_signed_v2_x(
     &mut self,
     payload: &Value,
@@ -695,6 +724,7 @@ impl Engine {
     )
   }
 
+  /// Simulates a log upload and reports progress for supported URL schemes.
   pub(in crate::simulator) fn get_log_v1_6(
     &mut self,
     payload: &Value,
@@ -757,6 +787,7 @@ impl Engine {
     }))
   }
 
+  /// Simulates signed firmware installation and its OCPP 1.6 security events.
   pub(in crate::simulator) fn signed_update_firmware_v1_6(
     &mut self,
     payload: &Value,
@@ -829,6 +860,7 @@ impl Engine {
     Ok(ResponseStatus::Accepted)
   }
 
+  /// Simulates OCPP 2.x firmware progress with optional signature checks.
   pub(in crate::simulator) fn secure_update_firmware_v2_x(
     &mut self,
     request_id: i64,
@@ -890,6 +922,7 @@ impl Engine {
     Ok(ResponseStatus::Accepted)
   }
 
+  /// Encodes the status returned for a signed firmware update.
   pub(in crate::simulator) fn signed_update_firmware_response(
     status: ResponseStatus,
   ) -> Value {
@@ -898,6 +931,7 @@ impl Engine {
     })
   }
 
+  /// Records a security event for an oversized or simulated invalid chain.
   fn certificate_signed(
     &mut self,
     payload: &Value,
@@ -917,6 +951,7 @@ impl Engine {
     Ok(self.install_certificate(certificate_type, certificate_chain))
   }
 
+  /// Adds a simulated certificate subject to duplicate and capacity checks.
   fn install_certificate(
     &mut self,
     certificate_type: &str,
@@ -955,6 +990,7 @@ impl Engine {
     ResponseStatus::Accepted
   }
 
+  /// Retains the most recent CSMS root as a fallback during replacement.
   fn install_central_system_root_with_fallback(
     &mut self,
     certificate_type: &str,
@@ -991,6 +1027,7 @@ impl Engine {
     ResponseStatus::Accepted
   }
 
+  /// Selects installed certificates of one exact type.
   fn certificates_of_type(
     &self,
     certificate_type: &str,
@@ -1003,6 +1040,7 @@ impl Engine {
       .collect()
   }
 
+  /// Applies an optional list of certificate types to the simulated store.
   fn certificates_matching_types(
     &self,
     certificate_types: Option<&[&str]>,
@@ -1019,6 +1057,7 @@ impl Engine {
       .collect()
   }
 
+  /// Checks the location's scheme against the configured transfer protocols.
   pub(in crate::simulator) fn supports_file_transfer_location(
     &self,
     location: &str,
@@ -1034,6 +1073,7 @@ impl Engine {
   }
 }
 
+/// Borrows stored certificate identifiers for serialization.
 fn certificate_hash_payload(
   hash: &CertificateHashData,
 ) -> CertificateHashDataPayload<'_> {
@@ -1045,6 +1085,7 @@ fn certificate_hash_payload(
   }
 }
 
+/// Reads the issuer hashes and serial number used for certificate lookup.
 fn parse_certificate_hash_data(payload: &Value) -> Result<CertificateHashData> {
   Ok(CertificateHashData {
     hash_algorithm: required_string_field(payload, "hashAlgorithm")?
@@ -1057,6 +1098,7 @@ fn parse_certificate_hash_data(payload: &Value) -> Result<CertificateHashData> {
   })
 }
 
+/// Parses an optional nonempty array of certificate type names.
 fn certificate_types_v2_x(payload: &Value) -> Result<Option<Vec<&str>>> {
   let Some(value) = payload.get("certificateType") else {
     return Ok(None);
@@ -1081,6 +1123,7 @@ fn certificate_types_v2_x(payload: &Value) -> Result<Option<Vec<&str>>> {
   Ok(Some(certificate_types))
 }
 
+/// Derives reproducible simulated IDs from certificate text and type.
 fn synthetic_certificate_hash(
   certificate_type: &str,
   certificate: &str,
@@ -1106,6 +1149,7 @@ fn synthetic_certificate_hash(
   }
 }
 
+/// Generates deterministic, noncryptographic hex data for simulated IDs.
 fn synthetic_hex(value: &str, seed: u64) -> String {
   let mut hash = seed;
   for byte in value.bytes() {
@@ -1121,6 +1165,7 @@ fn synthetic_hex(value: &str, seed: u64) -> String {
   )
 }
 
+/// Reads a PEM certificate bundle and rejects an empty result.
 fn load_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
   let mut reader = BufReader::new(File::open(path)?);
   let certs = rustls_pemfile::certs(&mut reader)
@@ -1131,16 +1176,19 @@ fn load_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
   Ok(certs)
 }
 
+/// Reads the first supported private key from a PEM file.
 fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
   let mut reader = BufReader::new(File::open(path)?);
   rustls_pemfile::private_key(&mut reader)?
     .ok_or_else(|| anyhow!("No private key found in {}.", path.display()))
 }
 
+/// Returns the encoded final URL path segment, including a trailing empty one.
 fn final_path_segment(url: &Url) -> Option<&str> {
   url.path_segments()?.next_back()
 }
 
+/// Decodes percent escapes and rejects malformed escapes or invalid UTF-8.
 fn percent_decode_path_segment(segment: &str) -> Option<String> {
   let source = segment.as_bytes();
   let mut bytes = Vec::with_capacity(source.len());
@@ -1161,6 +1209,7 @@ fn percent_decode_path_segment(segment: &str) -> Option<String> {
   String::from_utf8(bytes).ok()
 }
 
+/// Converts a single ASCII hexadecimal digit to its numeric value.
 fn hex_value(value: u8) -> Option<u8> {
   match value {
     b'0'..=b'9' => Some(value - b'0'),
@@ -1170,11 +1219,13 @@ fn hex_value(value: u8) -> Option<u8> {
   }
 }
 
+/// Recognizes CSMS root certificate names across protocol versions.
 fn is_central_system_root_certificate_type(certificate_type: &str) -> bool {
   CertificateType::parse(certificate_type)
     .is_some_and(CertificateType::is_central_system_root)
 }
 
+/// Simulates failure for blank input or a normalized `invalid` marker.
 fn is_simulated_invalid(value: &str) -> bool {
   value.trim().is_empty() || normalize_identifier(value).contains("invalid")
 }

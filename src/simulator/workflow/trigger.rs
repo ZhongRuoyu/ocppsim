@@ -1,3 +1,5 @@
+//! Schedules notifications and transaction events requested by the CSMS.
+
 use super::super::{
   CertificateType, Engine, ExtendedTriggerMessage_V1_6, ResponseStatus, Result,
   TransactionEventRequest, TransactionTriggerReason, TriggerMessage_V1_6,
@@ -133,6 +135,7 @@ impl Engine {
     }
   }
 
+  /// Queues readings for the selected connector or all connectors when omitted.
   fn enqueue_meter_values_for_trigger(
     &mut self,
     connector: Option<u16>,
@@ -148,6 +151,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Queues status reports for one connector or the entire connector set.
   fn enqueue_status_notifications_for_trigger(
     &mut self,
     connector: Option<u16>,
@@ -163,6 +167,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Triggers updates only for online starts without an outstanding end event.
   fn trigger_transaction_event_v2_x(
     &mut self,
     connector: Option<u16>,

@@ -1,7 +1,10 @@
+//! Masks sensitive URL components and escapes control characters in logs.
+
 use std::fmt::Write as _;
 
 use url::{Url, form_urlencoded};
 
+/// Placeholder shown in place of a secret.
 pub(crate) const REDACTED_VALUE: &str = "<redacted>";
 
 /// Returns display text with URL-contained secrets masked where possible.
@@ -57,6 +60,7 @@ pub(crate) fn redact_url_secrets(value: &str) -> String {
   display
 }
 
+/// Masks a URL within a token while preserving surrounding punctuation.
 fn redact_token_secrets(token: &str) -> String {
   let Some(start) = url_scheme_start(token) else {
     return token.to_string();
@@ -71,6 +75,7 @@ fn redact_token_secrets(token: &str) -> String {
   }
 }
 
+/// Finds the first supported URL scheme regardless of case.
 fn url_scheme_start(value: &str) -> Option<usize> {
   let lower = value.to_ascii_lowercase();
   [
@@ -81,6 +86,7 @@ fn url_scheme_start(value: &str) -> Option<usize> {
   .min()
 }
 
+/// Separates trailing prose punctuation from a candidate URL.
 fn split_url_suffix(value: &str) -> (&str, &str) {
   let mut end = value.len();
   while end > 0 {
@@ -96,6 +102,7 @@ fn split_url_suffix(value: &str) -> (&str, &str) {
   (&value[..end], &value[end..])
 }
 
+/// Renders control characters as visible Unicode escapes.
 fn escape_control_characters(value: &str) -> String {
   let mut escaped = String::with_capacity(value.len());
   let mut changed = false;
@@ -112,6 +119,7 @@ fn escape_control_characters(value: &str) -> String {
   if changed { escaped } else { value.to_string() }
 }
 
+/// Masks values with sensitive decoded keys, returning `None` if unchanged.
 fn redact_sensitive_query(query: Option<&str>) -> Option<String> {
   let query = query?;
   let mut changed = false;
@@ -133,6 +141,7 @@ fn redact_sensitive_query(query: Option<&str>) -> Option<String> {
   changed.then(|| pairs.join("&"))
 }
 
+/// Recognizes query names used for credentials and identity tokens.
 fn is_sensitive_query_key(key: &str) -> bool {
   matches!(
     normalize_identifier(key).as_str(),
@@ -152,6 +161,7 @@ fn is_sensitive_query_key(key: &str) -> bool {
   )
 }
 
+/// Folds ASCII case and removes punctuation for key comparisons.
 fn normalize_identifier(text: &str) -> String {
   text
     .chars()
@@ -160,6 +170,7 @@ fn normalize_identifier(text: &str) -> String {
     .collect()
 }
 
+/// Replaces only the query, preserving any fragment.
 fn replace_url_query(url: &str, query: &str) -> String {
   let Some(query_start) = url.find('?') else {
     return url.to_string();
@@ -170,6 +181,7 @@ fn replace_url_query(url: &str, query: &str) -> String {
   format!("{}{}{}", &url[..=query_start], query, &url[query_end..])
 }
 
+/// Masks credentials in the authority while preserving the host.
 fn replace_url_userinfo(url: &str) -> String {
   let authority_start = url.find("://").map_or(0, |index| index + 3);
   let authority_end = url[authority_start..]

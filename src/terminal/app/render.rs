@@ -24,10 +24,15 @@ use layout::{
   terminal_rows,
 };
 
+/// Draws an inline prompt and restores content covered by completion menus.
 pub(super) struct PromptRenderer<W: Write> {
+  /// Output destination for text and terminal control sequences.
   pub(super) stdout: W,
+  /// Last frame painted, if the prompt is visible.
   rendered: Option<RenderedFrame>,
+  /// Last known physical cursor row used to position the menu.
   cursor_row: Option<usize>,
+  /// Retained log rows available for replay after an overlay.
   logs: LogTail,
 }
 
@@ -55,6 +60,7 @@ impl<W: Write> PromptRenderer<W> {
       .is_some_and(|frame| frame.size != (size.0.max(2), size.1.max(1)))
   }
 
+  /// Tracks cursor movement, stopping at the bottom of the viewport.
   fn advance_cursor(&mut self, rows: usize, height: u16) {
     self.cursor_row = self.cursor_row.map(|row| {
       row
@@ -212,6 +218,7 @@ impl<W: Write> PromptRenderer<W> {
     self.write_log_rows(rows)
   }
 
+  /// Writes styled rows, leaving soft wraps to the terminal.
   fn write_log_rows(&mut self, rows: Vec<LogRow>) -> io::Result<()> {
     for row in rows {
       queue!(self.stdout, SetAttribute(Attribute::Reset), Print(row.text))?;
@@ -222,6 +229,7 @@ impl<W: Write> PromptRenderer<W> {
     queue!(self.stdout, SetAttribute(Attribute::Reset), ResetColor)
   }
 
+  /// Fits a menu to the available rows unless an exit prompt is active.
   fn prepare_completion(
     &self,
     app: &mut TerminalApp,
@@ -242,6 +250,7 @@ impl<W: Write> PromptRenderer<W> {
     ))
   }
 
+  /// Paints the menu and saves covered log rows on its first appearance.
   fn update_completion(
     &mut self,
     frame: &mut RenderedFrame,
@@ -391,12 +400,16 @@ impl<W: Write> PromptRenderer<W> {
 
 /// The displayed prompt and everything needed to erase or restore its frame.
 struct RenderedFrame {
+  /// Terminal dimensions when the frame was drawn.
   size: (u16, u16),
+  /// Prepared input and taskbar currently on screen.
   prompt: PromptView,
+  /// Visible completion list and any log rows it covers.
   overlay: Option<CompletionOverlay>,
 }
 
 impl RenderedFrame {
+  /// Checks whether the prompt and menu can be repainted in place.
   fn can_repaint(
     &self,
     prompt: &PromptView,
@@ -412,6 +425,7 @@ impl RenderedFrame {
         .is_some_and(|(old, new)| old.menu.same_footprint(new))
   }
 
+  /// Computes the rows to erase after reflow of the prompt and its menu.
   fn clear_layout(&self, width: usize) -> ClearLayout {
     let mut layout = self.prompt.clear_layout(width);
     if let Some(overlay) = &self.overlay {
@@ -433,12 +447,16 @@ impl RenderedFrame {
   }
 }
 
+/// Painted menu paired with the log content needed to undo it.
 struct CompletionOverlay {
+  /// Candidate rows and selection currently visible.
   menu: CompletionMenu,
+  /// Covered log rows including the beginning of a partially hidden line.
   underlay: Vec<LogRow>,
 }
 
 impl CompletionOverlay {
+  /// Yields widths and wrap flags for the prefix, spacer, and menu.
   fn row_metrics(&self) -> impl Iterator<Item = (usize, bool)> + '_ {
     let prefix = self.underlay.len().saturating_sub(self.menu.rows.len());
     self

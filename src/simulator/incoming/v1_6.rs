@@ -1,3 +1,5 @@
+//! Handles requests using OCPP 1.6 configuration and connector conventions.
+
 use super::super::payloads::{
   ChargingSchedulePeriod, ChargingScheduleV1_6, ConfigurationKeyEntry,
   DataTransferResponse, GetCompositeScheduleV1_6Response,
@@ -256,6 +258,7 @@ impl Engine {
   }
 }
 
+/// Omits password values from configuration replies while retaining their keys.
 fn configuration_value(key: ConfigurationKey, value: &str) -> Option<&str> {
   if matches!(
     key,

@@ -1,3 +1,5 @@
+//! Parses startup options and resolves connection profiles.
+
 use std::env;
 use std::ffi::OsStr;
 use std::io::{self, Write};
@@ -14,13 +16,16 @@ use crate::config::{
 };
 use crate::{OcppVersion, SimulatorSettings};
 
+/// Default configuration location displayed before home directory expansion.
 const DEFAULT_CONFIG_PATH_HINT: &str = "~/.config/ocppsim/ocppsim.toml";
+/// Long help introduction describing the available startup modes.
 const CLI_LONG_ABOUT: &str =
   "Command-line OCPP charge point simulator for OCPP-J.
 Run without a remote target for local simulation,
 with --ws-url and --cp-id for direct mode,
 or with a profile name from a TOML config file.
 Global config defaults apply in every startup mode.";
+/// TOML and invocation examples appended to the long help.
 const CLI_AFTER_HELP: &str = r#"Config file format:
   # Optional global defaults that can be overridden by charge point configs.
   # CLI options take precedence over config file items.
@@ -66,13 +71,16 @@ Examples:
   args_conflicts_with_subcommands = true,
 )]
 pub struct Cli {
+  /// Optional utility command that runs without starting the simulator.
   #[command(subcommand)]
   pub command: Option<CliCommand>,
 
+  /// Startup options for an interactive session.
   #[command(flatten)]
   pub args: CliArgs,
 }
 
+/// Utilities available from the command line before entering the terminal.
 #[derive(Debug, Clone, Subcommand)]
 pub enum CliCommand {
   /// Output shell completion script
@@ -83,16 +91,29 @@ pub enum CliCommand {
   },
 }
 
+/// Shells with a supported completion script generator.
+// Keep variant docs out of clap's compact list of possible values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CompletionShell {
+  /// Bash programmable completion.
+  #[value(help = None)]
   Bash,
+  /// Elvish argument completion.
+  #[value(help = None)]
   Elvish,
+  /// Fish command completion.
+  #[value(help = None)]
   Fish,
+  /// `PowerShell` argument completion.
+  #[value(help = None)]
   Powershell,
+  /// Zsh completion system.
+  #[value(help = None)]
   Zsh,
 }
 
 impl CompletionShell {
+  /// Returns the shell identifier used by the completion generator.
   fn name(self) -> &'static str {
     match self {
       Self::Bash => "bash",
@@ -104,6 +125,7 @@ impl CompletionShell {
   }
 }
 
+/// Connection, protocol, and diagnostic options for interactive startup.
 #[derive(Debug, Clone, Args)]
 pub struct CliArgs {
   /// Profile name from config file
@@ -182,7 +204,8 @@ pub struct CliArgs {
   #[arg(long)]
   pub heartbeat_seconds: Option<u64>,
 
-  /// Maximum queued outbound OCPP CALL messages (0 disables the limit)
+  /// Maximum queued outbound OCPP CALL messages (0 disables the limit).
+  /// A boot retry can use one extra slot.
   #[arg(long, value_name = "COUNT")]
   pub outbound_queue_limit: Option<usize>,
 
@@ -239,8 +262,11 @@ pub fn write_completion_script(
 /// Fully resolved runtime arguments after merging CLI and config profile data.
 #[derive(Debug, Clone)]
 pub struct ResolvedCliArgs {
+  /// Name of the TOML profile selected at startup.
   pub profile: Option<String>,
+  /// Configuration file associated with the resolved settings.
   pub config_path: Option<PathBuf>,
+  /// Merged values used to initialize the terminal and engine.
   config: ResolvedConfig,
 }
 
@@ -372,11 +398,14 @@ impl CliArgs {
 /// CLI-facing protocol selector accepted by clap value parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ProtocolArg {
-  #[value(name = "1.6")]
+  /// Use the OCPP 1.6 JSON dialect.
+  #[value(name = "1.6", help = None)]
   V1_6,
-  #[value(name = "2.0.1")]
+  /// Use the OCPP 2.0.1 dialect.
+  #[value(name = "2.0.1", help = None)]
   V2_0_1,
-  #[value(name = "2.1")]
+  /// Use the OCPP 2.1 dialect.
+  #[value(name = "2.1", help = None)]
   V2_1,
 }
 
@@ -463,6 +492,7 @@ fn profile_name_completer(current: &OsStr) -> Vec<CompletionCandidate> {
   profile_name_candidates(current, &default_config_path())
 }
 
+/// Suggests matching profiles or none if the input or file is unreadable.
 fn profile_name_candidates(
   current: &OsStr,
   config_path: &Path,

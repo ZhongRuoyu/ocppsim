@@ -23,12 +23,16 @@ use crate::simulator::operation::OperationId;
 /// Connector and configuration writes since the last published milestone.
 #[derive(Default)]
 pub(super) struct SnapshotChanges {
+  /// Whether to refresh all state, including removed connectors.
   pub(super) all: bool,
+  /// Connector IDs whose status, transaction, or readings may have changed.
   pub(super) connectors: BTreeSet<u16>,
+  /// Configuration entries to copy into the next snapshot.
   pub(super) configuration: BTreeSet<ConfigurationKey>,
 }
 
 impl SnapshotChanges {
+  /// Requests a full refresh on the next publication.
   pub(super) fn all() -> Self {
     Self {
       all: true,
@@ -81,6 +85,7 @@ impl Engine {
     std::sync::Arc::new(snapshot)
   }
 
+  /// Copies changed state into a snapshot and optionally records transitions.
   fn update_snapshot(
     &self,
     snapshot: &mut Snapshot,
@@ -158,24 +163,28 @@ impl Engine {
     }
   }
 
+  /// Publishes the current stage of a connection attempt or teardown.
   pub(super) fn observe_connection(&self, state: ConnectionState) {
     if let Some(publisher) = &self.observations {
       publisher.set_connection(state);
     }
   }
 
+  /// Reports a runtime failure to subscribers.
   pub(super) fn observe_fault(&self, fault: RuntimeFault) {
     if let Some(publisher) = &self.observations {
       publisher.emit(EventKind::RuntimeError(fault));
     }
   }
 
+  /// Identifies the outstanding request whose deadline expired.
   pub(super) fn observe_timeout(&self, pending: &PendingCall) {
     if let Some(publisher) = &self.observations {
       publisher.emit(EventKind::RequestTimedOut(pending_request(pending)));
     }
   }
 
+  /// Reports a validation failure with a sanitized message ID.
   pub(super) fn observe_invalid(&self, message_id: &str) {
     if let Some(publisher) = &self.observations {
       publisher.emit(EventKind::ValidationFailed {
@@ -184,6 +193,7 @@ impl Engine {
     }
   }
 
+  /// Publishes a call with its originating operation and filtered payload.
   pub(super) fn observe_outgoing_call(
     &self,
     message_id: &str,
@@ -250,6 +260,7 @@ impl Engine {
     }
   }
 
+  /// Translates a frame into an observation and correlates replies to calls.
   pub(super) fn observe_frame(&self, direction: Direction, frame: &OcppFrame) {
     let Some(publisher) = &self.observations else {
       return;
@@ -330,6 +341,7 @@ impl Engine {
   }
 }
 
+/// Extracts identifiers without exposing the queued payload.
 pub(super) fn pending_request(pending: &PendingCall) -> PendingRequest {
   PendingRequest {
     action: pending.call.action.clone(),
@@ -338,6 +350,7 @@ pub(super) fn pending_request(pending: &PendingCall) -> PendingRequest {
   }
 }
 
+/// Filters action names, error codes, and payloads for public observation.
 fn protocol_message(
   protocol: OcppVersion,
   direction: Direction,
@@ -364,6 +377,7 @@ fn protocol_message(
   }
 }
 
+/// Allows only recognized OCPP names through to observers.
 fn known_action(action: &str) -> Option<&str> {
   // Unknown actions can contain arbitrary user-supplied text.
   (OutgoingAction::parse(action).is_some()

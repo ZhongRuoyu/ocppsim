@@ -84,8 +84,6 @@
 //! [protocol support reference]: https://github.com/ZhongRuoyu/ocppsim/blob/main/docs/ocpp-support.md
 //! [GitHub repository README]: https://github.com/ZhongRuoyu/ocppsim
 
-#![warn(missing_docs)]
-
 mod config;
 mod embedded_schemas;
 mod metering;

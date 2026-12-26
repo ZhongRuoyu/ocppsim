@@ -1,3 +1,5 @@
+//! Owns the simulator task and admits commands from shared handles.
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,7 +23,9 @@ use crate::{
 /// Dropping the owner requests task cancellation.
 /// Await [`shutdown`](Self::shutdown) to join the task.
 pub struct Simulator {
+  /// Engine task joined on shutdown and aborted if the owner is dropped.
   task: JoinHandle<()>,
+  /// Source of command handles for this instance.
   handle: SimulatorHandle,
 }
 
@@ -93,19 +97,26 @@ impl Simulator {
   }
 }
 
+/// Submission IDs and outstanding command limits shared by all handles.
 struct Submissions {
+  /// Next per-instance operation sequence.
   next: AtomicU64,
+  /// Permits held by outstanding ordinary commands.
   slots: Arc<Semaphore>,
-  // Order connect/disconnect admission and enqueueing across handle clones.
+  /// Orders connect and disconnect submissions across cloned handles.
   connection_commands: Mutex<DisconnectAdmission>,
 }
 
+/// Tracks the reserved disconnect capacity across connection attempts.
 struct DisconnectAdmission {
+  /// Permit reserved for a disconnect even when ordinary slots are full.
   slot: Arc<Semaphore>,
+  /// Whether a new connect was queued after the last admitted disconnect.
   connect_since_disconnect: bool,
 }
 
 impl DisconnectAdmission {
+  /// Reserves a fresh terminal disconnect after an intervening connect.
   fn reserve(
     &mut self,
     interactive: bool,
@@ -149,13 +160,18 @@ impl DisconnectAdmission {
 /// Read configuration and meter values through [`Observations::snapshot`].
 #[derive(Clone)]
 pub struct SimulatorHandle {
+  /// Sends commands and lifecycle requests to the engine task.
   commands: mpsc::UnboundedSender<EngineMessage>,
+  /// Signals a disconnect by ID so a blocked write can wake promptly.
   interrupt_write: watch::Sender<Option<OperationId>>,
+  /// Shared access to snapshots and event subscriptions.
   observations: Observations,
+  /// Shared allocator and capacity limits for this instance.
   submissions: Arc<Submissions>,
 }
 
 impl SimulatorHandle {
+  /// Attaches the command and interrupt channels to one instance.
   pub(super) fn new(
     commands: mpsc::UnboundedSender<EngineMessage>,
     interrupt_write: watch::Sender<Option<OperationId>>,
@@ -466,6 +482,7 @@ impl SimulatorHandle {
     self.submit_start(connector, id_token, true)
   }
 
+  /// Submits a start with the requested online policy and a typed receipt.
   fn submit_start(
     &self,
     connector: u16,
@@ -562,6 +579,7 @@ impl SimulatorHandle {
     self.submit_stop(connector, Some(local_id), reason, true)
   }
 
+  /// Submits a stop with optional transaction identity and registration checks.
   fn submit_stop(
     &self,
     connector: u16,
@@ -627,6 +645,7 @@ impl SimulatorHandle {
     self.submit_disconnect(true).map(drop)
   }
 
+  /// Reserves a slot and wakes blocked writes before queuing the disconnect.
   fn submit_disconnect(
     &self,
     interactive: bool,
@@ -654,6 +673,7 @@ impl SimulatorHandle {
     Ok(operation)
   }
 
+  /// Reserves a command slot and returns the receipt after enqueueing.
   fn submit(&self, command: Command) -> Result<Operation, OperationError> {
     if self.commands.is_closed() {
       return Err(runtime_closed());
@@ -669,11 +689,13 @@ impl SimulatorHandle {
     Ok(operation)
   }
 
+  /// Pairs a submission permit with the next per-instance operation ID.
   fn operation(&self, permit: OwnedSemaphorePermit) -> (Operation, Submission) {
     let id = self.submissions.next.fetch_add(1, Ordering::Relaxed);
     Operation::pair(id, self.observations.event_sink(), permit)
   }
 
+  /// Records queued connects so later disconnects can reserve a fresh slot.
   fn enqueue(
     &self,
     command: Command,
@@ -697,10 +719,12 @@ impl SimulatorHandle {
   }
 }
 
+/// Reports that no submission permit is currently available.
 fn queue_full() -> OperationError {
   OperationError::new(ErrorKind::QueueFull, "Too many outstanding commands.")
 }
 
+/// Reports that the engine can no longer receive commands.
 fn runtime_closed() -> OperationError {
   OperationError::new(ErrorKind::Unavailable, "The simulator has stopped.")
 }

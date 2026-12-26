@@ -1,3 +1,5 @@
+//! Builds validated engine settings for embedded and terminal callers.
+
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -46,6 +48,7 @@ use crate::simulator::{SimulatorConfig, SimulatorConnectionConfig};
 #[derive(Clone)]
 #[must_use]
 pub struct SimulatorSettings {
+  /// Resolved engine settings, including any private credentials.
   config: SimulatorConfig,
 }
 
@@ -118,10 +121,12 @@ impl SimulatorSettings {
     Ok(Self { config })
   }
 
+  /// Transfers the resolved configuration to the engine.
   pub(super) fn into_config(self) -> SimulatorConfig {
     self.config
   }
 
+  /// Extracts connection settings only when both target fields are present.
   pub(super) fn connection_config(self) -> Option<SimulatorConnectionConfig> {
     SimulatorConnectionConfig::from_config(self.config)
   }
@@ -157,16 +162,27 @@ impl fmt::Debug for SimulatorSettings {
 #[derive(Clone, Default)]
 #[must_use]
 pub struct SimulatorSettingsBuilder {
+  /// TOML file and optional profile loaded by `build`.
   source: Option<(PathBuf, Option<String>)>,
+  /// Explicit settings merged with their OCPP aliases during resolution.
   overrides: ConfigOverrides,
+  /// WebSocket URL and charge point ID supplied as a pair.
   connection: Option<(String, String)>,
+  /// Whether to append the charge point ID to the URL.
   append_cp_id: Option<bool>,
+  /// Override for incoming schema validation.
   strict: Option<bool>,
+  /// Explicit timeout retaining subsecond precision.
   request_timeout: Option<Duration>,
+  /// Override for the queue limit on ordinary OCPP calls.
   outbound_queue_limit: Option<usize>,
+  /// Override for the maximum number of retained security events.
   security_event_limit: Option<usize>,
+  /// Explicit trust roots for verifying the CSMS.
   ca_cert_path: Option<PathBuf>,
+  /// Client certificate chain for mutual TLS.
   client_cert_path: Option<PathBuf>,
+  /// Private key paired with the client certificate.
   client_key_path: Option<PathBuf>,
 }
 
@@ -367,6 +383,7 @@ impl SimulatorSettingsBuilder {
     Ok(settings)
   }
 
+  /// Applies target, validation, capacity, and TLS overrides after resolution.
   fn apply_overrides(&self, config: &mut ResolvedConfig) {
     if let Some((ws_url, cp_id)) = &self.connection {
       config.ws_url = Some(ws_url.clone());
@@ -414,10 +431,12 @@ impl fmt::Debug for SimulatorSettingsBuilder {
 /// intentionally not exposed because it can contain raw configuration text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsError {
+  /// Diagnostic retained after masking URL secrets.
   message: String,
 }
 
 impl SettingsError {
+  /// Redacts URL credentials before storing a settings diagnostic.
   fn new(message: impl fmt::Display) -> Self {
     Self {
       message: redact_text_secrets(&message.to_string()),

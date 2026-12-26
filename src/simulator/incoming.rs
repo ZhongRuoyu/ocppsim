@@ -1,3 +1,5 @@
+//! Validates incoming frames and dispatches CSMS requests and replies.
+
 /// Dispatches a fallible handler that returns `Result<ResponseStatus>`.
 ///
 /// On success, sends a CALLRESULT with a `{ "status": "..." }` payload.

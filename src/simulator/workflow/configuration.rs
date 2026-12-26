@@ -1,3 +1,5 @@
+//! Resolves local configuration queries and validates proposed values.
+
 use anyhow::{Result, anyhow, bail};
 
 use super::super::{
@@ -69,6 +71,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Resolves a configured key or reports the unsupported name to the caller.
   fn resolve_local_configuration_key(
     &self,
     name: &str,
@@ -82,6 +85,7 @@ impl Engine {
     })
   }
 
+  /// Logs the value, access mode, and origin while masking sensitive keys.
   fn show_configuration_entry(
     &self,
     key: ConfigurationKey,

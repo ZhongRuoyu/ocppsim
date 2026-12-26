@@ -9,6 +9,7 @@ use ocppsim::{
 };
 
 #[tokio::main]
+/// Sets a local energy reading and reports it if a CSMS URL was supplied.
 async fn main() -> Result<(), Box<dyn Error>> {
   let target = std::env::args().nth(1);
   let mut settings = SimulatorSettings::builder().connectors(1);

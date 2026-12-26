@@ -1,20 +1,38 @@
+//! Defines protocol vocabulary, wire formats, and version-specific limits.
+
 use serde_json::{Value, json};
 
+/// Minimum number of hexadecimal digits in a 1.6 authorization key.
 const OCPP_V1_6_AUTHORIZATION_KEY_MIN_LENGTH: usize = 32;
+/// Maximum number of hexadecimal digits in a 1.6 authorization key.
 const OCPP_V1_6_AUTHORIZATION_KEY_MAX_LENGTH: usize = 40;
+/// Minimum password length in characters for both 2.x dialects.
 const OCPP_V2_X_BASIC_AUTH_PASSWORD_MIN_LENGTH: usize = 16;
+/// Upper character limit for a 2.0.1 Basic authentication password.
 const OCPP_V2_0_1_BASIC_AUTH_PASSWORD_MAX_LENGTH: usize = 40;
+/// Upper character limit for a 2.1 Basic authentication password.
 const OCPP_V2_1_BASIC_AUTH_PASSWORD_MAX_LENGTH: usize = 64;
+/// Character limit on the identifier shared by a call and its reply.
 const OCPP_MESSAGE_ID_MAX_CHARS: usize = 36;
+/// Character limit for `chargePointVendor` in a 1.6 boot request.
 const OCPP_V1_6_BOOT_VENDOR_MAX_CHARS: usize = 20;
+/// Character limit for `chargePointModel` in a 1.6 boot request.
 const OCPP_V1_6_BOOT_MODEL_MAX_CHARS: usize = 20;
+/// Character limit for `chargingStation.vendorName` in a 2.x boot request.
 const OCPP_V2_X_BOOT_VENDOR_MAX_CHARS: usize = 50;
+/// Character limit for `chargingStation.model` in a 2.x boot request.
 const OCPP_V2_X_BOOT_MODEL_MAX_CHARS: usize = 20;
+/// Firmware version length allowed at boot across all dialects.
 const OCPP_BOOT_FIRMWARE_MAX_CHARS: usize = 50;
+/// Character limit for an OCPP 1.6 `idTag`.
 const OCPP_V1_6_ID_TOKEN_MAX_CHARS: usize = 20;
+/// Character limit for an OCPP 2.0.1 `idToken`.
 const OCPP_V2_0_1_ID_TOKEN_MAX_CHARS: usize = 36;
+/// Character limit for an OCPP 2.1 `idToken`.
 const OCPP_V2_1_ID_TOKEN_MAX_CHARS: usize = 255;
+/// Character limit for the vendor identifier in `DataTransfer`.
 const OCPP_DATA_TRANSFER_VENDOR_ID_MAX_CHARS: usize = 255;
+/// Character limit for the vendor's optional `DataTransfer` message name.
 const OCPP_DATA_TRANSFER_MESSAGE_ID_MAX_CHARS: usize = 50;
 
 /// Largest heartbeat interval supported by OCPP's signed 32-bit interval field.
@@ -128,6 +146,7 @@ pub fn validate_data_transfer_fields(
   Ok(())
 }
 
+/// Checks that a 1.6 key encodes whole bytes within the allowed length.
 fn is_valid_v1_6_authorization_key(value: &str) -> bool {
   let bytes = value.as_bytes();
   (OCPP_V1_6_AUTHORIZATION_KEY_MIN_LENGTH
@@ -137,6 +156,7 @@ fn is_valid_v1_6_authorization_key(value: &str) -> bool {
     && bytes.iter().all(u8::is_ascii_hexdigit)
 }
 
+/// Checks both the length and character set of a 2.0.1 password.
 fn is_valid_v2_0_1_basic_auth_password(value: &str) -> bool {
   has_char_length(
     value,
@@ -145,10 +165,12 @@ fn is_valid_v2_0_1_basic_auth_password(value: &str) -> bool {
   ) && value.chars().all(is_v2_0_1_password_string_char)
 }
 
+/// Counts Unicode scalar values against inclusive bounds.
 fn has_char_length(value: &str, min: usize, max: usize) -> bool {
   (min..=max).contains(&value.chars().count())
 }
 
+/// Reports the field name and actual character count on overflow.
 fn validate_max_chars(
   field: &str,
   value: &str,
@@ -163,6 +185,7 @@ fn validate_max_chars(
   Ok(())
 }
 
+/// Recognizes the ASCII subset allowed in a 2.0.1 `passwordString`.
 fn is_v2_0_1_password_string_char(character: char) -> bool {
   character.is_ascii_alphanumeric()
     || matches!(
@@ -206,6 +229,9 @@ impl OcppVersion {
   }
 }
 
+/// OCPP 1.6 actions recognized in either direction.
+/// The dispatcher rejects `UpdateFirmware` with `NotSupported` and directs
+/// the CSMS to use `SignedUpdateFirmware`.
 #[cfg(any(feature = "terminal", test))]
 pub const OCPP_V1_6_SUPPORTED_ACTIONS: &[&str] = &[
   "Authorize",
@@ -249,6 +275,7 @@ pub const OCPP_V1_6_SUPPORTED_ACTIONS: &[&str] = &[
   "UpdateFirmware",
 ];
 
+/// Implemented actions shared by OCPP 2.0.1 and 2.1.
 #[cfg(any(feature = "terminal", test))]
 pub const OCPP_V2_X_COMMON_SUPPORTED_ACTIONS: &[&str] = &[
   "Authorize",
@@ -286,6 +313,7 @@ pub const OCPP_V2_X_COMMON_SUPPORTED_ACTIONS: &[&str] = &[
   "UpdateFirmware",
 ];
 
+/// Recognized but unsupported actions common to both 2.x versions.
 pub const OCPP_V2_0_1_UNSUPPORTED_ACTIONS: &[&str] = &[
   "ClearDisplayMessage",
   "ClearVariableMonitoring",
@@ -320,6 +348,7 @@ pub const OCPP_V2_0_1_UNSUPPORTED_ACTIONS: &[&str] = &[
   "UnpublishFirmware",
 ];
 
+/// Additional unsupported actions recognized only in OCPP 2.1.
 pub const OCPP_V2_1_UNSUPPORTED_ACTIONS: &[&str] = &[
   "AFRRSignal",
   "AdjustPeriodicEventStream",
@@ -350,12 +379,18 @@ pub const OCPP_V2_1_UNSUPPORTED_ACTIONS: &[&str] = &[
   "VatNumberValidation",
 ];
 
+/// Numeric discriminator at the start of an OCPP-J frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OcppMessageTypeId {
+  /// Request expecting a result or error.
   Call,
+  /// Reply carrying the action's response payload.
   CallResult,
+  /// Error raised while processing a call.
   CallError,
+  /// OCPP 2.1 error raised while processing a result.
   CallResultError,
+  /// OCPP 2.1 one-way message.
   Send,
 }
 
@@ -384,11 +419,16 @@ impl OcppMessageTypeId {
   }
 }
 
+/// Defines an enum with conversions between variants and wire tokens.
+///
+/// Require a doc comment first because Clippy skips generated private items.
 macro_rules! wire_enum {
   (
+    #[doc = $enum_doc:literal]
     $(#[$enum_attr:meta])*
     $vis:vis enum $name:ident {
       $(
+        #[doc = $variant_doc:literal]
         $(#[$variant_attr:meta])*
         $variant:ident => $wire:tt,
       )+
@@ -397,10 +437,12 @@ macro_rules! wire_enum {
     // Exhaustive wire enums intentionally include tokens that this simulator
     // does not currently emit.
     #[allow(dead_code)]
+    #[doc = $enum_doc]
     $(#[$enum_attr])*
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     $vis enum $name {
       $(
+        #[doc = $variant_doc]
         $(#[$variant_attr])*
         $variant,
       )+
@@ -970,28 +1012,49 @@ impl ConnectorStatus {
 }
 
 wire_enum! {
+  /// Reason for sending an OCPP 2.x `BootNotification`.
+  /// The simulator currently sends `PowerUp` for every registration attempt.
   pub enum BootReason {
+    /// An application error caused the station to restart.
     ApplicationReset => "ApplicationReset",
+    /// The station restarted after a firmware update.
     FirmwareUpdate => "FirmwareUpdate",
+    /// A local command reset the station.
     LocalReset => "LocalReset",
+    /// The station started when power was applied.
     PowerUp => "PowerUp",
+    /// The CSMS requested a reset.
     RemoteReset => "RemoteReset",
+    /// A scheduled reset took place.
     ScheduledReset => "ScheduledReset",
+    /// The CSMS requested registration through `TriggerMessage`.
     Triggered => "Triggered",
+    /// The station could not determine why it restarted.
     Unknown => "Unknown",
+    /// The watchdog timer expired and reset the station.
     Watchdog => "Watchdog",
   }
 }
 
 wire_enum! {
+  /// Token types defined by OCPP 2.0.1 for `idToken.type`.
+  /// OCPP 2.1 also permits types outside this list.
   pub enum IdTokenType {
+    /// Identifier assigned by the CSMS or another central service.
     Central => "Central",
+    /// E-mobility account identifier defined by ISO 15118.
     EMaid => "eMAID",
+    /// Hexadecimal identifier of an ISO 14443 proximity card.
     Iso14443 => "ISO14443",
+    /// Hexadecimal identifier of an ISO 15693 vicinity card.
     Iso15693 => "ISO15693",
+    /// Private code entered by the driver, such as a PIN.
     KeyCode => "KeyCode",
+    /// Identifier generated locally by the station.
     Local => "Local",
+    /// MAC address of the vehicle's communication controller.
     MacAddress => "MacAddress",
+    /// No authorization is possible and the token value is empty.
     NoAuthorization => "NoAuthorization",
   }
 }
@@ -1222,55 +1285,98 @@ impl StopReason {
 }
 
 wire_enum! {
+  /// Cause of an OCPP 2.x `TransactionEvent`, independent of whether the
+  /// event starts, updates, or ends the transaction.
   pub enum TransactionTriggerReason {
+    /// The station detected a fault or other abnormal condition.
     AbnormalCondition => "AbnormalCondition",
+    /// The driver or vehicle obtained permission to charge.
     Authorized => "Authorized",
+    /// The station detected a vehicle connected by cable.
     CablePluggedIn => "CablePluggedIn",
+    /// An external controller changed the charging rate significantly.
     ChargingRateChanged => "ChargingRateChanged",
+    /// The charging state changed, for example when charging paused.
     ChargingStateChanged => "ChargingStateChanged",
+    /// The transaction reached its maximum cost (OCPP 2.1).
     CostLimitReached => "CostLimitReached",
+    /// The CSMS withdrew authorization in a transaction event response.
     Deauthorized => "Deauthorized",
+    /// The transaction reached its energy limit.
     EnergyLimitReached => "EnergyLimitReached",
+    /// Communication with the vehicle stopped.
     EvCommunicationLost => "EVCommunicationLost",
+    /// The vehicle did not connect before the deadline.
     EvConnectTimeout => "EVConnectTimeout",
+    /// A sensor detected the vehicle leaving the charging bay.
     EvDeparted => "EVDeparted",
+    /// The station detected a vehicle in the charging bay.
     EvDetected => "EVDetected",
+    /// A cost, time, energy, or charge limit was set or changed (OCPP 2.1).
     LimitSet => "LimitSet",
+    /// A meter sample was due at a wall-clock boundary.
     MeterValueClock => "MeterValueClock",
+    /// The periodic meter sampling interval elapsed.
     MeterValuePeriodic => "MeterValuePeriodic",
+    /// The vehicle's power transfer mode changed (OCPP 2.1).
     OperationModeChanged => "OperationModeChanged",
+    /// The CSMS requested a transaction start.
     RemoteStart => "RemoteStart",
+    /// The CSMS requested a transaction stop.
     RemoteStop => "RemoteStop",
+    /// The CSMS requested a station reset.
     ResetCommand => "ResetCommand",
+    /// The station is reporting an updated running cost (OCPP 2.1).
     RunningCost => "RunningCost",
+    /// The meter supplied signed data.
     SignedDataReceived => "SignedDataReceived",
+    /// The battery reached the transaction's charge limit (OCPP 2.1).
     SocLimitReached => "SoCLimitReached",
+    /// The driver obtained permission to stop charging.
     StopAuthorized => "StopAuthorized",
+    /// The tariff for the active transaction changed (OCPP 2.1).
     TariffChanged => "TariffChanged",
+    /// The driver declined the transaction tariff (OCPP 2.1).
     TariffNotAccepted => "TariffNotAccepted",
+    /// The transaction reached its charging time limit.
     TimeLimitReached => "TimeLimitReached",
+    /// The CSMS requested an event through `TriggerMessage`.
     Trigger => "Trigger",
+    /// The transaction resumed after a reset or power outage (OCPP 2.1).
     TxResumed => "TxResumed",
+    /// The CSMS requested that the connector be unlocked.
     UnlockCommand => "UnlockCommand",
   }
 }
 
 wire_enum! {
+  /// Circumstance in which a meter reading was taken.
   pub enum ReadingContext {
+    /// Charging was interrupted.
     InterruptionBegin => "Interruption.Begin",
+    /// Charging resumed after an interruption.
     InterruptionEnd => "Interruption.End",
+    /// The sample aligns with a wall-clock boundary.
     SampleClock => "Sample.Clock",
+    /// The sample belongs to a periodic series.
     SamplePeriodic => "Sample.Periodic",
+    /// The sample records the opening reading of a transaction.
     TransactionBegin => "Transaction.Begin",
+    /// The sample records the closing reading of a transaction.
     TransactionEnd => "Transaction.End",
+    /// The CSMS requested a reading through `TriggerMessage`.
     Trigger => "Trigger",
+    /// No standard context describes why the reading was taken.
     Other => "Other",
   }
 }
 
 wire_enum! {
+  /// Encoding of the string in an OCPP 1.6 `SampledValue.value` field.
   pub enum SampledValueFormat {
+    /// Numeric text, the default when the format is omitted.
     Raw => "Raw",
+    /// A signed binary data block encoded as hexadecimal text.
     SignedData => "SignedData",
   }
 }
@@ -1427,6 +1533,7 @@ impl Measurand {
       .find(|measurand| measurand.as_str().eq_ignore_ascii_case(value))
   }
 
+  /// Quantities available for OCPP 1.6 meter samples.
   const V1_6: &'static [Self] = &[
     Self::EnergyActiveExportRegister,
     Self::EnergyActiveImportRegister,
@@ -1452,6 +1559,7 @@ impl Measurand {
     Self::Rpm,
   ];
 
+  /// Quantities available for OCPP 2.0.1 meter samples.
   const V2_0_1: &'static [Self] = &[
     Self::CurrentExport,
     Self::CurrentImport,
@@ -1493,16 +1601,27 @@ impl Measurand {
 }
 
 wire_enum! {
+  /// Conductor or pair of conductors associated with a meter sample.
   pub enum MeterValuePhase {
+    /// Measurement on the first phase.
     L1 => "L1",
+    /// Measurement on the second phase.
     L2 => "L2",
+    /// Measurement on the third phase.
     L3 => "L3",
+    /// Measurement on the neutral conductor.
     N => "N",
+    /// First phase relative to neutral.
     L1N => "L1-N",
+    /// Second phase relative to neutral.
     L2N => "L2-N",
+    /// Third phase relative to neutral.
     L3N => "L3-N",
+    /// Measurement between the first and second phases.
     L1L2 => "L1-L2",
+    /// Measurement between the second and third phases.
     L2L3 => "L2-L3",
+    /// Measurement between the third and first phases.
     L3L1 => "L3-L1",
   }
 }
@@ -1532,30 +1651,52 @@ wire_enum! {
 }
 
 wire_enum! {
+  /// Unit symbols accepted by the OCPP 1.6 meter sample schemas.
+  /// The simulator omits the unit when a reading has no matching symbol.
   pub enum MeterUnit {
+    /// Active energy in watt-hours.
     Wh => "Wh",
+    /// Active energy in kilowatt-hours.
     KWh => "kWh",
+    /// Reactive energy in var-hours.
     Varh => "varh",
+    /// Reactive energy in kilovar-hours.
     Kvarh => "kvarh",
+    /// Active power in watts.
     W => "W",
+    /// Active power in kilowatts.
     KW => "kW",
+    /// Apparent power in volt-amperes.
     Va => "VA",
+    /// Apparent power in kilovolt-amperes.
     Kva => "kVA",
+    /// Reactive power in volt-amperes reactive.
     Var => "var",
+    /// Reactive power in kilovolt-amperes reactive.
     Kvar => "kvar",
+    /// Electric current in amperes.
     A => "A",
+    /// Electric potential difference in volts.
     V => "V",
+    /// Absolute temperature in kelvins.
     K => "K",
+    /// Legacy spelling of [degrees Celsius](Self::Celsius).
     Celcius => "Celcius",
+    /// Temperature in degrees Celsius, as emitted by the simulator.
     Celsius => "Celsius",
+    /// Temperature in degrees Fahrenheit.
     Fahrenheit => "Fahrenheit",
+    /// Percentage, for example the battery's state of charge.
     Percent => "Percent",
   }
 }
 
 wire_enum! {
+  /// Unit shared by all rate limits in a charging schedule.
   pub enum ChargingRateUnit {
+    /// Current limit in amperes per phase.
     A => "A",
+    /// Total power limit in watts across all phases.
     W => "W",
   }
 }
@@ -1566,32 +1707,59 @@ wire_enum! {
   /// Version-specific names remain distinct so queued events retain the name
   /// selected when they were recorded, including across protocol changes.
   pub enum SecurityEventType {
+    /// The station installed new firmware.
     FirmwareUpdated => "FirmwareUpdated",
+    /// The central system rejected the charge point's credentials (1.6).
     FailedToAuthenticationAtCentralSystem => {
       "FailedToAuthenticationAtCentralSystem"
     },
+    /// The charge point rejected the central system's credentials (1.6).
     CentralSystemFailedToAuthentication => "CentralSystemFailedToAuthentication",
+    /// The CSMS rejected the station's credentials (2.x).
     FailedToAuthenticationAtCsms => "FailedToAuthenticationAtCsms",
+    /// The station rejected the CSMS credentials (2.x).
     CsmsFailedToAuthentication => "CsmsFailedToAuthentication",
+    /// In OCPP 1.6, the charge point's system time changed.
+    /// In OCPP 2.x, the clock adjustment exceeded
+    /// `ClockCtrlr.TimeAdjustmentReportingThreshold`.
     SettingSystemTime => "SettingSystemTime",
+    /// The station booted.
     StartupOfTheDevice => "StartupOfTheDevice",
+    /// The station was reset or restarted.
     ResetOrReboot => "ResetOrReboot",
+    /// The station's security log was cleared.
     SecurityLogWasCleared => "SecurityLogWasCleared",
+    /// A security setting changed, such as the password or profile.
     ReconfigurationOfSecurityParameters => "ReconfigurationOfSecurityParameters",
+    /// The station is running low on memory or storage.
     MemoryExhaustion => "MemoryExhaustion",
+    /// The station received an invalid OCPP message or signature.
     InvalidMessages => "InvalidMessages",
+    /// The station detected a suspected replay of an earlier message.
     AttemptedReplayAttacks => "AttemptedReplayAttacks",
+    /// A sensor detected physical tampering with the station.
     TamperDetectionActivated => "TamperDetectionActivated",
+    /// The firmware signature failed verification.
     InvalidFirmwareSignature => "InvalidFirmwareSignature",
+    /// The certificate used to verify the firmware signature was invalid.
     InvalidFirmwareSigningCertificate => "InvalidFirmwareSigningCertificate",
+    /// The charge point could not verify the central system certificate (1.6).
     InvalidCentralSystemCertificate => "InvalidCentralSystemCertificate",
+    /// The charge point rejected its newly signed certificate (1.6).
     InvalidChargePointCertificate => "InvalidChargePointCertificate",
+    /// The station could not verify the CSMS certificate (2.x).
     InvalidCsmsCertificate => "InvalidCsmsCertificate",
+    /// The station rejected its newly signed certificate (2.x).
     InvalidChargingStationCertificate => "InvalidChargingStationCertificate",
+    /// The station discarded a renewed certificate after a failed connection.
     DiscardedRenewedClientCertificate => "DiscardedRenewedClientCertificate",
+    /// The peer offered an unacceptable TLS version.
     InvalidTlsVersion => "InvalidTLSVersion",
+    /// The peer offered no acceptable TLS cipher suite.
     InvalidTlsCipherSuite => "InvalidTLSCipherSuite",
+    /// A user logged in to the local maintenance interface.
     MaintenanceLoginAccepted => "MaintenanceLoginAccepted",
+    /// A login attempt at the local maintenance interface failed.
     MaintenanceLoginFailed => "MaintenanceLoginFailed",
   }
 }
@@ -1606,54 +1774,94 @@ impl serde::Serialize for SecurityEventType {
 }
 
 wire_enum! {
+  /// Fault codes for OCPP 1.6 `StatusNotification.errorCode`.
+  /// The simulator sends `NoError` even when reporting a `Faulted` status.
   pub enum StatusNotificationErrorCode {
+    /// The connector lock malfunctioned.
     ConnectorLockFailure => "ConnectorLockFailure",
+    /// Communication with the vehicle failed.
     EvCommunicationError => "EVCommunicationError",
+    /// Ground fault protection tripped.
     GroundFailure => "GroundFailure",
+    /// The charge point exceeded its temperature limit.
     HighTemperature => "HighTemperature",
+    /// An internal hardware or software fault occurred.
     InternalError => "InternalError",
+    /// The central system's authorization conflicts with the local list.
     LocalListConflict => "LocalListConflict",
+    /// The charge point reports no specific error.
     NoError => "NoError",
+    /// The fault falls outside the named categories.
     OtherError => "OtherError",
+    /// Overcurrent protection tripped.
     OverCurrentFailure => "OverCurrentFailure",
+    /// The charge point could not read its meter.
     PowerMeterFailure => "PowerMeterFailure",
+    /// The charge point could not operate its power switch.
     PowerSwitchFailure => "PowerSwitchFailure",
+    /// The ID tag reader malfunctioned.
     ReaderFailure => "ReaderFailure",
+    /// A requested reset failed.
     ResetFailure => "ResetFailure",
+    /// Supply voltage fell below the acceptable range.
     UnderVoltage => "UnderVoltage",
+    /// Supply voltage exceeded the acceptable range.
     OverVoltage => "OverVoltage",
+    /// The wireless interface reported a weak signal.
     WeakSignal => "WeakSignal",
   }
 }
 
 wire_enum! {
+  /// Attribute selected by an OCPP 2.x variable read or write.
+  /// The simulator supports `Actual` and `Target` for configuration access.
   pub enum VariableAttributeType {
+    /// Current value, selected by default.
     Actual => "Actual",
+    /// Desired value for the variable.
     Target => "Target",
+    /// Lowest value that may be set.
     MinSet => "MinSet",
+    /// Highest value that may be set.
     MaxSet => "MaxSet",
   }
 }
 
 wire_enum! {
+  /// Protocol error codes for CALLERROR and OCPP 2.1 CALLRESULTERROR frames.
   pub enum OcppErrorCode {
+    /// The recipient does not recognize the action.
     NotImplemented => "NotImplemented",
+    /// The recipient recognizes the action but does not support it.
     NotSupported => "NotSupported",
+    /// An internal failure prevented the recipient from completing the action.
     InternalError => "InternalError",
+    /// The message does not follow the required protocol structure.
     ProtocolError => "ProtocolError",
+    /// A security issue prevented processing.
     SecurityError => "SecurityError",
+    /// The action payload is malformed (OCPP 1.6).
     FormationViolation => "FormationViolation",
+    /// The action payload is malformed (OCPP 2.x).
     FormatViolation => "FormatViolation",
+    /// A field contains a value outside its allowed range or set.
     PropertyConstraintViolation => "PropertyConstraintViolation",
+    /// A field occurs too often or too rarely.
+    /// The simulator also uses this code for duplicate CALL identifiers.
     OccurrenceConstraintViolation => "OccurrenceConstraintViolation",
+    /// A field has the wrong data type.
     TypeConstraintViolation => "TypeConstraintViolation",
+    /// No more specific error code applies.
     GenericError => "GenericError",
+    /// The recipient does not support the frame's message type.
     MessageTypeNotSupported => "MessageTypeNotSupported",
+    /// The recipient could not decode a valid RPC request.
     RpcFrameworkError => "RpcFrameworkError",
   }
 }
 
 impl OcppErrorCode {
+  /// Selects `FormationViolation` for 1.6 and `FormatViolation` for 2.x.
   pub const fn format_violation_for(protocol: OcppVersion) -> Self {
     match protocol {
       OcppVersion::V1_6 => Self::FormationViolation,
@@ -1663,40 +1871,67 @@ impl OcppErrorCode {
 }
 
 wire_enum! {
+  /// Actions the simulator can send to the CSMS in a CALL frame.
   pub enum OutgoingAction {
+    /// Ask the CSMS to validate a credential.
     Authorize => "Authorize",
+    /// Register the station and its firmware with the CSMS.
     BootNotification => "BootNotification",
+    /// Exchange vendor-defined data.
     DataTransfer => "DataTransfer",
+    /// Report progress of a diagnostics upload (OCPP 1.6).
     DiagnosticsStatusNotification => "DiagnosticsStatusNotification",
+    /// Report firmware download or installation progress.
     FirmwareStatusNotification => "FirmwareStatusNotification",
+    /// Confirm connectivity and request the CSMS clock.
     Heartbeat => "Heartbeat",
+    /// Report progress of a requested log upload.
     LogStatusNotification => "LogStatusNotification",
+    /// Send timestamped readings for a connector or EVSE.
     MeterValues => "MeterValues",
+    /// Report a recorded security incident.
     SecurityEventNotification => "SecurityEventNotification",
+    /// Submit a certificate signing request.
     SignCertificate => "SignCertificate",
+    /// Report signed firmware update progress (OCPP 1.6 security extension).
     SignedFirmwareStatusNotification => "SignedFirmwareStatusNotification",
+    /// Report a new transaction and request a CSMS transaction ID (OCPP 1.6).
     StartTransaction => "StartTransaction",
+    /// Report the availability or charging state of a connector or station.
     StatusNotification => "StatusNotification",
+    /// Close a transaction using its CSMS transaction ID (OCPP 1.6).
     StopTransaction => "StopTransaction",
+    /// Report a transaction start, update, or end (OCPP 2.x).
     TransactionEvent => "TransactionEvent",
   }
 }
 
 wire_enum! {
+  /// Certificate roles used in signing requests and the simulated store.
   pub enum CertificateType {
+    /// Root for verifying the central system's certificate (OCPP 1.6).
     CentralSystemRootCertificate => "CentralSystemRootCertificate",
+    /// Root for verifying the CSMS certificate (OCPP 2.x).
     CSMSRootCertificate => "CSMSRootCertificate",
+    /// Client certificate identifying the charge point (OCPP 1.6).
     ChargePointCertificate => "ChargePointCertificate",
+    /// Client certificate identifying the charging station (OCPP 2.x).
     ChargingStationCertificate => "ChargingStationCertificate",
+    /// Root for verifying the manufacturer's signing certificate.
     ManufacturerRootCertificate => "ManufacturerRootCertificate",
+    /// Mobility operator root for verifying vehicle contract certificates.
     MORootCertificate => "MORootCertificate",
+    /// Station certificate for ISO 15118 communication with a vehicle.
     V2GCertificate => "V2GCertificate",
+    /// Station and intermediate certificates, excluding the V2G root.
     V2GCertificateChain => "V2GCertificateChain",
+    /// Trust anchor for the ISO 15118 vehicle-to-grid certificate chain.
     V2GRootCertificate => "V2GRootCertificate",
   }
 }
 
 impl CertificateType {
+  /// Recognizes both protocol spellings for the CSMS root certificate.
   pub const fn is_central_system_root(self) -> bool {
     matches!(
       self,
@@ -1705,6 +1940,7 @@ impl CertificateType {
   }
 }
 
+/// Removes separators and folds ASCII case for token matching.
 fn normalize_wire_identifier(value: &str) -> String {
   value
     .chars()
@@ -1714,34 +1950,61 @@ fn normalize_wire_identifier(value: &str) -> String {
 }
 
 // Preserve explicit protocol version formatting for type names.
+/// CSMS requests handled by the OCPP 1.6 dispatcher.
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IncomingAction_V1_6 {
+  /// Release a reservation by ID.
   CancelReservation,
+  /// Deliver a signed certificate chain.
   CertificateSigned,
+  /// Change the operational state of a connector or the station.
   ChangeAvailability,
+  /// Write a single configuration key.
   ChangeConfiguration,
+  /// Clear cached authorization decisions.
   ClearCache,
+  /// Remove charging profiles matching the supplied criteria.
   ClearChargingProfile,
+  /// Exchange a vendor-defined payload.
   DataTransfer,
+  /// Remove a certificate identified by its hash data.
   DeleteCertificate,
+  /// Trigger a notification or signing request via the security extension.
   ExtendedTriggerMessage,
+  /// Read the combined charging limits for a time window.
   GetCompositeSchedule,
+  /// Read selected configuration keys or all known keys.
   GetConfiguration,
+  /// Request a diagnostics file upload.
   GetDiagnostics,
+  /// List installed certificates by their hash data.
   GetInstalledCertificateIds,
+  /// Read the local authorization list version.
   GetLocalListVersion,
+  /// Request a log upload and track it by request ID.
   GetLog,
+  /// Start a transaction with the supplied ID tag.
   RemoteStartTransaction,
+  /// Stop a transaction by its CSMS-assigned ID.
   RemoteStopTransaction,
+  /// Reserve a connector for an ID tag.
   ReserveNow,
+  /// Request a charge point restart.
   Reset,
+  /// Add a certificate to the simulated store.
   InstallCertificate,
+  /// Update the local authorization list.
   SendLocalList,
+  /// Apply charging limits to a connector or the station.
   SetChargingProfile,
+  /// Request installation of signed firmware.
   SignedUpdateFirmware,
+  /// Request an immediate charge point message.
   TriggerMessage,
+  /// Release the cable lock on a connector.
   UnlockConnector,
+  /// Request a firmware update.
   UpdateFirmware,
 }
 
@@ -1787,31 +2050,55 @@ impl IncomingAction_V1_6 {
 }
 
 // Preserve explicit protocol version formatting for type names.
+/// CSMS requests handled by the OCPP 2.x dispatcher.
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IncomingAction_V2_X {
+  /// Release a reservation by ID.
   CancelReservation,
+  /// Deliver a signed certificate chain.
   CertificateSigned,
+  /// Change the operational state of the station, EVSE, or connector.
   ChangeAvailability,
+  /// Clear cached authorization decisions.
   ClearCache,
+  /// Remove charging profiles matching the supplied criteria.
   ClearChargingProfile,
+  /// Exchange a vendor-defined payload.
   DataTransfer,
+  /// Remove a certificate identified by its hash data.
   DeleteCertificate,
+  /// Read the combined charging limits for a time window.
   GetCompositeSchedule,
+  /// List installed certificates by their hash data.
   GetInstalledCertificateIds,
+  /// Read the local authorization list version.
   GetLocalListVersion,
+  /// Request a log upload and track it by request ID.
   GetLog,
+  /// Read attributes from the station's device model.
   GetVariables,
+  /// Add a certificate to the simulated store.
   InstallCertificate,
+  /// Start a transaction and associate it with a remote start ID.
   RequestStartTransaction,
+  /// Stop a transaction by its station-assigned ID.
   RequestStopTransaction,
+  /// Reserve charging capacity for an ID token.
   ReserveNow,
+  /// Request an immediate or deferred restart.
   Reset,
+  /// Update the local authorization list.
   SendLocalList,
+  /// Apply charging limits to an EVSE or the station.
   SetChargingProfile,
+  /// Write attributes in the station's device model.
   SetVariables,
+  /// Request an immediate charge point message.
   TriggerMessage,
+  /// Release the cable lock on a connector.
   UnlockConnector,
+  /// Request a firmware update.
   UpdateFirmware,
 }
 
@@ -1861,14 +2148,21 @@ impl IncomingAction_V2_X {
 }
 
 // Preserve explicit protocol version formatting for type names.
+/// Messages selectable by OCPP 1.6 `TriggerMessage`.
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerMessage_V1_6 {
+  /// Repeat boot registration.
   BootNotification,
+  /// Report the diagnostics upload state.
   DiagnosticsStatusNotification,
+  /// Report firmware update progress.
   FirmwareStatusNotification,
+  /// Send a heartbeat immediately.
   Heartbeat,
+  /// Report current meter samples.
   MeterValues,
+  /// Report connector availability and charging state.
   StatusNotification,
 }
 
@@ -1890,15 +2184,23 @@ impl TriggerMessage_V1_6 {
 }
 
 // Preserve explicit protocol version formatting for type names.
+/// Messages selectable by OCPP 1.6 `ExtendedTriggerMessage`.
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtendedTriggerMessage_V1_6 {
+  /// Repeat boot registration.
   BootNotification,
+  /// Report firmware update progress.
   FirmwareStatusNotification,
+  /// Send a heartbeat immediately.
   Heartbeat,
+  /// Report log upload progress.
   LogStatusNotification,
+  /// Report current meter samples.
   MeterValues,
+  /// Request signing of a charge point certificate.
   SignChargePointCertificate,
+  /// Report connector availability and charging state.
   StatusNotification,
 }
 
@@ -1919,21 +2221,35 @@ impl ExtendedTriggerMessage_V1_6 {
 }
 
 // Preserve explicit protocol version formatting for type names.
+/// Message triggers recognized by OCPP 2.x, including 2.1 additions.
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerMessage_V2_X {
+  /// Repeat boot registration.
   BootNotification,
+  /// Report firmware update progress.
   FirmwareStatusNotification,
+  /// Send a heartbeat immediately.
   Heartbeat,
+  /// Report log upload progress.
   LogStatusNotification,
+  /// Report current meter samples.
   MeterValues,
+  /// Report firmware publication progress.
   PublishFirmwareStatusNotification,
+  /// Request signing of a combined station and V2G certificate.
   SignCombinedCertificate,
+  /// Request signing of a charging station certificate.
   SignChargingStationCertificate,
+  /// Request signing of a V2G certificate for ISO 15118-20 in OCPP 2.1.
   SignV2G20Certificate,
+  /// Request signing of a V2G certificate.
   SignV2GCertificate,
+  /// Report connector availability, mapping charging phases to `Occupied`.
   StatusNotification,
+  /// Report an event for an active transaction.
   TransactionEvent,
+  /// Invoke a custom trigger in OCPP 2.1.
   CustomTrigger,
 }
 
@@ -2002,118 +2318,230 @@ wire_enum! {
   }
 }
 
+/// Status tokens shared across OCPP actions and protocol versions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResponseStatus {
+  /// The request was accepted.
   Accepted,
+  /// The new request superseded an earlier one.
   AcceptedCanceled,
+  /// The connector can accept a vehicle.
   Available,
+  /// The log transfer reported a malformed message.
   BadMessage,
+  /// The authorization token is blocked.
   Blocked,
+  /// The settlement was canceled.
   Canceled,
+  /// The certificate chain failed validation.
   CertChainError,
+  /// The certificate is past its validity period.
   CertificateExpired,
+  /// The issuer revoked the authorization certificate.
   CertificateRevoked,
+  /// Energy is flowing between the station and the vehicle.
   Charging,
+  /// The downloaded firmware passed its checksum check.
   ChecksumVerified,
+  /// The token already has an ongoing transaction.
   ConcurrentTx,
+  /// A tariff condition is unsupported.
   ConditionNotSupported,
+  /// The supplied EMAID is invalid, unknown, expired, or blocked.
   ContractCancelled,
+  /// Certificate status comes from a revocation list.
   Crl,
+  /// The firmware download completed.
   Downloaded,
+  /// The firmware download failed.
   DownloadFailed,
+  /// The station is fetching firmware.
   Downloading,
+  /// An active download prevents firmware removal.
   DownloadOngoing,
+  /// The firmware download is suspended.
   DownloadPaused,
+  /// The firmware download is planned for a later time.
   DownloadScheduled,
+  /// An equivalent variable monitor already exists.
   Duplicate,
+  /// The tariff identifier is already in use.
   DuplicateTariffId,
+  /// No entries matched the report request.
   EmptyResultSet,
+  /// The authorization or reservation has expired.
   Expired,
+  /// The operation failed without a more specific status.
   Failed,
+  /// A fault prevents use of the connector.
   Faulted,
+  /// Charging has ended and the connector is still in use.
   Finishing,
+  /// The certificate status check found no revocation.
   Good,
+  /// No transfer or update is in progress.
   Idle,
+  /// The requested availability disables service.
   Inoperative,
+  /// The firmware could not be installed.
   InstallationFailed,
+  /// The firmware installation completed.
   Installed,
+  /// The station is applying the firmware.
   Installing,
+  /// The station requires a reboot to install or activate the firmware.
   InstallRebooting,
+  /// Firmware installation is deferred until the scheduled time.
   InstallScheduled,
+  /// Firmware verification failed, preventing installation.
   InstallVerificationFailed,
+  /// The submitted value or token is invalid.
   Invalid,
+  /// The firmware signing certificate is invalid.
   InvalidCertificate,
+  /// The firmware checksum did not match.
   InvalidChecksum,
+  /// The firmware signature failed verification.
   InvalidSignature,
+  /// The station cannot display the requested language.
   LanguageNotSupported,
+  /// No certificate is available for authorization.
   NoCertificateAvailable,
+  /// No charging profile is available for the EV's needs.
   NoChargingProfile,
+  /// The token has insufficient credit.
   NoCredit,
+  /// The transaction tariff cannot change currency.
   NoCurrencyChange,
+  /// No firmware is available to unpublish.
   NoFirmware,
+  /// No profile is available for priority charging.
   NoProfile,
+  /// No charging profiles matched the query.
   NoProfiles,
+  /// The token cannot be used with this type of EVSE.
   NotAllowedTypeEVSE,
+  /// No tariff matched the request.
   NoTariff,
+  /// The token cannot be used at this location.
   NotAtThisLocation,
+  /// The token cannot be used at this time.
   NotAtThisTime,
+  /// The requested resource could not be located.
   NotFound,
+  /// The requested trigger is unimplemented.
   NotImplemented,
+  /// The reservation was consumed, but no transaction started.
   NoTransaction,
+  /// The vehicle is preconditioning its battery before moving to `Ready`.
   NotReady,
+  /// The requested feature is unsupported.
   NotSupported,
+  /// The variable lacks the requested attribute type.
   NotSupportedAttributeType,
+  /// The display cannot render the requested message format.
   NotSupportedMessageFormat,
+  /// The transfer does not support the requested operation.
   NotSupportedOperation,
+  /// The display cannot honor the requested priority.
   NotSupportedPriority,
+  /// The display cannot use the requested state.
   NotSupportedState,
+  /// The connector is already in use.
   Occupied,
+  /// Certificate status comes from an OCSP responder.
   Ocsp,
+  /// An authorized transaction prevents unlocking.
   OngoingAuthorizedTransaction,
+  /// The requested availability enables service.
   Operative,
+  /// The CSMS deferred boot registration.
   Pending,
+  /// The log transfer was denied access.
   PermissionDenied,
+  /// The battery has not been preconditioned and cannot yet follow a setpoint.
+  /// See OCPP 2.1 Edition 1, Part 2, section 3.79 for how this differs from
+  /// `NotReady`.
   Preconditioning,
+  /// The connector is in use before charging begins.
   Preparing,
+  /// The CSMS is gathering information to prepare a charging schedule.
   Processing,
+  /// The firmware is available for download.
   Published,
+  /// The firmware could not be published.
   PublishFailed,
+  /// The battery is ready according to the preconditioning check.
   Ready,
+  /// A restart is required for the change to take effect.
   RebootRequired,
+  /// The recipient declined the request.
   Rejected,
+  /// The reservation was removed.
   Removed,
+  /// The connector is held for a reservation.
   Reserved,
+  /// The certificate status check reported revocation.
   Revoked,
+  /// The firmware signing certificate has been revoked.
   RevokedCertificate,
+  /// The action was accepted for later execution.
   Scheduled,
+  /// The payment was settled.
   Settled,
+  /// The authorization signature could not be verified.
   SignatureError,
+  /// The firmware signature passed verification.
   SignatureVerified,
+  /// The vehicle has paused energy transfer.
   SuspendedEV,
+  /// The EVSE has paused energy transfer.
   SuspendedEVSE,
+  /// The tariff contains too many elements.
   TooManyElements,
+  /// The tariff change targets a missing transaction.
   TxNotFound,
+  /// The connector is out of service.
   Unavailable,
+  /// The recipient cannot identify the resource or determine its state.
   Unknown,
+  /// The device model lacks the requested component.
   UnknownComponent,
+  /// The station does not recognize the connector ID.
   UnknownConnector,
+  /// The vendor does not recognize this message ID.
   UnknownMessageId,
+  /// The display request refers to an unknown transaction.
   UnknownTransaction,
+  /// The component lacks the requested variable.
   UnknownVariable,
+  /// The recipient does not recognize this vendor ID.
   UnknownVendorId,
+  /// The connector lock was released.
   Unlocked,
+  /// The connector lock could not be released.
   UnlockFailed,
+  /// The firmware is no longer published.
   Unpublished,
+  /// The recipient cannot handle the requested capability.
   Unsupported,
+  /// The variable cannot use the requested monitor type.
   UnsupportedMonitorType,
+  /// The file upload completed.
   Uploaded,
+  /// The diagnostics upload failed.
   UploadFailed,
+  /// The log upload failed.
   UploadFailure,
+  /// The station is sending the requested file.
   Uploading,
+  /// The local list version conflicts with the update.
   VersionMismatch,
+  /// The attribute can be set but cannot be read.
   WriteOnly,
 }
 
+/// Supplies one spelling table to both status conversions.
 macro_rules! response_status_map {
   ($callback:ident, $value:expr) => {
     $callback! {
@@ -2230,6 +2658,7 @@ macro_rules! response_status_map {
   };
 }
 
+/// Generates the exhaustive mapping from status variants to wire strings.
 macro_rules! response_status_as_str_impl {
   ($value:expr; $($variant:ident => $token:literal,)*) => {
     match $value {
@@ -2238,6 +2667,7 @@ macro_rules! response_status_as_str_impl {
   };
 }
 
+/// Generates the reverse lookup, returning `None` for unknown strings.
 macro_rules! response_status_parse_impl {
   ($value:expr; $($variant:ident => $token:literal,)*) => {
     match $value {
@@ -2259,36 +2689,61 @@ impl ResponseStatus {
   }
 }
 
+/// Decoded OCPP-J envelope before action-specific payload validation.
 #[derive(Debug, Clone)]
 pub enum OcppFrame {
+  /// Request for a named action.
   Call {
+    /// Identifier the peer must echo in its response.
     message_id: String,
+    /// Wire name used to dispatch the request.
     action: String,
+    /// Action-specific request body.
     payload: Value,
   },
+  /// Response to a call that completed without a protocol error.
   CallResult {
+    /// Identifier of the original call.
     message_id: String,
+    /// Action-specific response body, which may still indicate rejection.
     payload: Value,
   },
+  /// Protocol error reported in place of a result.
   CallError {
+    /// Identifier of the failed call.
     message_id: String,
+    /// Machine-readable OCPP error token.
     code: String,
+    /// Human-readable explanation from the peer.
     description: String,
+    /// Additional error data supplied by the peer.
     details: Value,
   },
+  /// OCPP 2.1 report of a failure processing a CALLRESULT.
   CallResultError {
+    /// Identifier of the call whose result failed validation.
     message_id: String,
+    /// Machine-readable OCPP error token.
     code: String,
+    /// Human-readable explanation from the peer.
     description: String,
+    /// Additional error data supplied by the peer.
     details: Value,
   },
+  /// OCPP 2.1 one-way message.
   Send {
+    /// Identifier assigned by the sender.
     message_id: String,
+    /// Wire name of the one-way action.
     action: String,
+    /// Action-specific message body.
     payload: Value,
   },
+  /// Unrecognized message type retained for error reporting.
   Unsupported {
+    /// Numeric discriminator from the frame.
     message_type: i64,
+    /// Identifier recovered from the frame, if present.
     message_id: Option<String>,
   },
 }
@@ -2463,6 +2918,7 @@ fn parse_nullable_object(value: &Value) -> Result<Value, String> {
   }
 }
 
+/// Copies a message ID after checking its character limit.
 fn validate_message_id(value: &str) -> Result<String, String> {
   if value.chars().count() > OCPP_MESSAGE_ID_MAX_CHARS {
     return Err(format!(

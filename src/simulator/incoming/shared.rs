@@ -1,3 +1,5 @@
+//! Implements request behavior shared across OCPP dialects.
+
 use super::super::{
   ChargingRateUnit, ConnectorStatus, Engine, ResponseStatus, Result, Value,
   anyhow,
@@ -273,6 +275,7 @@ impl Engine {
     Some((limit, unit))
   }
 
+  /// Reads the first schedule's rate unit, defaulting to watts when omitted.
   fn profile_charging_rate_unit(profile: &Value) -> Result<ChargingRateUnit> {
     let schedule =
       profile.get("chargingSchedule").map_or(profile, |schedule| {

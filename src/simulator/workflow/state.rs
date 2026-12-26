@@ -1,3 +1,5 @@
+//! Maintains live configuration, charging limits, and connector state.
+
 use super::super::types::{SecurityProfileFallback, SecurityReconnectPlan};
 use super::super::{
   CertificateType, ConfigurationEntry, ConfigurationKey, ConfigurationOrigin,
@@ -10,6 +12,7 @@ use crate::ocpp::{
   parse_file_transfer_protocols,
 };
 
+/// Upper bound in bytes for the configurable signed chain size.
 const MAX_CERTIFICATE_CHAIN_SIZE: usize = 10_000;
 
 impl Engine {
@@ -41,6 +44,7 @@ impl Engine {
     ResponseStatus::Accepted
   }
 
+  /// Updates the interval and restarts the ticker only if already running.
   fn set_heartbeat_configuration(
     &mut self,
     key: ConfigurationKey,
@@ -61,6 +65,7 @@ impl Engine {
     Some(ResponseStatus::Accepted)
   }
 
+  /// Routes security keys and their aliases to the corresponding state updates.
   fn set_security_configuration(
     &mut self,
     key: ConfigurationKey,
@@ -94,6 +99,7 @@ impl Engine {
     Some(status)
   }
 
+  /// Updates the masked password aliases and requests a reconnect.
   fn set_basic_auth_password(
     &mut self,
     value: &str,
@@ -119,6 +125,7 @@ impl Engine {
     ResponseStatus::Accepted
   }
 
+  /// Checks profile change rules and saves the old profile for recovery.
   fn set_security_profile(
     &mut self,
     value: &str,
@@ -168,6 +175,7 @@ impl Engine {
     ResponseStatus::Accepted
   }
 
+  /// Checks credentials and certificates required by the new profile.
   fn security_profile_prerequisites_met(&self, profile: u8) -> bool {
     if matches!(profile, 1 | 2) {
       if self.validated_basic_auth_identity(profile).is_err() {
@@ -193,6 +201,7 @@ impl Engine {
     true
   }
 
+  /// Checks for a configured CA file or a simulated CSMS root certificate.
   fn has_central_system_root_certificate(&self) -> bool {
     self.config.ca_cert_path.is_some()
       || self.security.certificates.iter().any(|item| {
@@ -201,11 +210,13 @@ impl Engine {
       })
   }
 
+  /// Checks that both client certificate and private key paths are configured.
   fn has_charge_point_certificate(&self) -> bool {
     self.config.client_cert_path.is_some()
       && self.config.client_key_path.is_some()
   }
 
+  /// Updates the policy for retaining a fallback CSMS root.
   fn set_additional_root_certificate_check(
     &mut self,
     value: &str,
@@ -223,6 +234,7 @@ impl Engine {
     ResponseStatus::Accepted
   }
 
+  /// Validates the chain size and updates both configuration aliases.
   fn set_certificate_chain_size(
     &mut self,
     value: &str,
@@ -249,6 +261,7 @@ impl Engine {
     ResponseStatus::Accepted
   }
 
+  /// Schedules a reconnect and fallback policy for an active session.
   fn request_security_reconnect(
     &mut self,
     fallback_security_profile: SecurityProfileFallback,
@@ -261,6 +274,7 @@ impl Engine {
     }
   }
 
+  /// Replaces the vendor-derived organization and updates both name aliases.
   fn set_security_organization_name(
     &mut self,
     value: &str,
@@ -280,6 +294,7 @@ impl Engine {
     ResponseStatus::Accepted
   }
 
+  /// Replaces the transfer scheme list after checking that it is nonempty.
   fn set_supported_file_transfer_protocols(
     &mut self,
     value: &str,
@@ -814,6 +829,7 @@ impl Engine {
   }
 }
 
+/// Recognizes the words `true` and `false` regardless of ASCII case.
 fn parse_bool(value: &str) -> Option<bool> {
   if value.eq_ignore_ascii_case("true") {
     Some(true)

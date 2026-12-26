@@ -14,7 +14,9 @@ use super::{BootRegistrationStatus, ConfigurationOrigin};
 use crate::metering::MeterReading;
 use crate::ocpp::{ConfigurationKey, ConnectorStatus, OcppVersion};
 
+/// Number of events the broadcast channel retains for slow subscribers.
 const EVENT_CAPACITY: usize = 256;
+/// Allocates process-local simulator IDs independently of event sequences.
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 /// Identifies one simulator instance within this process.
@@ -136,6 +138,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+  /// Creates the disconnected snapshot populated during engine initialization.
   pub(super) fn empty(protocol: OcppVersion) -> Self {
     Self {
       profile: None,
@@ -415,7 +418,9 @@ impl Events {
 /// shutdown, [`snapshot`](Self::snapshot) still returns the final state.
 #[derive(Clone)]
 pub struct Observations {
+  /// Last published state, retained after the runtime shuts down.
   latest: Arc<Mutex<PublishedSnapshot>>,
+  /// Weak link to the instance's event stream.
   sink: EventSink,
 }
 
@@ -426,6 +431,7 @@ impl Observations {
     self.sink.id
   }
 
+  /// Returns a publisher for operation progress that can outlive the runtime.
   pub(super) fn event_sink(&self) -> EventSink {
     self.sink.clone()
   }
@@ -495,28 +501,38 @@ impl Observations {
   }
 }
 
+/// Coordinates snapshot updates and event delivery for one instance.
 #[derive(Debug)]
 struct Bus {
+  /// Instance stamped on each event.
   id: InstanceId,
+  /// Monotonic origin for elapsed event times.
   started: Instant,
+  /// Broadcasts each ordered event to current subscribers.
   sender: broadcast::Sender<Event>,
+  /// State and sequence observed together by snapshot readers.
   latest: Arc<Mutex<PublishedSnapshot>>,
-  // A submission can also complete during task destruction. Serialize
-  // publications until all events in the current batch have been sent.
+  /// Keeps each event batch together even if a submission completes during
+  /// task destruction.
   publish_order: Mutex<()>,
 }
 
+/// State paired with the last event sequence it includes.
 #[derive(Debug, Clone)]
 struct PublishedSnapshot {
+  /// Shared state copied on the next write if readers still hold it.
   snapshot: Arc<Snapshot>,
+  /// Inclusive sequence of this publication, initially zero.
   sequence: u64,
 }
 
 impl Bus {
+  /// Publishes a single event without changing the snapshot contents.
   fn emit(&self, kind: EventKind) {
     self.publish(|_| std::iter::once(kind));
   }
 
+  /// Commits the snapshot and reserves a sequence range before broadcasting.
   fn publish<I>(&self, update: impl FnOnce(&mut Arc<Snapshot>) -> I)
   where
     I: ExactSizeIterator<Item = EventKind>,
@@ -552,15 +568,19 @@ impl Bus {
 /// Operation handles can publish without extending the runtime's lifetime.
 #[derive(Debug, Clone)]
 pub(crate) struct EventSink {
+  /// Instance identity retained even after shutdown.
   id: InstanceId,
+  /// Non-owning link that lets shutdown close the event stream.
   bus: Weak<Bus>,
 }
 
 impl EventSink {
+  /// Returns the instance that owns this stream.
   pub(crate) fn id(&self) -> InstanceId {
     self.id
   }
 
+  /// Publishes an event if the instance is still running.
   pub(crate) fn emit(&self, kind: EventKind) {
     if let Some(bus) = self.bus.upgrade() {
       bus.emit(kind);
@@ -568,14 +588,17 @@ impl EventSink {
   }
 }
 
+/// Engine-owned publisher that records shutdown when dropped.
 #[derive(Debug)]
 pub(crate) struct Publisher {
+  /// Shared publication state kept alive by the engine.
   bus: Arc<Bus>,
-  // The request referenced by a reply during dispatch of the current frame.
+  /// Request used to correlate replies during inbound dispatch.
   pub(crate) reply_to: Option<PendingRequest>,
 }
 
 impl Publisher {
+  /// Creates a publisher, snapshot handle, and initial event subscription.
   pub(crate) fn new(protocol: OcppVersion) -> (Self, Observations, Events) {
     let (sender, receiver) = broadcast::channel(EVENT_CAPACITY);
     let latest = Arc::new(Mutex::new(PublishedSnapshot {
@@ -601,6 +624,7 @@ impl Publisher {
     (publisher, observations, Events(receiver))
   }
 
+  /// Returns a weak publisher for independent operation handles.
   pub(crate) fn events(&self) -> EventSink {
     EventSink {
       id: self.bus.id,
@@ -608,10 +632,12 @@ impl Publisher {
     }
   }
 
+  /// Adds an event to the instance's ordered stream.
   pub(crate) fn emit(&self, kind: EventKind) {
     self.bus.emit(kind);
   }
 
+  /// Publishes a connection transition only when the state changes.
   pub(crate) fn set_connection(&self, connection: ConnectionState) {
     if self.latest().connection == connection {
       return;
@@ -622,6 +648,7 @@ impl Publisher {
     });
   }
 
+  /// Shares the latest snapshot without copying its contents.
   pub(super) fn latest(&self) -> Arc<Snapshot> {
     let state = self
       .bus

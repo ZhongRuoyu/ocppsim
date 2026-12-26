@@ -1,3 +1,5 @@
+//! Exercises the simulator against a local WebSocket CSMS.
+
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -21,19 +23,29 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::{WebSocketStream, accept_hdr_async};
 
+/// Maximum wait for a single test exchange or observable state change.
 const DEADLINE: Duration = Duration::from_secs(3);
+/// Fixed CSMS clock value for reproducible responses.
 const NOW: &str = "2026-12-01T00:00:00Z";
 
+/// Local CSMS peer paired with the simulator and its observation stream.
 struct Csms {
+  /// Owns the station task until the test shuts it down.
   simulator: Simulator,
+  /// Submits station commands and reads snapshots during an exchange.
   handle: SimulatorHandle,
+  /// Listening socket retained so the station can reconnect to the same URL.
   listener: TcpListener,
+  /// CSMS end of the current OCPP session.
   socket: WebSocketStream<TcpStream>,
+  /// Subscription opened at simulator startup.
   events: Events,
+  /// Events consumed so far, in publication order.
   history: Vec<Event>,
 }
 
 impl Csms {
+  /// Registers a station with the selected dialect and outbound queue limit.
   async fn connect(protocol: OcppVersion, queue_limit: usize) -> Self {
     Self::connect_with(
       SimulatorSettings::builder().protocol(protocol),
@@ -42,6 +54,7 @@ impl Csms {
     .await
   }
 
+  /// Registers a station with custom settings on a fresh loopback port.
   async fn connect_with(
     builder: SimulatorSettingsBuilder,
     queue_limit: usize,
@@ -50,6 +63,9 @@ impl Csms {
     Self::connect_on(listener, builder, queue_limit).await
   }
 
+  /// Accepts registration and stops heartbeats.
+  /// Drains up to two initial status reports for OCPP 1.6 or one for 2.x.
+  /// Reports for additional connectors may remain pending.
   async fn connect_on(
     listener: TcpListener,
     builder: SimulatorSettingsBuilder,
@@ -84,6 +100,7 @@ impl Csms {
     peer
   }
 
+  /// Completes the handshake and leaves the boot exchange to the caller.
   async fn open_on(
     listener: TcpListener,
     builder: SimulatorSettingsBuilder,
@@ -115,6 +132,7 @@ impl Csms {
     }
   }
 
+  /// Checks the station's proposed subprotocol and echoes it in the handshake.
   async fn accept(
     listener: &TcpListener,
     protocol: OcppVersion,
@@ -140,6 +158,7 @@ impl Csms {
       .unwrap()
   }
 
+  /// Reads the next JSON frame, skipping WebSocket pings and pongs.
   async fn frame(&mut self) -> Value {
     timeout(DEADLINE, async {
       loop {
@@ -154,6 +173,7 @@ impl Csms {
     .expect("simulator should send a frame")
   }
 
+  /// Sends a JSON value as one WebSocket text message.
   async fn send(&mut self, frame: Value) {
     self
       .socket
@@ -162,10 +182,12 @@ impl Csms {
       .unwrap();
   }
 
+  /// Sends a CALLRESULT with the request's message ID.
   async fn reply(&mut self, request: &Value, payload: Value) {
     self.send(json!([3, request[1], payload])).await;
   }
 
+  /// Waits for the requested CALL while answering routine station traffic.
   async fn call(&mut self, action: &str) -> Value {
     timeout(DEADLINE, async {
       loop {
@@ -181,6 +203,7 @@ impl Csms {
     .expect("expected request action")
   }
 
+  /// Answers status reports and heartbeats and fails on unexpected actions.
   async fn reply_background(&mut self, frame: &Value) {
     let payload = match frame[2].as_str().unwrap() {
       "StatusNotification" => json!({}),
@@ -190,6 +213,7 @@ impl Csms {
     self.reply(frame, payload).await;
   }
 
+  /// Waits for a CSMS command's result and returns its payload.
   async fn response(&mut self, id: &str) -> Value {
     timeout(DEADLINE, async {
       loop {
@@ -205,6 +229,7 @@ impl Csms {
     .expect("expected remote-command response")
   }
 
+  /// Records events through the first match and returns the matching event.
   async fn event(&mut self, predicate: impl Fn(&Event) -> bool) -> Event {
     timeout(DEADLINE, async {
       loop {
@@ -220,6 +245,7 @@ impl Csms {
     .expect("expected structured event")
   }
 
+  /// Checks that the registration event and the snapshot agree.
   async fn expect_registration(&mut self, expected: BootRegistrationStatus) {
     self
       .event(|event| {
@@ -234,6 +260,7 @@ impl Csms {
     );
   }
 
+  /// Replies to a CALL and checks the receipt against its action and wire ID.
   async fn exchange(
     &mut self,
     mut operation: Operation,
@@ -249,6 +276,7 @@ impl Csms {
     (operation.id(), request)
   }
 
+  /// Waits until the operation's request enters the outbound queue.
   async fn wait_queued(&mut self, id: OperationId) {
     self
       .event(|event| {
@@ -258,6 +286,7 @@ impl Csms {
       .await;
   }
 
+  /// Shuts down the station, drains events, and verifies their order.
   async fn finish(mut self) -> Vec<Event> {
     timeout(DEADLINE, self.simulator.shutdown())
       .await
@@ -282,6 +311,7 @@ impl Csms {
     self.history
   }
 
+  /// Accepts a station-initiated start and checks its receipt and snapshot.
   async fn start_local_transaction(
     &mut self,
     protocol: OcppVersion,
@@ -322,6 +352,7 @@ impl Csms {
     (operation, request)
   }
 
+  /// Sets connector 1's energy to 12,000 Wh and checks the snapshot.
   async fn update_energy(&mut self) {
     let mut update = self
       .handle
@@ -344,10 +375,12 @@ impl Csms {
   }
 }
 
+/// Accepts registration with a one-hour heartbeat interval.
 fn boot_response() -> Value {
   json!({ "status": "Accepted", "currentTime": NOW, "interval": 3600 })
 }
 
+/// Accepts the credential and assigns transaction ID 42 for OCPP 1.6.
 fn accepted_start_response(protocol: OcppVersion) -> Value {
   if protocol == OcppVersion::V1_6 {
     json!({ "transactionId": 42, "idTagInfo": { "status": "Accepted" } })
@@ -356,6 +389,7 @@ fn accepted_start_response(protocol: OcppVersion) -> Value {
   }
 }
 
+/// Returns the receipt outcome or fails the test if the deadline expires.
 async fn wait_operation(
   operation: &mut Operation,
 ) -> Result<OperationOutcome, OperationError> {
@@ -364,6 +398,7 @@ async fn wait_operation(
     .expect("operation completes within its test deadline")
 }
 
+/// Checks both directions of an exchange and the operation's progress events.
 fn assert_correlated(
   history: &[Event],
   operation: OperationId,
@@ -407,6 +442,7 @@ fn assert_correlated(
   ));
 }
 
+/// Checks transaction IDs and meter values across start, sample, and stop.
 fn assert_transaction_wire(
   protocol: OcppVersion,
   transaction_uid: Option<&str>,
@@ -1174,6 +1210,8 @@ async fn boot_retry_drains_a_queue_blocked_on_registration() {
   }
 }
 
+/// Verifies that a boot retry unblocks a queued start before its triggered
+/// meter report, even when the outbound queue is full.
 async fn check_trigger_behind_queued_start(protocol: OcppVersion) {
   let mut peer = Csms::connect(protocol, 2).await;
   let mut hold = peer.handle.heartbeat().unwrap();

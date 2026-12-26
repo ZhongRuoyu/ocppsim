@@ -1,3 +1,5 @@
+//! Suggests commands and arguments using current simulator metadata.
+
 use crate::ocpp::{
   ConfigurationKey, ConnectorStatus as OcppConnectorStatus, Measurand,
   OcppVersion, StopReason,
@@ -5,24 +7,38 @@ use crate::ocpp::{
 use crate::terminal::adapter::ConfigurationSnapshot;
 use crate::terminal::commands::CommandName;
 
+/// Connector status choices available in OCPP 1.6.
 const STATUS_WORDS_V1_6: &[OcppConnectorStatus] = OcppConnectorStatus::V1_6;
+/// Connector status choices shared by the 2.x versions.
 const STATUS_WORDS_V2_X: &[OcppConnectorStatus] = OcppConnectorStatus::V2_X;
+/// Stop reasons offered for an OCPP 1.6 transaction.
 const STOP_REASON_HINTS_V1_6: &[StopReason] = StopReason::V1_6;
+/// Stop reasons offered for an OCPP 2.0.1 transaction.
 const STOP_REASON_HINTS_V2_0_1: &[StopReason] = StopReason::V2_0_1;
+/// Stop reasons offered for an OCPP 2.1 transaction.
 const STOP_REASON_HINTS_V2_1: &[StopReason] = StopReason::V2_1;
+/// WebSocket schemes suggested alongside connection profiles.
 const CONNECT_URL_PREFIXES: &[&str] = &["ws://", "wss://"];
 
+/// One completion cycle with the surrounding command text preserved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CompletionState {
+  /// Text before the argument or list member being replaced.
   base: String,
+  /// Text to restore after the selected insertion.
   suffix: String,
+  /// Ordered replacement strings, including any trailing separators.
   candidates: Vec<String>,
+  /// Position of the selected candidate in the complete list.
   index: usize,
+  /// Index of the first row in the visible window.
   scroll_top: usize,
+  /// Direction of travel used to leave room above a backward selection.
   reverse: bool,
 }
 
 impl CompletionState {
+  /// Starts a cycle at the given selection with the menu at the top.
   pub(super) fn new(
     base: String,
     candidates: Vec<String>,
@@ -39,6 +55,7 @@ impl CompletionState {
     }
   }
 
+  /// Returns `true` if the cycle has no candidates to insert.
   pub(super) fn is_empty(&self) -> bool {
     self.candidates.is_empty()
   }
@@ -136,6 +153,7 @@ pub(super) fn completion_suffix(input: &str, cursor: usize) -> &str {
   &remaining[end..]
 }
 
+/// Returns the retained prefix and candidates for the current argument.
 pub(super) fn completion_seed(
   input: &str,
   protocol: OcppVersion,
@@ -249,6 +267,7 @@ pub(super) fn configuration_completion_seed(
     })
 }
 
+/// Suggests writable key values, including individual transfer schemes.
 fn seed_for_configuration_values(
   input: &str,
   parts: &[&str],

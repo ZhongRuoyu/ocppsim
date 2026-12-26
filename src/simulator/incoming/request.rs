@@ -1,3 +1,5 @@
+//! Extracts typed fields from version-specific CSMS payloads.
+
 #![allow(non_camel_case_types)]
 
 use super::super::{
@@ -6,14 +8,19 @@ use super::super::{
   required_string_field, required_u16_field, required_u64_field,
 };
 
+/// OCPP 1.6 remote start parameters retained for authorization and charging.
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct RemoteStartTransactionRequestV1_6 {
+  /// Requested connector, if the CSMS selected one.
   pub connector: Option<u16>,
+  /// ID tag to authorize for the new session.
   pub id_token: String,
+  /// Optional profile to apply when the transaction starts.
   pub charging_profile: Option<Value>,
 }
 
 impl RemoteStartTransactionRequestV1_6 {
+  /// Reads the ID tag and checks any supplied connector and profile.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     Ok(Self {
       connector: optional_u16_field(payload, "connectorId")?,
@@ -23,12 +30,15 @@ impl RemoteStartTransactionRequestV1_6 {
   }
 }
 
+/// OCPP 1.6 remote stop target.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::simulator) struct RemoteStopTransactionRequestV1_6 {
+  /// Numeric ID assigned by the CSMS at transaction start.
   pub transaction_id: i64,
 }
 
 impl RemoteStopTransactionRequestV1_6 {
+  /// Requires an integer `transactionId` in the stop payload.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     Ok(Self {
       transaction_id: required_i64_field(payload, "transactionId")?,
@@ -36,16 +46,23 @@ impl RemoteStopTransactionRequestV1_6 {
   }
 }
 
+/// OCPP 2.x remote start parameters and typed credential.
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct RequestStartTransactionRequest_V2_X {
+  /// Requested EVSE mapped to a local connector, if specified.
   pub connector: Option<u16>,
+  /// CSMS correlation ID carried into transaction events.
   pub remote_start_id: i64,
+  /// Credential supplied in the nested token object.
   pub id_token: String,
+  /// Token classification validated against the active dialect.
   pub id_token_type: String,
+  /// Optional charging limits for the requested transaction.
   pub charging_profile: Option<Value>,
 }
 
 impl RequestStartTransactionRequest_V2_X {
+  /// Validates the 2.0.1 token enum or the extensible 2.1 type string.
   pub(in crate::simulator) fn parse(
     payload: &Value,
     protocol: OcppVersion,
@@ -74,12 +91,15 @@ impl RequestStartTransactionRequest_V2_X {
   }
 }
 
+/// OCPP 2.x remote stop target.
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct RequestStopTransactionRequest_V2_X {
+  /// String ID assigned by the station at transaction start.
   pub transaction_id: String,
 }
 
 impl RequestStopTransactionRequest_V2_X {
+  /// Extracts the required transaction identifier as text.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     Ok(Self {
       transaction_id: required_string_field(payload, "transactionId")?
@@ -88,13 +108,17 @@ impl RequestStopTransactionRequest_V2_X {
   }
 }
 
+/// Availability change normalized across protocol versions.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::simulator) struct AvailabilityRequest {
+  /// Connector or EVSE selection, with station-wide scope when omitted.
   pub connector: Option<u16>,
+  /// Requested local state, or `None` for an unrecognized status.
   pub target_status: Option<ConnectorStatus>,
 }
 
 impl AvailabilityRequest {
+  /// Reads the 1.6 connector ID and translates the `type` field.
   pub(in crate::simulator) fn parse_v1_6(payload: &Value) -> Result<Self> {
     let requested = required_string_field(payload, "type")?;
     Ok(Self {
@@ -103,6 +127,7 @@ impl AvailabilityRequest {
     })
   }
 
+  /// Reads the optional EVSE and translates `operationalStatus`.
   pub(in crate::simulator) fn parse_v2_x(payload: &Value) -> Result<Self> {
     let requested = required_string_field(payload, "operationalStatus")?;
     Ok(Self {
@@ -112,13 +137,18 @@ impl AvailabilityRequest {
   }
 }
 
+/// OCPP 1.6 reservation target and lookup key.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::simulator) struct ReserveNowRequestV1_6 {
+  /// Requested connector ID, with zero allowing station selection.
   pub connector: u16,
+  /// CSMS identifier used to cancel the reservation later.
   pub reservation_id: i64,
 }
 
 impl ReserveNowRequestV1_6 {
+  /// Requires nonempty expiry and ID tag strings but discards both.
+  /// The simulator does not enforce reservation expiry or ownership.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     let _ = required_string_field(payload, "expiryDate")?;
     let _ = required_string_field(payload, "idTag")?;
@@ -129,13 +159,19 @@ impl ReserveNowRequestV1_6 {
   }
 }
 
+/// OCPP 2.x reservation target and lookup key.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::simulator) struct ReserveNowRequest_V2_X {
+  /// Requested EVSE, or `None` to let the station select one.
   pub connector: Option<u16>,
+  /// Identifier supplied by the CSMS for this reservation.
   pub reservation_id: i64,
 }
 
 impl ReserveNowRequest_V2_X {
+  /// Accepts either reservation ID spelling.
+  /// Requires nonempty expiry and token strings but discards them.
+  /// The simulator does not enforce reservation expiry or ownership.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     let _ = required_string_field(payload, "expiryDateTime")?;
     let _ = required_nested_string_field(payload, "idToken", "idToken")?;
@@ -148,18 +184,22 @@ impl ReserveNowRequest_V2_X {
   }
 }
 
+/// Reservation cancellation shared by both protocol families.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::simulator) struct CancelReservationRequest {
+  /// Identifier of the reservation to release.
   pub reservation_id: i64,
 }
 
 impl CancelReservationRequest {
+  /// Reads the required 1.6 `reservationId`.
   pub(in crate::simulator) fn parse_v1_6(payload: &Value) -> Result<Self> {
     Ok(Self {
       reservation_id: required_i64_field(payload, "reservationId")?,
     })
   }
 
+  /// Reads `reservationId` with `id` as a fallback.
   pub(in crate::simulator) fn parse_v2_x(payload: &Value) -> Result<Self> {
     Ok(Self {
       reservation_id: required_i64_any_field(payload, &["reservationId", "id"])
@@ -168,12 +208,15 @@ impl CancelReservationRequest {
   }
 }
 
+/// Station-relative OCPP 1.6 unlock target.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::simulator) struct UnlockConnectorRequestV1_6 {
+  /// Connector whose cable lock should be released.
   pub connector: u16,
 }
 
 impl UnlockConnectorRequestV1_6 {
+  /// Requires a connector ID in the simulator's numeric range.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     Ok(Self {
       connector: required_u16_field(payload, "connectorId")?,
@@ -181,13 +224,17 @@ impl UnlockConnectorRequestV1_6 {
   }
 }
 
+/// OCPP 2.x unlock target with both levels of addressing.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::simulator) struct UnlockConnectorRequest_V2_X {
+  /// EVSE containing the requested connector.
   pub evse_id: u16,
+  /// Connector number relative to that EVSE.
   pub connector_id: u16,
 }
 
 impl UnlockConnectorRequest_V2_X {
+  /// Extracts the EVSE and connector IDs as separate unsigned values.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     Ok(Self {
       evse_id: required_u16_field(payload, "evseId")?,
@@ -196,12 +243,16 @@ impl UnlockConnectorRequest_V2_X {
   }
 }
 
+/// OCPP 1.6 local authorization list update metadata.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::simulator) struct SendLocalListRequestV1_6 {
+  /// Version to report after applying the update.
   pub list_version: i64,
 }
 
 impl SendLocalListRequestV1_6 {
+  /// Reads `listVersion` and accepts any nonempty `updateType` string.
+  /// In strict mode, the schema allows only `Full` or `Differential`.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     let _ = required_string_field(payload, "updateType")?;
     Ok(Self {
@@ -210,12 +261,16 @@ impl SendLocalListRequestV1_6 {
   }
 }
 
+/// OCPP 2.x local authorization list update metadata.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::simulator) struct SendLocalListRequest_V2_X {
+  /// Version to report after applying the update.
   pub version_number: i64,
 }
 
 impl SendLocalListRequest_V2_X {
+  /// Reads `versionNumber` and accepts any nonempty `updateType` string.
+  /// In strict mode, the schema allows only `Full` or `Differential`.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     let _ = required_string_field(payload, "updateType")?;
     Ok(Self {
@@ -224,13 +279,17 @@ impl SendLocalListRequest_V2_X {
   }
 }
 
+/// OCPP 1.6 charging limits and their target.
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct SetChargingProfileRequestV1_6 {
+  /// Connector ID, with zero selecting the whole charge point.
   pub connector: u16,
+  /// Profile object retained for schedule parsing and subsequent filtering.
   pub profile: Value,
 }
 
 impl SetChargingProfileRequestV1_6 {
+  /// Reads the connector and the required `csChargingProfiles` object.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     Ok(Self {
       connector: required_u16_field(payload, "connectorId")?,
@@ -239,13 +298,17 @@ impl SetChargingProfileRequestV1_6 {
   }
 }
 
+/// OCPP 2.x charging limits and their target.
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct SetChargingProfileRequest_V2_X {
+  /// EVSE ID, with zero selecting the whole station.
   pub connector: u16,
+  /// Profile object retained for schedule parsing and subsequent filtering.
   pub profile: Value,
 }
 
 impl SetChargingProfileRequest_V2_X {
+  /// Reads the EVSE and the required `chargingProfile` object.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     Ok(Self {
       connector: required_u16_field(payload, "evseId")?,
@@ -254,15 +317,21 @@ impl SetChargingProfileRequest_V2_X {
   }
 }
 
+/// Optional top-level filters for removing OCPP 1.6 charging profiles.
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct ClearChargingProfileRequestV1_6 {
+  /// Restricts removal to a connector when specified and nonzero.
   pub connector: Option<u16>,
+  /// Identifier of a specific profile to remove.
   pub profile_id: Option<i64>,
+  /// Required profile purpose, if supplied.
   pub purpose: Option<String>,
+  /// Required profile priority, if supplied.
   pub stack_level: Option<i64>,
 }
 
 impl ClearChargingProfileRequestV1_6 {
+  /// Checks the type of each supplied 1.6 profile filter.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     Ok(Self {
       connector: optional_u16_field(payload, "connectorId")?,
@@ -273,14 +342,19 @@ impl ClearChargingProfileRequestV1_6 {
   }
 }
 
+/// Nested filters for removing OCPP 2.x charging profiles.
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct ClearChargingProfileCriteria_V2_X {
+  /// Restricts removal to an EVSE when specified and nonzero.
   pub connector: Option<u16>,
+  /// Required profile purpose, if supplied.
   pub purpose: Option<String>,
+  /// Required profile priority, if supplied.
   pub stack_level: Option<i64>,
 }
 
 impl ClearChargingProfileCriteria_V2_X {
+  /// Reads the optional filters within `chargingProfileCriteria`.
   fn parse(payload: &Value) -> Result<Self> {
     Ok(Self {
       connector: optional_u16_field(payload, "evseId")?,
@@ -290,13 +364,17 @@ impl ClearChargingProfileCriteria_V2_X {
   }
 }
 
+/// OCPP 2.x profile removal by identifier or nested criteria.
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct ClearChargingProfileRequest_V2_X {
+  /// Identifier of a specific charging profile.
   pub profile_id: Option<i64>,
+  /// Optional restrictions on the set of matching profiles.
   pub criteria: Option<ClearChargingProfileCriteria_V2_X>,
 }
 
 impl ClearChargingProfileRequest_V2_X {
+  /// Extracts the profile ID and validates any nested criteria object.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     let criteria = optional_object_field(payload, "chargingProfileCriteria")?
       .map(|value| ClearChargingProfileCriteria_V2_X::parse(&value))
@@ -308,12 +386,15 @@ impl ClearChargingProfileRequest_V2_X {
   }
 }
 
+/// Vendor data from an incoming OCPP 1.6 transfer.
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct DataTransferRequestV1_6 {
+  /// Optional text to echo in the transfer response.
   pub data: Option<String>,
 }
 
 impl DataTransferRequestV1_6 {
+  /// Checks the vendor ID and requires any supplied data to be text.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     let _ = required_string_field(payload, "vendorId")?;
     Ok(Self {
@@ -322,12 +403,15 @@ impl DataTransferRequestV1_6 {
   }
 }
 
+/// Vendor data from an incoming OCPP 2.x transfer.
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct DataTransferRequest_V2_X {
+  /// Optional JSON value preserved for the response.
   pub data: Option<Value>,
 }
 
 impl DataTransferRequest_V2_X {
+  /// Checks the vendor identifier and preserves the original JSON data type.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     let _ = required_string_field(payload, "vendorId")?;
     Ok(Self {
@@ -336,14 +420,19 @@ impl DataTransferRequest_V2_X {
   }
 }
 
+/// OCPP 1.6 query for the combined charging limits.
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct CompositeScheduleRequestV1_6 {
+  /// Connector whose schedule the CSMS requested.
   pub connector: u16,
+  /// Length of the requested schedule in seconds.
   pub duration: u64,
+  /// Preferred rate unit, in amperes or watts.
   pub charging_rate_unit: Option<String>,
 }
 
 impl CompositeScheduleRequestV1_6 {
+  /// Returns the offending unit token for a 1.6 property constraint error.
   pub(in crate::simulator) fn invalid_charging_rate_unit(
     payload: &Value,
   ) -> Result<Option<String>> {
@@ -354,6 +443,7 @@ impl CompositeScheduleRequestV1_6 {
     Ok(ChargingRateUnit::parse(&value).is_none().then_some(value))
   }
 
+  /// Extracts the connector, time window, and optional rate unit.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     Ok(Self {
       connector: required_u16_field(payload, "connectorId")?,
@@ -363,14 +453,19 @@ impl CompositeScheduleRequestV1_6 {
   }
 }
 
+/// OCPP 2.x query for the combined charging limits.
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct CompositeScheduleRequest_V2_X {
+  /// EVSE whose schedule the CSMS requested.
   pub connector: u16,
+  /// Length of the requested schedule in seconds.
   pub duration: u64,
+  /// Preferred rate unit, in amperes or watts.
   pub charging_rate_unit: Option<String>,
 }
 
 impl CompositeScheduleRequest_V2_X {
+  /// Extracts the EVSE, time window, and optional rate unit.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     Ok(Self {
       connector: required_u16_field(payload, "evseId")?,
@@ -380,13 +475,17 @@ impl CompositeScheduleRequest_V2_X {
   }
 }
 
+/// Fields shared by standard and extended OCPP 1.6 triggers.
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct TriggerMessageRequestV1_6 {
+  /// Wire name to resolve against the selected trigger vocabulary.
   pub requested_message: String,
+  /// Optional connector for the triggered report.
   pub connector: Option<u16>,
 }
 
 impl TriggerMessageRequestV1_6 {
+  /// Reads the requested message and optional top-level connector ID.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     Ok(Self {
       requested_message: required_string_field(payload, "requestedMessage")?
@@ -396,13 +495,17 @@ impl TriggerMessageRequestV1_6 {
   }
 }
 
+/// OCPP 2.x request to send a station message.
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct TriggerMessageRequest_V2_X {
+  /// Wire name to check against the active protocol version.
   pub requested_message: String,
+  /// Local connector selected by the optional EVSE object.
   pub connector: Option<u16>,
 }
 
 impl TriggerMessageRequest_V2_X {
+  /// Reads the requested message and the nested EVSE ID when present.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     Ok(Self {
       requested_message: required_string_field(payload, "requestedMessage")?
@@ -412,12 +515,15 @@ impl TriggerMessageRequest_V2_X {
   }
 }
 
+/// Correlation data retained for an OCPP 2.x firmware update.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::simulator) struct UpdateFirmwareRequest_V2_X {
+  /// Identifier echoed in firmware status notifications.
   pub request_id: i64,
 }
 
 impl UpdateFirmwareRequest_V2_X {
+  /// Checks location and retrieval time and extracts the update request ID.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     let _ = required_nested_string_field(payload, "firmware", "location")?;
     let _ =
@@ -428,6 +534,7 @@ impl UpdateFirmwareRequest_V2_X {
   }
 }
 
+/// Maps operative and inoperative states to local connector availability.
 fn parse_operational_status(value: &str) -> Option<ConnectorStatus> {
   let normalized = normalize_identifier(value);
   match normalized.as_str() {
@@ -437,6 +544,7 @@ fn parse_operational_status(value: &str) -> Option<ConnectorStatus> {
   }
 }
 
+/// Borrows a required nonempty string from a nested object.
 fn required_nested_string_field<'a>(
   payload: &'a Value,
   object_field: &str,
@@ -451,12 +559,14 @@ fn required_nested_string_field<'a>(
     .ok_or_else(|| anyhow!("{object_field}.{field} is required."))
 }
 
+/// Returns the first integer found under the candidate field names.
 fn required_i64_any_field(payload: &Value, fields: &[&str]) -> Option<i64> {
   fields
     .iter()
     .find_map(|field| payload.get(field).and_then(Value::as_i64))
 }
 
+/// Copies an optional string and rejects present values of other types.
 fn optional_string_field(
   payload: &Value,
   field: &str,
@@ -470,6 +580,7 @@ fn optional_string_field(
     .ok_or_else(|| anyhow!("{field} must be a string."))
 }
 
+/// Reads an optional signed integer and rejects invalid representations.
 fn optional_i64_field(payload: &Value, field: &str) -> Result<Option<i64>> {
   let Some(value) = payload.get(field) else {
     return Ok(None);
@@ -480,6 +591,7 @@ fn optional_i64_field(payload: &Value, field: &str) -> Result<Option<i64>> {
     .ok_or_else(|| anyhow!("{field} must be an integer."))
 }
 
+/// Copies a required object, distinguishing missing and mistyped fields.
 fn required_object_field(payload: &Value, field: &str) -> Result<Value> {
   let Some(value) = payload.get(field) else {
     return Err(anyhow!("{field} is required."));
@@ -490,6 +602,7 @@ fn required_object_field(payload: &Value, field: &str) -> Result<Value> {
   Ok(value.clone())
 }
 
+/// Copies an optional object and rejects present non-object values.
 fn optional_object_field(
   payload: &Value,
   field: &str,
@@ -503,6 +616,7 @@ fn optional_object_field(
   Ok(Some(value.clone()))
 }
 
+/// Checks the nested object and connector range when the fields are present.
 fn optional_nested_u16_field(
   payload: &Value,
   object_field: &str,

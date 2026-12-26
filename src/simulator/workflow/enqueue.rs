@@ -1,3 +1,5 @@
+//! Builds version-specific request payloads and queues outbound calls.
+
 use crate::metering::MeterReading;
 
 use super::super::payloads::{
@@ -69,6 +71,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Reports a full queue before a command changes local state.
   pub(in crate::simulator) fn ensure_outbound_queue_capacity(
     &mut self,
     action: &str,
@@ -83,6 +86,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Turns a dropped request into an error for callers that require queueing.
   fn try_enqueue_call(
     &mut self,
     action: &str,
@@ -98,6 +102,7 @@ impl Engine {
     ))
   }
 
+  /// Returns the blocking capacity limit while allowing a necessary boot retry.
   fn outbound_queue_limit_reached(&self, action: &str) -> Option<usize> {
     let limit = self.config.outbound_queue_limit;
     if limit == 0 || self.queue.len() < limit {
@@ -111,6 +116,7 @@ impl Engine {
     (!reserved).then_some(limit)
   }
 
+  /// Rejects the operation and reports the dropped action and queue depth.
   fn log_outbound_queue_limit_reached(&mut self, action: &str, limit: usize) {
     self.reject_operation(
       crate::ErrorKind::QueueFull,
@@ -142,6 +148,7 @@ impl Engine {
     Ok(queued)
   }
 
+  /// Compares the current boot identity with the last queued registration.
   pub(in crate::simulator) fn boot_notification_changed(&self) -> Result<bool> {
     let payload = self.boot_notification_payload()?;
     Ok(
@@ -319,6 +326,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Queues the supplied state in the active protocol's status format.
   fn enqueue_status_notification_with_status(
     &mut self,
     connector: u16,
@@ -342,6 +350,7 @@ impl Engine {
     );
   }
 
+  /// Derives the station status, giving faults priority over unavailability.
   fn charge_point_status_v1_6(&self) -> ConnectorStatus {
     if self
       .connectors
@@ -478,6 +487,7 @@ impl Engine {
     self.try_enqueue_call(action, payload, context)
   }
 
+  /// Encodes the flat charge point identity used by OCPP 1.6.
   fn boot_notification_v1_6_payload(&self) -> Value {
     to_value(&BootNotificationV1_6Request {
       charge_point_vendor: &self.config.vendor,
@@ -486,6 +496,7 @@ impl Engine {
     })
   }
 
+  /// Checks identity field lengths before constructing a boot request.
   fn boot_notification_payload(&self) -> Result<Value> {
     validate_boot_notification_fields(
       self.config.protocol,
@@ -501,6 +512,7 @@ impl Engine {
     })
   }
 
+  /// Encodes an OCPP 2.0.1 power-up with nested station details.
   fn boot_notification_v2_0_1_payload(&self) -> Value {
     to_value(&BootNotification_V2_X_Request {
       reason: BootReason::PowerUp.as_str(),
@@ -512,6 +524,7 @@ impl Engine {
     })
   }
 
+  /// Encodes an OCPP 2.1 power-up with nested station details.
   fn boot_notification_v2_1_payload(&self) -> Value {
     to_value(&BootNotification_V2_X_Request {
       reason: BootReason::PowerUp.as_str(),
@@ -523,10 +536,12 @@ impl Engine {
     })
   }
 
+  /// Places the credential in the OCPP 1.6 `idTag` field.
   fn authorize_v1_6_payload(id_token: &str) -> Value {
     to_value(&AuthorizeV1_6Request { id_tag: id_token })
   }
 
+  /// Wraps the credential as an OCPP 2.0.1 central token.
   fn authorize_v2_0_1_payload(id_token: &str) -> Value {
     to_value(&Authorize_V2_X_Request {
       id_token: IdTokenPayload {
@@ -536,6 +551,7 @@ impl Engine {
     })
   }
 
+  /// Wraps the credential as an OCPP 2.1 central token.
   fn authorize_v2_1_payload(id_token: &str) -> Value {
     to_value(&Authorize_V2_X_Request {
       id_token: IdTokenPayload {
@@ -545,10 +561,12 @@ impl Engine {
     })
   }
 
+  /// Encodes firmware progress as a status alone for OCPP 1.6.
   fn firmware_status_v1_6_payload(status: &str) -> Value {
     to_value(&StatusPayload { status })
   }
 
+  /// Builds the OCPP 2.0.1 update report with optional request correlation.
   fn firmware_status_v2_0_1_payload(
     status: &str,
     request_id: Option<i64>,
@@ -556,6 +574,7 @@ impl Engine {
     Self::firmware_status_v2_x_payload(status, request_id)
   }
 
+  /// Builds the OCPP 2.1 update report with optional request correlation.
   fn firmware_status_v2_1_payload(
     status: &str,
     request_id: Option<i64>,
@@ -563,6 +582,7 @@ impl Engine {
     Self::firmware_status_v2_x_payload(status, request_id)
   }
 
+  /// Serializes a firmware status and any originating 2.x request ID.
   fn firmware_status_v2_x_payload(
     status: &str,
     request_id: Option<i64>,
@@ -570,6 +590,7 @@ impl Engine {
     to_value(&FirmwareStatus_V2_X_Payload { status, request_id })
   }
 
+  /// Maps local state to a timestamped 1.6 report with an error code.
   fn status_notification_v1_6_payload(
     connector: u16,
     status: ConnectorStatus,
@@ -586,6 +607,7 @@ impl Engine {
     })
   }
 
+  /// Reports the connector as a single-connector EVSE in OCPP 2.0.1.
   fn status_notification_v2_0_1_payload(
     connector: u16,
     status: ConnectorStatus,
@@ -602,6 +624,7 @@ impl Engine {
     })
   }
 
+  /// Reports the connector as a single-connector EVSE in OCPP 2.1.
   fn status_notification_v2_1_payload(
     connector: u16,
     status: ConnectorStatus,
@@ -618,6 +641,7 @@ impl Engine {
     })
   }
 
+  /// Encodes string samples and includes the CSMS transaction ID when known.
   fn meter_values_v1_6_payload(
     connector: u16,
     state: &ConnectorState,
@@ -645,6 +669,7 @@ impl Engine {
     })
   }
 
+  /// Groups OCPP 2.0.1 readings into one periodic sample for the EVSE.
   fn meter_values_v2_0_1_payload(
     connector: u16,
     readings: &[MeterReading],
@@ -653,6 +678,7 @@ impl Engine {
     Self::meter_values_v2_x_payload(connector, readings, timestamp)
   }
 
+  /// Groups OCPP 2.1 readings into one periodic sample for the EVSE.
   fn meter_values_v2_1_payload(
     connector: u16,
     readings: &[MeterReading],
@@ -661,6 +687,7 @@ impl Engine {
     Self::meter_values_v2_x_payload(connector, readings, timestamp)
   }
 
+  /// Encodes numeric samples sharing one EVSE and timestamp.
   fn meter_values_v2_x_payload(
     connector: u16,
     readings: &[MeterReading],
@@ -678,6 +705,7 @@ impl Engine {
     })
   }
 
+  /// Attaches the same reading context to each numeric sample.
   fn sampled_values_v2_x<'a>(
     readings: &'a [MeterReading],
     context: &'a str,
@@ -688,6 +716,7 @@ impl Engine {
       .collect()
   }
 
+  /// Builds an event using OCPP 2.0.1 stop reason mappings.
   fn transaction_event_v2_0_1_payload(
     request: &TransactionEventRequest,
     transaction: &TransactionState,
@@ -708,6 +737,7 @@ impl Engine {
     )
   }
 
+  /// Builds an event using OCPP 2.1 stop reason mappings.
   fn transaction_event_v2_1_payload(
     request: &TransactionEventRequest,
     transaction: &TransactionState,
@@ -728,6 +758,7 @@ impl Engine {
     )
   }
 
+  /// Combines the event sequence, session identity, and readings for OCPP 2.x.
   fn transaction_event_v2_x_payload(
     request: &TransactionEventRequest,
     transaction: &TransactionState,

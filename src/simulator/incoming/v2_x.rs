@@ -1,3 +1,5 @@
+//! Handles OCPP 2.x requests, including device model variables.
+
 use super::super::payloads::{
   ChargingSchedulePeriod, CompositeSchedule_V2_X, DataTransferResponse,
   GetCompositeSchedule_V2_X_Response, GetLog_V2_X_Response,
@@ -285,6 +287,7 @@ impl Engine {
     }))
   }
 
+  /// Reads one variable and rejects attempts to retrieve credentials.
   fn get_variable_result_v2_x(
     &self,
     entry: &Value,
@@ -328,6 +331,7 @@ impl Engine {
     Ok(base)
   }
 
+  /// Applies a supported variable write and returns the per-entry result.
   fn set_variable_result_v2_x(
     &mut self,
     entry: SetVariableEntry<'_>,
@@ -369,15 +373,22 @@ impl Engine {
   }
 }
 
+/// Parsed device model write paired with its response metadata.
 struct SetVariableEntry<'a> {
+  /// Name of the component that owns the variable.
   component: &'a str,
+  /// Name used to look up the corresponding OCPP key.
   variable: &'a str,
+  /// Requested attribute, or `None` for an unknown token.
   attribute_type: Option<VariableAttributeType>,
+  /// Text supplied for the configuration write.
   attribute_value: &'a str,
+  /// Response template preserving the request's component and variable.
   result: VariableResult_V2_X,
 }
 
 impl<'a> SetVariableEntry<'a> {
+  /// Extracts the requested write and prepares an unknown-variable result.
   fn parse(entry: &'a Value) -> Result<Self> {
     Ok(Self {
       component: variable_component(entry)?,
@@ -397,6 +408,7 @@ impl<'a> SetVariableEntry<'a> {
   }
 }
 
+/// Borrows the required component name from a variable request.
 fn variable_component(entry: &Value) -> Result<&str> {
   entry
     .get("component")
@@ -406,6 +418,7 @@ fn variable_component(entry: &Value) -> Result<&str> {
     .ok_or_else(|| anyhow!("component.name is required."))
 }
 
+/// Borrows the required variable name from a device model entry.
 fn variable_name(entry: &Value) -> Result<&str> {
   entry
     .get("variable")
@@ -415,6 +428,7 @@ fn variable_name(entry: &Value) -> Result<&str> {
     .ok_or_else(|| anyhow!("variable.name is required."))
 }
 
+/// Parses a named attribute and defaults to `Actual` without a string token.
 fn variable_attribute_type(entry: &Value) -> Option<VariableAttributeType> {
   entry.get("attributeType").and_then(Value::as_str).map_or(
     Some(VariableAttributeType::Actual),
@@ -422,6 +436,7 @@ fn variable_attribute_type(entry: &Value) -> Option<VariableAttributeType> {
   )
 }
 
+/// Recognizes station and security controller component aliases.
 fn is_supported_variable_component(component: &str) -> bool {
   matches!(
     normalize_identifier(component).as_str(),
@@ -429,6 +444,7 @@ fn is_supported_variable_component(component: &str) -> bool {
   )
 }
 
+/// Checks whether the request targets an actual or target value.
 fn is_supported_variable_attribute(
   attribute_type: Option<VariableAttributeType>,
 ) -> bool {

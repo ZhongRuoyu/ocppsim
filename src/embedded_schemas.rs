@@ -1,20 +1,31 @@
+//! Looks up bundled JSON schemas by OCPP version and action.
+
 use crate::ocpp::OcppVersion;
 
+/// Selects the payload direction for schema lookup.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EmbeddedSchemaType {
+  /// Schema for a CALL or OCPP 2.1 SEND payload.
   Request,
+  /// Schema for a CALLRESULT payload.
   Response,
 }
 
+/// A JSON schema bundled with its action and source path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EmbeddedSchema {
+  /// OCPP action used to look up this schema.
   pub(crate) action: &'static str,
+  /// File name within the protocol version directory.
   pub(crate) file_name: &'static str,
+  /// Repository-relative path to the schema.
   pub(crate) relative_path: &'static str,
+  /// JSON source embedded at compile time.
   pub(crate) text: &'static str,
 }
 
+/// Builds a registry entry and includes the schema from its version directory.
 macro_rules! embedded_schema {
   ($version:literal, $file_name:expr, $action:literal) => {
     EmbeddedSchema {
@@ -26,18 +37,21 @@ macro_rules! embedded_schema {
   };
 }
 
+/// Uses the bare action name for an OCPP 1.6 request file.
 macro_rules! v1_6_request_schema {
   ($action:literal) => {
     embedded_schema!("1.6", concat!($action, ".json"), $action)
   };
 }
 
+/// Adds the `Response` suffix for an OCPP 1.6 reply file.
 macro_rules! v1_6_response_schema {
   ($action:literal) => {
     embedded_schema!("1.6", concat!($action, "Response.json"), $action)
   };
 }
 
+/// Includes an OCPP 2.x request schema with an optional file name override.
 macro_rules! v2_x_request_schema {
   ($version:literal, $action:literal) => {
     embedded_schema!($version, concat!($action, "Request.json"), $action)
@@ -47,12 +61,14 @@ macro_rules! v2_x_request_schema {
   };
 }
 
+/// Includes the response schema for an OCPP 2.x action.
 macro_rules! v2_x_response_schema {
   ($version:literal, $action:literal) => {
     embedded_schema!($version, concat!($action, "Response.json"), $action)
   };
 }
 
+/// OCPP 1.6 CALL payload schemas.
 const V1_6_REQUEST_SCHEMAS: &[EmbeddedSchema] = &[
   v1_6_request_schema!("Authorize"),
   v1_6_request_schema!("BootNotification"),
@@ -95,6 +111,7 @@ const V1_6_REQUEST_SCHEMAS: &[EmbeddedSchema] = &[
   v1_6_request_schema!("UpdateFirmware"),
 ];
 
+/// OCPP 1.6 CALLRESULT payload schemas.
 const V1_6_RESPONSE_SCHEMAS: &[EmbeddedSchema] = &[
   v1_6_response_schema!("Authorize"),
   v1_6_response_schema!("BootNotification"),
@@ -137,6 +154,7 @@ const V1_6_RESPONSE_SCHEMAS: &[EmbeddedSchema] = &[
   v1_6_response_schema!("UpdateFirmware"),
 ];
 
+/// OCPP 2.0.1 CALL payload schemas.
 const V2_0_1_REQUEST_SCHEMAS: &[EmbeddedSchema] = &[
   v2_x_request_schema!("2.0.1", "Authorize"),
   v2_x_request_schema!("2.0.1", "BootNotification"),
@@ -204,6 +222,7 @@ const V2_0_1_REQUEST_SCHEMAS: &[EmbeddedSchema] = &[
   v2_x_request_schema!("2.0.1", "UpdateFirmware"),
 ];
 
+/// OCPP 2.0.1 CALLRESULT payload schemas.
 const V2_0_1_RESPONSE_SCHEMAS: &[EmbeddedSchema] = &[
   v2_x_response_schema!("2.0.1", "Authorize"),
   v2_x_response_schema!("2.0.1", "BootNotification"),
@@ -271,6 +290,7 @@ const V2_0_1_RESPONSE_SCHEMAS: &[EmbeddedSchema] = &[
   v2_x_response_schema!("2.0.1", "UpdateFirmware"),
 ];
 
+/// OCPP 2.1 CALL schemas and the SEND schema for `NotifyPeriodicEventStream`.
 const V2_1_REQUEST_SCHEMAS: &[EmbeddedSchema] = &[
   v2_x_request_schema!("2.1", "AFRRSignal"),
   v2_x_request_schema!("2.1", "AdjustPeriodicEventStream"),
@@ -369,6 +389,7 @@ const V2_1_REQUEST_SCHEMAS: &[EmbeddedSchema] = &[
   v2_x_request_schema!("2.1", "VatNumberValidation"),
 ];
 
+/// OCPP 2.1 CALLRESULT payload schemas.
 const V2_1_RESPONSE_SCHEMAS: &[EmbeddedSchema] = &[
   v2_x_response_schema!("2.1", "AFRRSignal"),
   v2_x_response_schema!("2.1", "AdjustPeriodicEventStream"),
@@ -462,6 +483,7 @@ const V2_1_RESPONSE_SCHEMAS: &[EmbeddedSchema] = &[
   v2_x_response_schema!("2.1", "VatNumberValidation"),
 ];
 
+/// All version and direction pairs for lookup by file path.
 #[cfg_attr(not(test), allow(dead_code))]
 const ALL_SCHEMA_SETS: &[&[EmbeddedSchema]] = &[
   V1_6_REQUEST_SCHEMAS,
@@ -472,6 +494,7 @@ const ALL_SCHEMA_SETS: &[&[EmbeddedSchema]] = &[
   V2_1_RESPONSE_SCHEMAS,
 ];
 
+/// Selects the schema registry for a protocol and payload direction.
 pub(crate) fn schemas(
   protocol: OcppVersion,
   schema_type: EmbeddedSchemaType,
@@ -490,12 +513,14 @@ pub(crate) fn schemas(
   }
 }
 
+/// Lists the CALL and SEND payload schemas for the selected protocol.
 pub(crate) fn incoming_request_schemas(
   protocol: OcppVersion,
 ) -> &'static [EmbeddedSchema] {
   schemas(protocol, EmbeddedSchemaType::Request)
 }
 
+/// Looks up the request schema for an incoming action.
 pub(crate) fn incoming_request_schema_text(
   protocol: OcppVersion,
   action: &str,
@@ -503,6 +528,7 @@ pub(crate) fn incoming_request_schema_text(
   schema_text_for_action(incoming_request_schemas(protocol), action)
 }
 
+/// Looks up the response schema for the action of a pending call.
 pub(crate) fn incoming_response_schema_text(
   protocol: OcppVersion,
   action: &str,
@@ -513,6 +539,7 @@ pub(crate) fn incoming_response_schema_text(
   )
 }
 
+/// Finds a bundled schema by its repository-relative path.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn schema_text(relative_path: &str) -> Option<&'static str> {
   ALL_SCHEMA_SETS.iter().find_map(|schemas| {
@@ -522,6 +549,7 @@ pub(crate) fn schema_text(relative_path: &str) -> Option<&'static str> {
   })
 }
 
+/// Finds the JSON source for an action within a single registry.
 fn schema_text_for_action(
   schemas: &[EmbeddedSchema],
   action: &str,

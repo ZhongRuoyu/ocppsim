@@ -1,3 +1,5 @@
+//! Dispatches OCPP 1.6 actions and writes their replies.
+
 use super::super::payloads::{ListVersionV1_6Response, to_value};
 use super::super::{
   Engine, ExtendedTriggerMessage_V1_6, IncomingAction_V1_6, LogLevel,
@@ -34,6 +36,7 @@ impl Engine {
       .await
   }
 
+  /// Handles configuration, security, diagnostics, and remote transactions.
   async fn handle_parsed_incoming_call_v1_6_primary(
     &mut self,
     write: &mut impl WsMessageSink,
@@ -139,6 +142,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Dispatches remaining 1.6 actions, including reservations and scheduling.
   async fn handle_parsed_incoming_call_v1_6_secondary(
     &mut self,
     write: &mut impl WsMessageSink,
@@ -236,6 +240,7 @@ impl Engine {
     Ok(())
   }
 
+  /// Replies to a signed firmware request with its simulated update status.
   async fn handle_signed_update_firmware_call_v1_6(
     &mut self,
     write: &mut impl WsMessageSink,
@@ -259,6 +264,7 @@ impl Engine {
       .await
   }
 
+  /// Selects a connector and authorizes the remote start when required.
   async fn handle_remote_start_transaction_call_v1_6(
     &mut self,
     write: &mut impl WsMessageSink,
@@ -334,6 +340,7 @@ impl Engine {
     self.send_status_response(write, message_id, status).await
   }
 
+  /// Requests a stop using the numeric CSMS transaction ID.
   async fn handle_remote_stop_transaction_call_v1_6(
     &mut self,
     write: &mut impl WsMessageSink,
@@ -364,6 +371,7 @@ impl Engine {
     self.send_status_response(write, message_id, status).await
   }
 
+  /// Dispatches a 1.6 message trigger or reports an unimplemented message type.
   async fn handle_trigger_message_call_v1_6(
     &mut self,
     write: &mut impl WsMessageSink,
@@ -394,6 +402,7 @@ impl Engine {
     }
   }
 
+  /// Handles the security extension's additional message triggers.
   async fn handle_extended_trigger_message_call_v1_6(
     &mut self,
     write: &mut impl WsMessageSink,
@@ -425,6 +434,8 @@ impl Engine {
     }
   }
 
+  /// Replies with `NotImplemented` for unrecognized OCPP 1.6 actions.
+  /// The primary dispatcher rejects `UpdateFirmware` with `NotSupported`.
   async fn handle_unknown_incoming_action_v1_6(
     &mut self,
     write: &mut impl WsMessageSink,

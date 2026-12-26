@@ -1,3 +1,5 @@
+//! Resolves simulator settings from defaults, TOML, and explicit options.
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -15,27 +17,44 @@ mod ocpp_configs;
 /// Explicit CLI or library settings overriding file configuration values.
 #[derive(Debug, Clone, Default)]
 pub struct ConfigOverrides {
+  /// Explicit OCPP values keyed by their parsed names.
   pub configs: BTreeMap<ConfigurationKey, String>,
+  /// OCPP version used for negotiation and message encoding.
   pub protocol: Option<OcppVersion>,
+  /// Vendor name advertised at boot.
   pub vendor: Option<String>,
+  /// Charge point model advertised at boot.
   pub model: Option<String>,
+  /// Firmware version advertised at boot.
   pub firmware: Option<String>,
+  /// Number of physical connectors, excluding connector zero.
   pub connectors: Option<u16>,
+  /// Heartbeat interval in seconds, with zero disabling the timer.
   pub heartbeat_seconds: Option<u64>,
+  /// OCPP profile governing transport and authentication.
   pub security_profile: Option<u8>,
+  /// Credential for HTTP Basic authentication.
   pub basic_auth_password: Option<String>,
 }
 
 /// Built-in defaults used when profile/global config entries are omitted.
 #[derive(Debug, Clone)]
 pub struct ConfigDefaults {
+  /// Number of physical connectors, excluding connector zero.
   pub connectors: u16,
+  /// OCPP version used for negotiation and message encoding.
   pub protocol: OcppVersion,
+  /// Vendor name advertised at boot.
   pub vendor: String,
+  /// Charge point model advertised at boot.
   pub model: String,
+  /// Firmware version advertised at boot.
   pub firmware: String,
+  /// Timeout in seconds for connection, writes, and OCPP replies.
   pub request_timeout_seconds: u64,
+  /// Maximum ordinary queued calls, or zero for no limit.
   pub outbound_queue_limit: usize,
+  /// Maximum retained security events, with zero allowing unlimited events.
   pub security_event_limit: usize,
 }
 
@@ -57,103 +76,168 @@ impl Default for ConfigDefaults {
 /// Final settings after merging defaults, global config, and a profile.
 #[derive(Debug, Clone)]
 pub struct ResolvedConfig {
+  /// OCPP keys that remain in effect after applying native settings.
   pub ocpp_configs: BTreeMap<ConfigurationKey, String>,
+  /// Conflicts resolved in favor of native settings.
   pub config_warnings: Vec<String>,
+  /// CSMS WebSocket URL before appending the charge point ID.
   pub ws_url: Option<String>,
+  /// Charge point identity used when connecting to the CSMS.
   pub cp_id: Option<String>,
+  /// Whether to append the identity as a URL path segment.
   pub append_cp_id: bool,
+  /// Number of physical connectors, excluding connector zero.
   pub connectors: u16,
+  /// OCPP version used for negotiation and message encoding.
   pub protocol: OcppVersion,
+  /// Vendor name advertised at boot.
   pub vendor: String,
+  /// Charge point model advertised at boot.
   pub model: String,
+  /// Firmware version advertised at boot.
   pub firmware: String,
-  // Both frontends validate the same TOML file. The terminal opens its log.
+  /// Log path parsed by both frontends and opened only by the terminal.
   #[cfg_attr(not(feature = "terminal"), expect(dead_code))]
   pub log_path: Option<PathBuf>,
+  /// Whether to include redacted OCPP frames in diagnostics.
   pub trace_frames: bool,
+  /// Whether to check incoming CALLs and matching CALLRESULTs against
+  /// available schemas.
+  /// Boot responses and replies to tracked operations are always validated.
   pub strict: bool,
+  /// Timeout in seconds for connection, writes, and OCPP replies.
   pub request_timeout_seconds: u64,
+  /// Interval in seconds between automatic heartbeats.
   pub heartbeat_seconds: Option<u64>,
+  /// Maximum ordinary queued calls, or zero for no limit.
   pub outbound_queue_limit: usize,
+  /// Maximum retained security events, with zero allowing unlimited events.
   pub security_event_limit: usize,
+  /// OCPP profile governing transport and authentication.
   pub security_profile: Option<u8>,
+  /// Credential for HTTP Basic authentication.
   pub basic_auth_password: Option<String>,
+  /// Path to the CA certificates used to verify the CSMS.
   pub ca_cert_path: Option<PathBuf>,
+  /// Path to the client certificate chain for mutual TLS.
   pub client_cert_path: Option<PathBuf>,
+  /// Path to the private key for the client certificate.
   pub client_key_path: Option<PathBuf>,
 }
 
+/// Global defaults and named charge points from the TOML file.
 #[derive(Debug, Default, Deserialize)]
 struct ConfigFile {
+  /// OCPP key names and raw TOML values before alias resolution.
   #[serde(default)]
   configs: BTreeMap<String, toml::Value>,
+  /// Number of physical connectors, excluding connector zero.
   connectors: Option<u16>,
+  /// OCPP version used for negotiation and message encoding.
   protocol: Option<String>,
+  /// Vendor name advertised at boot.
   vendor: Option<String>,
+  /// Charge point model advertised at boot.
   model: Option<String>,
+  /// Firmware version advertised at boot.
   firmware: Option<String>,
+  /// File to which the terminal appends diagnostics.
   #[serde(rename = "log-path")]
   log_path: Option<PathBuf>,
+  /// Whether to include redacted OCPP frames in diagnostics.
   #[serde(rename = "trace-frames")]
   trace_frames: Option<bool>,
+  /// Global default for [strict schema validation](ResolvedConfig::strict).
   strict: Option<bool>,
+  /// Timeout in seconds for connection, writes, and OCPP replies.
   #[serde(rename = "request-timeout-seconds")]
   request_timeout_seconds: Option<u64>,
+  /// Global heartbeat interval in seconds, with zero disabling the timer.
   #[serde(rename = "heartbeat-seconds")]
   heartbeat_seconds: Option<u64>,
+  /// Maximum ordinary queued calls, or zero for no limit.
   #[serde(rename = "outbound-queue-limit")]
   outbound_queue_limit: Option<usize>,
+  /// Maximum retained security events, with zero allowing unlimited events.
   #[serde(rename = "security-event-limit")]
   security_event_limit: Option<usize>,
+  /// OCPP profile governing transport and authentication.
   #[serde(rename = "security-profile")]
   security_profile: Option<u8>,
+  /// Credential for HTTP Basic authentication.
   #[serde(rename = "basic-auth-password")]
   basic_auth_password: Option<String>,
+  /// Path to the CA certificates used to verify the CSMS.
   #[serde(rename = "ca-cert")]
   ca_cert_path: Option<PathBuf>,
+  /// Path to the client certificate chain for mutual TLS.
   #[serde(rename = "client-cert")]
   client_cert_path: Option<PathBuf>,
+  /// Path to the private key for the client certificate.
   #[serde(rename = "client-key")]
   client_key_path: Option<PathBuf>,
+  /// Charge point settings indexed by profile name.
   #[serde(default, rename = "charge-points")]
   charge_points: HashMap<String, ProfileConfig>,
 }
 
+/// Connection target and overrides for one named charge point.
 #[derive(Debug, Default, Deserialize)]
 struct ProfileConfig {
+  /// OCPP key names and raw TOML values before alias resolution.
   #[serde(default)]
   configs: BTreeMap<String, toml::Value>,
+  /// CSMS WebSocket URL required when selecting this profile.
   #[serde(rename = "ws-url")]
   ws_url: Option<String>,
+  /// Charge point identity required when selecting this profile.
   id: Option<String>,
+  /// Whether to append the identity as a URL path segment.
   #[serde(rename = "append-cp-id")]
   append_cp_id: Option<bool>,
+  /// Number of physical connectors, excluding connector zero.
   connectors: Option<u16>,
+  /// OCPP version used for negotiation and message encoding.
   protocol: Option<String>,
+  /// Vendor name advertised at boot.
   vendor: Option<String>,
+  /// Charge point model advertised at boot.
   model: Option<String>,
+  /// Firmware version advertised at boot.
   firmware: Option<String>,
+  /// File to which the terminal appends diagnostics.
   #[serde(rename = "log-path")]
   log_path: Option<PathBuf>,
+  /// Whether to include redacted OCPP frames in diagnostics.
   #[serde(rename = "trace-frames")]
   trace_frames: Option<bool>,
+  /// Profile override for [strict schema validation](ResolvedConfig::strict).
   strict: Option<bool>,
+  /// Timeout in seconds for connection, writes, and OCPP replies.
   #[serde(rename = "request-timeout-seconds")]
   request_timeout_seconds: Option<u64>,
+  /// Heartbeat interval in seconds, with zero disabling the timer.
   #[serde(rename = "heartbeat-seconds")]
   heartbeat_seconds: Option<u64>,
+  /// Maximum ordinary queued calls, or zero for no limit.
   #[serde(rename = "outbound-queue-limit")]
   outbound_queue_limit: Option<usize>,
+  /// Maximum retained security events, with zero allowing unlimited events.
   #[serde(rename = "security-event-limit")]
   security_event_limit: Option<usize>,
+  /// OCPP profile governing transport and authentication.
   #[serde(rename = "security-profile")]
   security_profile: Option<u8>,
+  /// Credential for HTTP Basic authentication.
   #[serde(rename = "basic-auth-password")]
   basic_auth_password: Option<String>,
+  /// Path to the CA certificates used to verify the CSMS.
   #[serde(rename = "ca-cert")]
   ca_cert_path: Option<PathBuf>,
+  /// Path to the client certificate chain for mutual TLS.
   #[serde(rename = "client-cert")]
   client_cert_path: Option<PathBuf>,
+  /// Path to the private key for the client certificate.
   #[serde(rename = "client-key")]
   client_key_path: Option<PathBuf>,
 }
@@ -188,6 +272,7 @@ pub(crate) fn resolve_defaults(
   )
 }
 
+/// Merges settings and validates the boot identity and credentials.
 fn resolve_values(
   mut global: ConfigFile,
   config_path: &Path,
@@ -327,6 +412,7 @@ fn select_profile(
   Ok(profile)
 }
 
+/// Tries the explicit, profile, global, then default value in order.
 fn merged_string(
   explicit: Option<String>,
   profile: Option<String>,
@@ -339,6 +425,7 @@ fn merged_string(
     .unwrap_or_else(|| default.to_string())
 }
 
+/// Reports invalid boot fields with their configuration source and path.
 fn validate_boot_identity(
   source: &str,
   config_path: &Path,
@@ -359,6 +446,7 @@ fn validate_boot_identity(
   )
 }
 
+/// Reports a missing connection field with its profile and file name.
 fn required_profile_value(
   value: Option<String>,
   profile_name: &str,

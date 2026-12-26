@@ -1,3 +1,5 @@
+//! Provides configuration defaults and shared protocol helpers.
+
 use std::collections::BTreeMap;
 
 use anyhow::{Result, anyhow, bail};
@@ -12,6 +14,7 @@ use super::{
   SimulatorConfig,
 };
 
+/// Display value substituted for sensitive configuration entries.
 pub(in crate::simulator) const REDACTED_SENSITIVE_VALUE: &str = REDACTED_VALUE;
 
 /// Builds the baseline OCPP configuration key map exposed by the simulator.
@@ -59,6 +62,7 @@ pub(in crate::simulator) fn validate_profile_configuration(
   Ok(())
 }
 
+/// Builds the initial authorization, heartbeat, and connector settings.
 fn core_configuration_entries(
   config: &SimulatorConfig,
 ) -> BTreeMap<ConfigurationKey, ConfigurationEntry> {
@@ -129,6 +133,7 @@ SmartCharging,RemoteTrigger,Reservation,Security"
   ])
 }
 
+/// Builds security policy, certificate, and transport configuration entries.
 fn security_configuration_entries(
   config: &SimulatorConfig,
 ) -> BTreeMap<ConfigurationKey, ConfigurationEntry> {
@@ -218,6 +223,7 @@ fn security_configuration_entries(
   entries
 }
 
+/// Tracks the profile and credential origins without copying passwords.
 fn security_transport_configuration_entries(
   config: &SimulatorConfig,
 ) -> BTreeMap<ConfigurationKey, ConfigurationEntry> {
