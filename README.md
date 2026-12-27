@@ -108,8 +108,13 @@ ocppsim completions powershell | Out-String | Invoke-Expression
 ## Rust library
 
 The default `terminal` feature includes the interactive UI.
-For a headless application with the standard TLS backend, use
-`cargo add ocppsim --no-default-features --features tls-aws-lc-rs`.
+For a headless application with the standard TLS backend, add `ocppsim`
+and the Tokio features used by `#[tokio::main]` in the example below.
+
+```sh
+cargo add ocppsim --no-default-features --features tls-aws-lc-rs
+cargo add tokio --features macros,rt-multi-thread
+```
 
 Start a simulator inside a Tokio runtime and use its handle to drive it:
 
