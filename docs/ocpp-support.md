@@ -497,6 +497,9 @@ connection is still a duplicate after registration succeeds.
 In other registration states before acceptance, `RequestStartTransaction` and
 `RequestStopTransaction` receive a `Rejected` response.
 
+When the outbound queue is full, the simulator rejects a remote stop and
+keeps the transaction active so the CSMS can retry.
+
 Transaction starts are accepted only on known, startable connectors.
 Unavailable, faulted, reserved, occupied, and finishing connectors reject
 starts.
@@ -521,6 +524,8 @@ chosen.
 
 For OCPP 1.6, `AuthorizeRemoteTxRequests` defaults to `true`.
 In that mode, an accepted `RemoteStartTransaction` queues `Authorize` first.
+Queued and in-flight authorizations hold their selected connectors against
+competing starts and reservations until the exchange finishes or disconnects.
 The simulator only sends `StartTransaction` after the authorization response is
 `Accepted`.
 Other authorization statuses, including `ConcurrentTx`, are logged and stop the

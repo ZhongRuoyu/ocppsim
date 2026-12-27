@@ -943,6 +943,69 @@ async fn remote_start_v1_6_authorizes_before_start_when_configured() {
 }
 
 #[tokio::test]
+async fn remote_authorization_holds_its_connector_until_resolved() {
+  for outcome in ["accepted", "denied", "error", "disconnect"] {
+    let mut station = simulator_for_tests();
+    let (mut write, _rx, _tx, mut read) = in_memory_ws_pair().await;
+    station
+      .enqueue_remote_start_authorize_v1_6(1, "driver".into(), None)
+      .unwrap();
+    for stage in ["queued", "sent"] {
+      if stage == "sent" {
+        station.try_send_next(&mut write).await.unwrap();
+        let _ = read_ocpp_frame(&mut read).await;
+      }
+      assert_eq!(station.first_startable_connector(), Some(2));
+      assert!(
+        station
+          .start_transaction(1, "local".into(), false, None, true)
+          .is_err()
+      );
+      assert_eq!(
+        station.reserve_connector(1, 12).unwrap(),
+        ResponseStatus::Occupied
+      );
+      let frame = build_call(
+        stage,
+        "RemoteStartTransaction",
+        &json!({
+          "connectorId":1, "idTag":"other"
+        }),
+      );
+      station.handle_ws_text(frame, &mut write).await.unwrap();
+      let OcppFrame::CallResult { payload, .. } =
+        read_ocpp_frame(&mut read).await
+      else {
+        panic!("expected remote start result")
+      };
+      assert_eq!(payload["status"], "Rejected");
+    }
+    match outcome {
+      "disconnect" => station.handle_disconnect("authorization interrupted"),
+      "error" => station.handle_call_error("m1", "GenericError", "").unwrap(),
+      _ => {
+        let status = if outcome == "accepted" {
+          "Accepted"
+        } else {
+          "Blocked"
+        };
+        station
+          .handle_call_result("m1", &json!({"idTagInfo":{"status":status}}))
+          .unwrap();
+      }
+    }
+    assert!(!station.remote_start_pending(1));
+    if outcome == "accepted" {
+      assert_eq!(station.queue.len(), 1);
+      assert_eq!(station.queue[0].action, "StartTransaction");
+      assert_eq!(station.queue[0].payload["idTag"], "driver");
+    } else {
+      assert_eq!(station.first_startable_connector(), Some(1));
+    }
+  }
+}
+
+#[tokio::test]
 async fn remote_start_v1_6_rejects_invalid_profile_before_authorize() {
   let profile = json!({
     "chargingProfileId": 1,

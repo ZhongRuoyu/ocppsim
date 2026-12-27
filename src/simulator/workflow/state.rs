@@ -406,6 +406,9 @@ impl Engine {
         "Connector {connector} already has an active transaction."
       ));
     }
+    if self.remote_start_pending(connector) {
+      return Err(anyhow!("Connector {connector} is awaiting authorization."));
+    }
     if self.connector_has_reservation(connector) {
       return Err(anyhow!("Connector {connector} is reserved."));
     }

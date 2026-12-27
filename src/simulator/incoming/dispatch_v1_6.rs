@@ -355,19 +355,8 @@ impl Engine {
           .await;
       }
     };
-    if !self.post_boot_ocpp_requests_allowed() {
-      return self
-        .send_status_response(write, message_id, ResponseStatus::Rejected)
-        .await;
-    }
-    let status = if let Some(connector_id) =
-      self.find_v1_6_transaction(request.transaction_id)
-    {
-      self.stop_transaction(connector_id, None, true, true)?;
-      ResponseStatus::Accepted
-    } else {
-      ResponseStatus::Rejected
-    };
+    let connector = self.find_v1_6_transaction(request.transaction_id);
+    let status = self.request_remote_stop(connector);
     self.send_status_response(write, message_id, status).await
   }
 

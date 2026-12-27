@@ -1686,8 +1686,6 @@ impl Engine {
     }
     // Fill the freed slot before accepting another CSMS command.
     self.restore_remote_starts();
-    self.enqueue_pending_security_event_notifications();
-
     let message_id = self.next_message_id();
     let payload = build_call(&message_id, &call.action, &call.payload);
     if let Some(operation) = &call.operation {
@@ -1723,6 +1721,7 @@ impl Engine {
       sent_at: Instant::now(),
       call,
     });
+    self.enqueue_pending_security_event_notifications();
     self.emit_runtime_state();
     let pending = self.pending.as_ref().expect("recorded the sent call");
     self.observe_outgoing_call(&pending.message_id, &pending.call);

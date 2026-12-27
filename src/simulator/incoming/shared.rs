@@ -7,6 +7,21 @@ use super::super::{
 use super::request::AvailabilityRequest;
 
 impl Engine {
+  /// Rejects a stop that cannot be queued without closing the connection.
+  pub(super) fn request_remote_stop(
+    &mut self,
+    connector: Option<u16>,
+  ) -> ResponseStatus {
+    if self.post_boot_ocpp_requests_allowed()
+      && let Some(connector) = connector
+      && self.stop_transaction(connector, None, true, true).is_ok()
+    {
+      ResponseStatus::Accepted
+    } else {
+      ResponseStatus::Rejected
+    }
+  }
+
   /// Applies shared availability semantics after protocol-specific parsing.
   pub(in crate::simulator) fn apply_change_availability(
     &mut self,
@@ -68,7 +83,8 @@ impl Engine {
     let connector = if requested_connector == 0 {
       let mut chosen = None;
       for (connector_id, state) in &self.connectors {
-        let is_reserved = self.connector_has_reservation(*connector_id);
+        let is_reserved = self.connector_has_reservation(*connector_id)
+          || self.remote_start_pending(*connector_id);
         let is_available = !matches!(
           state.status,
           ConnectorStatus::Unavailable | ConnectorStatus::Faulted
@@ -92,7 +108,9 @@ impl Engine {
       return Ok(ResponseStatus::Rejected);
     }
 
-    if self.connector_has_reservation(connector) {
+    if self.connector_has_reservation(connector)
+      || self.remote_start_pending(connector)
+    {
       return Ok(ResponseStatus::Occupied);
     }
 

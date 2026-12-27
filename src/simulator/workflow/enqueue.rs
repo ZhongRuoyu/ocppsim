@@ -105,7 +105,16 @@ impl Engine {
   /// Checks whether a batch fits without using the reserved boot retry slot.
   pub(super) fn has_outbound_queue_capacity(&self, count: usize) -> bool {
     let limit = self.config.outbound_queue_limit;
-    limit == 0 || count <= limit.saturating_sub(self.queue.len())
+    // Keep the slot freed by a remote Authorize for its StartTransaction.
+    // Taking the pending call releases it before processing the response.
+    let reserved = self.pending.as_ref().is_some_and(|pending| {
+      matches!(
+        pending.call.context,
+        PendingContext::RemoteStartAuthorizeV1_6 { .. }
+      )
+    });
+    limit == 0
+      || count <= limit.saturating_sub(self.queue.len() + usize::from(reserved))
   }
 
   /// Returns the blocking capacity limit while allowing a necessary boot retry.

@@ -432,6 +432,8 @@ outbound OCPP CALL messages waiting behind the active pending request.
 The default is `1000`.
 When the limit is reached, later ordinary messages are dropped with a warning
 until the CSMS responds and queue space becomes available.
+An OCPP 1.6 remote start retains its queue slot while waiting for
+`Authorize` so an accepted response can queue `StartTransaction`.
 One extra slot allows a boot retry to unblock calls waiting for registration.
 Set the value to `0` to disable this cap for deliberate stress tests.
 

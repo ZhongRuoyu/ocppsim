@@ -1412,6 +1412,93 @@ async fn an_interrupted_boot_clears_registration_until_the_next_attempt() {
 }
 
 #[tokio::test]
+async fn remote_stops_can_be_retried_after_queue_pressure() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 1).await;
+    let (_, start) = peer.start_local_transaction(protocol).await;
+    let (action, id, report) = if protocol == OcppVersion::V1_6 {
+      ("RemoteStopTransaction", json!(42), "StopTransaction")
+    } else {
+      (
+        "RequestStopTransaction",
+        start[3]["transactionInfo"]["transactionId"].clone(),
+        "TransactionEvent",
+      )
+    };
+    let stop = json!({"transactionId": id});
+    let before = peer.handle.observations().snapshot().connectors[&1].status;
+    let status = peer.call("StatusNotification").await;
+    let mut heartbeat = peer.handle.heartbeat().unwrap();
+    peer.wait_queued(heartbeat.id()).await;
+    peer.send(json!([2, "stop", action, stop])).await;
+    assert_eq!(peer.response("stop").await["status"], "Rejected");
+    assert_eq!(
+      peer.handle.observations().snapshot().connectors[&1].status,
+      before
+    );
+
+    peer.reply_background(&status).await;
+    let request = peer.call("Heartbeat").await;
+    peer.reply_background(&request).await;
+    wait_operation(&mut heartbeat).await.unwrap();
+    peer.send(json!([2, "retry", action, stop])).await;
+    assert_eq!(peer.response("retry").await["status"], "Accepted");
+    let ended = peer.call(report).await;
+    if protocol == OcppVersion::V1_6 {
+      assert_eq!(ended[3]["transactionId"], id);
+    } else {
+      assert_eq!(ended[3]["eventType"], "Ended");
+      assert_eq!(ended[3]["transactionInfo"]["transactionId"], id);
+    }
+    peer.reply(&ended, json!({})).await;
+    peer.finish().await;
+  }
+}
+
+#[tokio::test]
+async fn remote_authorization_keeps_its_slot_until_the_decision() {
+  for decision in ["Accepted", "Blocked"] {
+    let mut peer = Csms::connect(OcppVersion::V1_6, 1).await;
+    peer
+      .send(json!([
+        2, "go", "RemoteStartTransaction",
+        {"connectorId": 1, "idTag": "driver"}
+      ]))
+      .await;
+    assert_eq!(peer.response("go").await["status"], "Accepted");
+    let authorize = peer.call("Authorize").await;
+    let mut competing = peer.handle.heartbeat().unwrap();
+    let error = wait_operation(&mut competing).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::QueueFull);
+    peer
+      .reply(&authorize, json!({"idTagInfo": {"status": decision}}))
+      .await;
+    if decision == "Accepted" {
+      let start = peer.call("StartTransaction").await;
+      assert_eq!(start[3]["idTag"], "driver");
+      peer
+        .reply(&start, accepted_start_response(OcppVersion::V1_6))
+        .await;
+      let status = peer.call("StatusNotification").await;
+      peer.reply_background(&status).await;
+    } else {
+      peer
+        .event(|event| {
+          matches!(&event.kind, EventKind::Protocol(message)
+            if message.direction == Direction::Incoming
+              && message.message_id.as_deref() == authorize[1].as_str())
+        })
+        .await;
+    }
+    let heartbeat = peer.handle.heartbeat().unwrap();
+    peer
+      .exchange(heartbeat, "Heartbeat", json!({"currentTime": NOW}))
+      .await;
+    peer.finish().await;
+  }
+}
+
+#[tokio::test]
 async fn queue_overflow_and_disconnect_preserve_delivery_evidence() {
   let mut peer = Csms::connect(OcppVersion::V1_6, 1).await;
   let mut sent = peer.handle.heartbeat().unwrap();

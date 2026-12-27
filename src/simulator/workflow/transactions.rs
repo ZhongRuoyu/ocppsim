@@ -368,6 +368,21 @@ impl Engine {
       .chain(self.queue.iter())
   }
 
+  /// Holds a connector until its remote authorization leaves the queue
+  /// and the pending exchange finishes, including failure or disconnect.
+  pub(in crate::simulator) fn remote_start_pending(
+    &self,
+    connector: u16,
+  ) -> bool {
+    self.outstanding_calls().any(|call| {
+      matches!(
+        call.context,
+        PendingContext::RemoteStartAuthorizeV1_6 { connector: target, .. }
+          if target == connector
+      )
+    })
+  }
+
   /// Checks for a matching 1.6 start whose reply can supply a transaction ID.
   pub(in crate::simulator) fn has_pending_v1_6_start(
     &self,
