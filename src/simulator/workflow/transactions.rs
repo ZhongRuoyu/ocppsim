@@ -139,7 +139,6 @@ impl Engine {
             event_type: TxEventType::Started,
             trigger_reason,
             id_token: Some(id_token),
-            remote_start_id,
             stopped_reason: None,
           })
         {
@@ -254,7 +253,6 @@ impl Engine {
       return self.stop_transaction_offline(connector, local_tx_id);
     }
     let v1_6_tx_id = transaction.v1_6_transaction_id;
-    let remote_start_id = transaction.remote_start_id;
     let token = transaction.id_token.clone();
 
     match self.config.protocol {
@@ -269,7 +267,6 @@ impl Engine {
       OcppVersion::V2_0_1 | OcppVersion::V2_1 => self.stop_transaction_v2_x(
         connector,
         local_tx_id,
-        remote_start_id,
         reason,
         remote_stop,
       )?,
@@ -452,7 +449,6 @@ impl Engine {
     &mut self,
     connector: u16,
     local_tx_id: u64,
-    remote_start_id: Option<i64>,
     reason: Option<&str>,
     remote_stop: bool,
   ) -> Result<()> {
@@ -483,7 +479,6 @@ impl Engine {
       event_type: TxEventType::Ended,
       trigger_reason,
       id_token: None,
-      remote_start_id,
       stopped_reason: Some(stopped_reason),
     })
   }

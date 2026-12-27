@@ -55,7 +55,7 @@ pub struct Transaction {
   pub transaction_uid: Option<String>,
   /// Transaction ID assigned by the central system in OCPP 1.6.
   pub csms_id: Option<i64>,
-  /// Remote start request ID, when supplied by the central system.
+  /// Most recent remote start request ID accepted for this transaction.
   pub remote_start_id: Option<i64>,
   /// Whether the engine has accepted authorization for this transaction.
   pub authorization_accepted: bool,

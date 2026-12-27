@@ -750,6 +750,14 @@ impl Engine {
       TxEventType::Ended => ReadingContext::TransactionEnd,
     };
     let charging_state = triggered.then(|| status.charging_state());
+    // F01.FR.25 correlates the remote start on its own event. Queued
+    // samples can be overtaken by a replacement with a different ID.
+    let remote_start_id =
+      if request.trigger_reason == TransactionTriggerReason::RemoteStart {
+        transaction.remote_start_id
+      } else {
+        None
+      };
     let stopped_reason = request
       .stopped_reason
       .and_then(|reason| reason.as_v2_x(protocol));
@@ -762,7 +770,7 @@ impl Engine {
       transaction_info: TransactionInfoPayload {
         transaction_id: &transaction.transaction_uid,
         charging_state,
-        remote_start_id: request.remote_start_id,
+        remote_start_id,
         stopped_reason,
       },
       evse: EvsePayload {

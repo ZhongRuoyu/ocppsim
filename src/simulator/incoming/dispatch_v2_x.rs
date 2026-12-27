@@ -400,7 +400,6 @@ impl Engine {
         event_type: TxEventType::Updated,
         trigger_reason: trigger,
         id_token: Some(request.id_token.clone()),
-        remote_start_id: Some(request.remote_start_id),
         stopped_reason: None,
       })?;
       if let Some((index, _)) = next_event {

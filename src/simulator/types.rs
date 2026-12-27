@@ -978,8 +978,6 @@ pub(in crate::simulator) struct TransactionEventRequest {
   pub(in crate::simulator) trigger_reason: TransactionTriggerReason,
   /// Credential to include when the event requires one.
   pub(in crate::simulator) id_token: Option<String>,
-  /// ID supplied with the originating remote start.
-  pub(in crate::simulator) remote_start_id: Option<i64>,
   /// Cause of termination for an end event.
   pub(in crate::simulator) stopped_reason: Option<StopReason>,
 }

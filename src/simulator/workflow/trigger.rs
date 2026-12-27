@@ -230,7 +230,6 @@ impl Engine {
         event_type: TxEventType::Updated,
         trigger_reason: TransactionTriggerReason::Trigger,
         id_token: None,
-        remote_start_id: None,
         stopped_reason: None,
       })?;
     }

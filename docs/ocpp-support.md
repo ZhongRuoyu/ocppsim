@@ -532,6 +532,9 @@ If the local `Started` event is still queued, it carries the remote token,
 `remoteStartId`, and `RemoteStart` trigger without consuming another queue slot.
 If the start has already been sent, the station queues an `Updated` event
 with those details ahead of other updates for that transaction.
+Only the event reporting the remote start carries its `remoteStartId`.
+The transaction snapshot retains the latest accepted ID, even when a new
+remote start overtakes samples queued under an earlier credential.
 The station retains an unsent update across reconnects while its transaction
 remains active.
 Once a write begins, the station cannot safely assume the update was lost.

@@ -2089,6 +2089,7 @@ async fn remote_start_correlates_the_next_unsent_start() {
       .await;
     assert_eq!(end[3]["eventType"], "Ended");
     assert_eq!(end[3]["seqNo"], 2);
+    assert!(end[3]["transactionInfo"].get("remoteStartId").is_none());
     let history = peer.finish().await;
     assert_correlated(&history, start.id(), &started, true);
   }
@@ -2139,6 +2140,7 @@ async fn reconnect_preserves_only_unattempted_remote_start_updates() {
     let next = peer.call("TransactionEvent").await;
     assert_eq!(next[3]["seqNo"], 3);
     assert_eq!(next[3]["triggerReason"], "Trigger");
+    assert!(next[3]["transactionInfo"].get("remoteStartId").is_none());
     peer.reply(&next, json!({})).await;
     peer.finish().await;
   }
@@ -2259,6 +2261,60 @@ async fn remote_start_updates_also_require_token_info() {
     assert!(!tx.authorization_accepted);
     let history = peer.finish().await;
     assert_correlated(&history, id, &sample, false);
+  }
+}
+
+#[tokio::test]
+async fn queued_samples_cannot_replay_a_replaced_remote_start_id() {
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 10).await;
+    let request = |token: &str, id: i64| {
+      json!([2, token, "RequestStartTransaction", {
+        "evseId":1, "remoteStartId":id,
+        "idToken":{"idToken":token, "type":"Central"}
+      }])
+    };
+    peer.send(request("first", 11)).await;
+    assert_eq!(peer.response("first").await["status"], "Accepted");
+    let first = peer.call("TransactionEvent").await;
+    let tx = &first[3]["transactionInfo"]["transactionId"];
+    assert_eq!(first[3]["transactionInfo"]["remoteStartId"], 11);
+
+    // The second start must pass both samples without changing their data.
+    let mut samples = Vec::new();
+    for wh in [10, 20] {
+      let update = MeterUpdate::Set(MeterReading::energy(wh));
+      let meter = peer.handle.send_meter_with_update(1, update).unwrap();
+      peer.wait_queued(meter.id()).await;
+      samples.push(meter);
+    }
+    peer.send(request("second", 12)).await;
+    assert_eq!(peer.response("second").await["transactionId"], *tx);
+    peer.reply(&first, accepted_start_response(protocol)).await;
+    let second = peer.call("TransactionEvent").await;
+    assert_eq!(second[3]["seqNo"], 2);
+    assert_eq!(second[3]["triggerReason"], "RemoteStart");
+    assert_eq!(second[3]["transactionInfo"]["transactionId"], *tx);
+    assert_eq!(second[3]["transactionInfo"]["remoteStartId"], 12);
+    assert_eq!(second[3]["idToken"]["idToken"], "second");
+    peer.reply(&second, accepted_start_response(protocol)).await;
+
+    for (meter, (seq, wh)) in samples.into_iter().zip([(3, 10), (4, 20)]) {
+      let (_, frame) =
+        peer.exchange(meter, "TransactionEvent", json!({})).await;
+      let event = &frame[3];
+      assert_eq!(event["seqNo"], seq);
+      assert_eq!(event["triggerReason"], "MeterValuePeriodic");
+      assert_eq!(event["meterValue"][0]["sampledValue"][0]["value"], wh);
+      assert_eq!(event["transactionInfo"]["transactionId"], *tx);
+      assert!(event["transactionInfo"].get("remoteStartId").is_none());
+      assert!(event.get("idToken").is_none());
+    }
+    let snapshot = peer.handle.observations().snapshot();
+    let transaction = snapshot.connectors[&1].transaction.as_ref().unwrap();
+    assert_eq!(transaction.remote_start_id, Some(12));
+    assert!(transaction.authorization_accepted);
+    peer.finish().await;
   }
 }
 

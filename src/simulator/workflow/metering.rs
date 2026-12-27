@@ -180,10 +180,11 @@ impl Engine {
           measurand.as_str(),
         )
       })?;
-    let transaction = state.transaction.as_ref().filter(|tx| tx.started_online);
-    let local_tx_id = transaction.map(|transaction| transaction.local_id);
-    let remote_start_id =
-      transaction.and_then(|transaction| transaction.remote_start_id);
+    let local_tx_id = state
+      .transaction
+      .as_ref()
+      .filter(|tx| tx.started_online)
+      .map(|tx| tx.local_id);
     let readings = [reading];
 
     match (self.config.protocol, local_tx_id) {
@@ -195,7 +196,6 @@ impl Engine {
             event_type: TxEventType::Updated,
             trigger_reason: TransactionTriggerReason::MeterValuePeriodic,
             id_token: None,
-            remote_start_id,
             stopped_reason: None,
           },
           &readings,
