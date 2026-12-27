@@ -1399,7 +1399,6 @@ impl Engine {
             }
             if profile != self.security.security_profile
               || password != self.security.basic_auth_password {
-              self.reset_boot_registration_state();
               self.publish_state();
               break;
             }

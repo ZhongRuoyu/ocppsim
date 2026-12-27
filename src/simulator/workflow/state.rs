@@ -108,7 +108,14 @@ impl Engine {
     if !is_valid_basic_auth_password(self.config.protocol, value) {
       return ResponseStatus::Rejected;
     }
-    self.security.basic_auth_password = Some(value.to_string());
+    if self.security.basic_auth_password.as_deref() != Some(value) {
+      self.security.basic_auth_password = Some(value.to_string());
+      self
+        .config
+        .basic_auth_password
+        .clone_from(&self.security.basic_auth_password);
+      self.reset_boot_registration_state();
+    }
     for key in [
       ConfigurationKey::AuthorizationKey,
       ConfigurationKey::BasicAuthPassword,
@@ -157,6 +164,7 @@ impl Engine {
       self.configuration[&ConfigurationKey::SecurityProfile].origin;
     self.security.security_profile = (profile != 0).then_some(profile);
     self.config.security_profile = self.security.security_profile;
+    self.reset_boot_registration_state();
     self.update_configuration_value(
       ConfigurationKey::SecurityProfile,
       value,

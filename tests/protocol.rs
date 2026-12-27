@@ -823,6 +823,51 @@ async fn online_stop_preserves_the_transaction_for_a_registered_retry() {
 }
 
 #[tokio::test]
+async fn transport_changes_require_registration_on_reconnect() {
+  let settings = SimulatorSettings::builder()
+    .basic_auth_password("11111111111111111111111111111111");
+  for (builder, key, value) in [
+    (settings.clone(), ConfigurationKey::SecurityProfile, "1"),
+    (
+      settings.security_profile(1),
+      ConfigurationKey::AuthorizationKey,
+      "22222222222222222222222222222222",
+    ),
+  ] {
+    for remote in [false, true] {
+      let mut peer = Csms::connect_with(builder.clone(), 100).await;
+      if remote {
+        peer
+          .send(json!([2, "change", "ChangeConfiguration", {
+            "key": key.as_str(), "value": value
+          }]))
+          .await;
+        assert_eq!(peer.response("change").await["status"], "Accepted");
+        peer.socket = Csms::accept(&peer.listener, OcppVersion::V1_6).await;
+      } else {
+        peer.handle.disconnect().unwrap().wait().await.unwrap();
+        let mut change = peer.handle.set_configuration(key, value).unwrap();
+        wait_operation(&mut change).await.unwrap();
+        assert_eq!(peer.handle.observations().snapshot().registration, None);
+        let mut connect = peer.handle.connect().unwrap();
+        peer.socket = Csms::accept(&peer.listener, OcppVersion::V1_6).await;
+        wait_operation(&mut connect).await.unwrap();
+      }
+      let boot = peer.frame().await;
+      assert_eq!(boot[2], "BootNotification");
+      let mut beat = peer.handle.heartbeat().unwrap();
+      let error = wait_operation(&mut beat).await.unwrap_err();
+      assert_eq!(error.kind(), ErrorKind::Unavailable);
+      peer.reply(&boot, boot_response()).await;
+      peer
+        .expect_registration(BootRegistrationStatus::Accepted)
+        .await;
+      peer.simulator.shutdown().await.unwrap();
+    }
+  }
+}
+
+#[tokio::test]
 async fn a_transport_write_restarts_the_pending_handshake() {
   use base64::prelude::{BASE64_STANDARD, Engine as _};
 

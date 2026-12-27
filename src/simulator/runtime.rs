@@ -312,9 +312,9 @@ impl SimulatorHandle {
   /// Writes a supported configuration value locally, including while offline.
   /// The receipt covers the local change.
   /// Observe any subsequent security reconnect through the event stream.
-  /// Changing the security profile or password during a handshake restarts
-  /// the attempt with the new settings and the original deadline.
-  /// The restarted handshake clears cached boot registration.
+  /// Changing the security profile or password clears cached registration.
+  /// During a handshake, it also restarts the connection attempt with the
+  /// new settings and the original deadline.
   ///
   /// # Errors
   ///

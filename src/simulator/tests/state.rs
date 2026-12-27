@@ -832,6 +832,32 @@ fn connection_scope_change_resets_boot_registration_state() {
 }
 
 #[test]
+fn registration_tracks_the_current_password_across_profile_changes() {
+  let mut station = simulator_for_tests();
+  let password = "0123456789abcdef0123456789abcdef";
+  station
+    .set_local_configuration("AuthorizationKey", password)
+    .unwrap();
+  station.enqueue_boot_notification().unwrap();
+  station.queue.clear();
+  station.boot_registration_status = BootRegistrationStatus::Accepted;
+
+  station
+    .set_local_configuration("AuthorizationKey", password)
+    .unwrap();
+  assert!(!station.should_enqueue_boot_on_connect().unwrap());
+  let mut target = connection_config_for_state_tests(OcppVersion::V1_6);
+  target.basic_auth_password = Some(password.into());
+  station.apply_connection_config(target);
+  assert!(!station.should_enqueue_boot_on_connect().unwrap());
+
+  station.apply_connection_config(connection_config_for_state_tests(
+    OcppVersion::V1_6,
+  ));
+  assert!(station.should_enqueue_boot_on_connect().unwrap());
+}
+
+#[test]
 fn protocol_security_scope_changes_reset_boot_registration_state() {
   let mut simulator = simulator_for_tests();
   simulator
