@@ -122,6 +122,10 @@ schema-valid but return `NotImplemented`.
 OCPP 2.1 adds `SignV2G20Certificate` to the accepted trigger list and parses
 `CustomTrigger`, which currently returns `NotImplemented`.
 
+All supported versions reject a trigger if the outbound queue cannot hold
+all requested reports.
+No partial set of connector reports is queued.
+
 ## OCPP 2.x Support Matrix
 
 OCPP 2.0.1 and OCPP 2.1 support the same common subset today.
@@ -471,7 +475,8 @@ sends `BootNotification` even when the boot payload is otherwise unchanged.
 Manual `boot` commands respect the retry interval and require any outstanding
 boot to finish first.
 Trigger-message boot requests bypass the interval as allowed by OCPP.
-They receive `Rejected` if a boot is already queued or awaiting a response.
+They receive `Rejected` if a boot is already outstanding or cannot be queued.
+A full queue still admits one boot retry when registration blocks traffic.
 For OCPP 1.6, inbound CSMS calls are ignored without an OCPP response while
 boot registration is `Rejected` or `Failed`.
 `RemoteStartTransaction` and `RemoteStopTransaction` receive a `Rejected`

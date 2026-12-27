@@ -178,11 +178,16 @@ async fn integral_decimal_boot_intervals_set_the_retry_or_heartbeat() {
   }
 }
 
-/// Requests a boot and returns the CSMS trigger response.
-async fn trigger_boot(station: &mut Engine, action: &str, id: &str) -> Value {
+/// Requests a report and returns the CSMS trigger response.
+async fn trigger(
+  station: &mut Engine,
+  action: &str,
+  id: &str,
+  requested: &str,
+) -> Value {
   let (mut write, _read, _server_write, mut server_read) =
     in_memory_ws_pair().await;
-  let payload = json!({"requestedMessage": "BootNotification"});
+  let payload = json!({"requestedMessage": requested});
   station
     .handle_ws_text(build_call(id, action, &payload), &mut write)
     .await
@@ -193,6 +198,11 @@ async fn trigger_boot(station: &mut Engine, action: &str, id: &str) -> Value {
     panic!("expected trigger response");
   };
   payload
+}
+
+/// Requests a boot through the selected trigger action.
+async fn trigger_boot(station: &mut Engine, action: &str, id: &str) -> Value {
+  trigger(station, action, id, "BootNotification").await
 }
 
 #[tokio::test]
@@ -217,6 +227,112 @@ async fn triggered_boot_rejects_an_outstanding_boot() {
     );
     station.handle_disconnect("boot interrupted");
     assert!(station.last_boot_notification_payload.is_none());
+  }
+}
+
+#[tokio::test]
+async fn triggered_boot_reports_queue_admission() {
+  for (protocol, action) in TRIGGERS {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    station.connected = true;
+    station.config.outbound_queue_limit = 1;
+    station.enqueue_heartbeat();
+
+    let response = trigger_boot(&mut station, action, "full").await;
+    assert_eq!(response["status"], "Rejected");
+    assert_eq!(station.queue.len(), 1);
+    assert_eq!(station.queue[0].action, "Heartbeat");
+    assert!(!station.queue[0].triggered_by_csms);
+    assert!(station.last_boot_notification_payload.is_none());
+    assert_eq!(
+      station.boot_registration_status,
+      BootRegistrationStatus::Accepted
+    );
+
+    // A blocked queue reserves space for the boot needed to unblock it.
+    station.boot_registration_status = BootRegistrationStatus::Pending;
+    station.boot_retry_after = Some(Instant::now() + Duration::from_secs(60));
+    let response = trigger_boot(&mut station, action, "retry").await;
+    assert_eq!(response["status"], "Accepted");
+    assert_eq!(station.queue.len(), 2);
+    assert_eq!(station.queue[1].action, "BootNotification");
+    assert!(station.queue[1].triggered_by_csms);
+    assert!(station.boot_retry_after.is_none());
+  }
+}
+
+#[tokio::test]
+async fn full_queue_rejects_triggered_reports() {
+  for (protocol, action) in TRIGGERS {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    station.connected = true;
+    station.config.outbound_queue_limit = 1;
+    station.enqueue_heartbeat();
+    for report in [
+      "Heartbeat",
+      "FirmwareStatusNotification",
+      "StatusNotification",
+      "MeterValues",
+    ] {
+      let response = trigger(&mut station, action, report, report).await;
+      assert_eq!(response["status"], "Rejected", "{action} {report}");
+      assert_eq!(station.queue.len(), 1);
+      assert!(!station.queue[0].triggered_by_csms);
+    }
+  }
+}
+
+#[tokio::test]
+async fn triggered_connector_reports_require_room_for_the_whole_batch() {
+  for (protocol, action) in TRIGGERS {
+    for report in ["StatusNotification", "MeterValues"] {
+      let mut station = simulator_for_tests_with_protocol(protocol);
+      station.connected = true;
+      station.config.outbound_queue_limit = 2;
+      station.enqueue_heartbeat();
+      let response = trigger(&mut station, action, "partial", report).await;
+      assert_eq!(response["status"], "Rejected");
+      assert_eq!(station.queue.len(), 1);
+      assert!(!station.queue[0].triggered_by_csms);
+
+      station.queue.clear();
+      let response = trigger(&mut station, action, "fits", report).await;
+      assert_eq!(response["status"], "Accepted");
+      assert_eq!(station.queue.len(), 2);
+      for call in &station.queue {
+        assert!(call.triggered_by_csms);
+        assert_eq!(call.action, report);
+      }
+    }
+  }
+}
+
+#[tokio::test]
+async fn rejected_transaction_triggers_preserve_sequence_numbers() {
+  for protocol in v2_x_protocols() {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    station.connected = true;
+    for connector in 1..=2 {
+      station
+        .start_transaction(connector, "driver".into(), false, None, true)
+        .unwrap();
+    }
+    station.queue.clear();
+    station.config.outbound_queue_limit = 1;
+    let action = "TriggerMessage";
+    let report = "TransactionEvent";
+    let response = trigger(&mut station, action, "partial", report).await;
+    assert_eq!(response["status"], "Rejected");
+    assert!(station.queue.is_empty());
+
+    station.config.outbound_queue_limit = 2;
+    let response = trigger(&mut station, action, "fits", report).await;
+    assert_eq!(response["status"], "Accepted");
+    assert_eq!(station.queue.len(), 2);
+    for call in &station.queue {
+      assert_eq!(call.payload["seqNo"], 2);
+      assert!(call.triggered_by_csms);
+    }
   }
 }
 

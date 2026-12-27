@@ -118,7 +118,6 @@ impl Engine {
   }
 
   /// Sends the protocol-specific format-violation CALLERROR.
-  /// A valid trigger can also receive this reply if its work cannot queue.
   pub(in crate::simulator) async fn send_format_violation(
     &mut self,
     write: &mut impl WsMessageSink,

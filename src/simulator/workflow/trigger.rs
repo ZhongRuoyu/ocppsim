@@ -9,13 +9,13 @@ use super::super::{
 impl Engine {
   /// Bypasses the retry delay while keeping registration tied to one boot.
   fn trigger_boot_notification(&mut self) -> Result<ResponseStatus> {
-    if self.boot_request_pending_or_queued() {
+    let first_triggered = self.queue.len();
+    if self.boot_request_pending_or_queued()
+      || !self.queue_boot_with_registration_state()?
+    {
       return Ok(ResponseStatus::Rejected);
     }
-    let first_triggered = self.queue.len();
-    self.queue_boot_with_registration_state()?;
-    self.mark_triggered_calls(first_triggered);
-    Ok(ResponseStatus::Accepted)
+    Ok(self.finish_trigger(first_triggered))
   }
 
   /// Handles OCPP 1.6 `TriggerMessage.req` by enqueueing requested messages.
@@ -41,14 +41,17 @@ impl Engine {
         self.enqueue_heartbeat();
       }
       TriggerMessage_V1_6::MeterValues => {
-        self.enqueue_meter_values_for_trigger(connector)?;
+        self
+          .enqueue_connector_reports(connector, Self::enqueue_meter_values)?;
       }
       TriggerMessage_V1_6::StatusNotification => {
-        self.enqueue_status_notifications_for_trigger(connector)?;
+        self.enqueue_connector_reports(
+          connector,
+          Self::enqueue_status_notification,
+        )?;
       }
     }
-    self.mark_triggered_calls(first_triggered);
-    Ok(ResponseStatus::Accepted)
+    Ok(self.finish_trigger(first_triggered))
   }
 
   /// Handles OCPP 1.6 security `ExtendedTriggerMessage.req`.
@@ -72,17 +75,20 @@ impl Engine {
         self.enqueue_log_status_notification("Idle", None);
       }
       ExtendedTriggerMessage_V1_6::MeterValues => {
-        self.enqueue_meter_values_for_trigger(connector)?;
+        self
+          .enqueue_connector_reports(connector, Self::enqueue_meter_values)?;
       }
       ExtendedTriggerMessage_V1_6::StatusNotification => {
-        self.enqueue_status_notifications_for_trigger(connector)?;
+        self.enqueue_connector_reports(
+          connector,
+          Self::enqueue_status_notification,
+        )?;
       }
       ExtendedTriggerMessage_V1_6::SignChargePointCertificate => {
         self.enqueue_sign_certificate(None);
       }
     }
-    self.mark_triggered_calls(first_triggered);
-    Ok(ResponseStatus::Accepted)
+    Ok(self.finish_trigger(first_triggered))
   }
 
   /// Handles OCPP 2.x `TriggerMessage.req` by enqueueing requested messages.
@@ -106,10 +112,14 @@ impl Engine {
         self.enqueue_log_status_notification("Idle", None);
       }
       TriggerMessage_V2_X::MeterValues => {
-        self.enqueue_meter_values_for_trigger(connector)?;
+        self
+          .enqueue_connector_reports(connector, Self::enqueue_meter_values)?;
       }
       TriggerMessage_V2_X::StatusNotification => {
-        self.enqueue_status_notifications_for_trigger(connector)?;
+        self.enqueue_connector_reports(
+          connector,
+          Self::enqueue_status_notification,
+        )?;
       }
       TriggerMessage_V2_X::SignChargingStationCertificate => {
         self.enqueue_sign_certificate(Some(
@@ -125,9 +135,7 @@ impl Engine {
         ));
       }
       TriggerMessage_V2_X::TransactionEvent => {
-        let status = self.trigger_transaction_event_v2_x(connector)?;
-        self.mark_triggered_calls(first_triggered);
-        return Ok(status);
+        self.enqueue_triggered_transaction_events(connector)?;
       }
       TriggerMessage_V2_X::PublishFirmwareStatusNotification
       | TriggerMessage_V2_X::SignCombinedCertificate
@@ -135,73 +143,64 @@ impl Engine {
         return Ok(ResponseStatus::NotImplemented);
       }
     }
-    self.mark_triggered_calls(first_triggered);
-    Ok(ResponseStatus::Accepted)
+    Ok(self.finish_trigger(first_triggered))
   }
 
-  /// Marks only requests produced by this trigger as CSMS-initiated work.
-  fn mark_triggered_calls(&mut self, first_triggered: usize) {
+  /// Accepts a trigger only when it added reports to the outbound queue.
+  fn finish_trigger(&mut self, first_triggered: usize) -> ResponseStatus {
+    if self.queue.len() == first_triggered {
+      return ResponseStatus::Rejected;
+    }
     for call in self.queue.iter_mut().skip(first_triggered) {
       call.triggered_by_csms = true;
     }
+    ResponseStatus::Accepted
   }
 
-  /// Queues readings for the selected connector or all connectors when omitted.
-  fn enqueue_meter_values_for_trigger(
+  /// Queues meter or status reports only if the entire request fits.
+  fn enqueue_connector_reports(
     &mut self,
     connector: Option<u16>,
+    enqueue: fn(&mut Self, u16) -> Result<()>,
   ) -> Result<()> {
-    if let Some(connector_id) = connector {
-      self.enqueue_meter_values(connector_id)?;
+    let count = if connector.is_some() {
+      1
     } else {
-      let connectors: Vec<u16> = self.connectors.keys().copied().collect();
-      for connector_id in connectors {
-        self.enqueue_meter_values(connector_id)?;
-      }
-    }
-    Ok(())
-  }
-
-  /// Queues status reports for one connector or the entire connector set.
-  fn enqueue_status_notifications_for_trigger(
-    &mut self,
-    connector: Option<u16>,
-  ) -> Result<()> {
-    if let Some(connector_id) = connector {
-      self.enqueue_status_notification(connector_id)?;
-    } else {
-      let connectors: Vec<u16> = self.connectors.keys().copied().collect();
-      for connector_id in connectors {
-        self.enqueue_status_notification(connector_id)?;
-      }
-    }
-    Ok(())
-  }
-
-  /// Triggers updates only for online starts without an outstanding end event.
-  fn trigger_transaction_event_v2_x(
-    &mut self,
-    connector: Option<u16>,
-  ) -> Result<ResponseStatus> {
-    let connectors = if let Some(connector_id) = connector {
-      vec![connector_id]
-    } else {
-      self.connectors.keys().copied().collect()
+      self.connectors.len()
     };
-    let mut enqueued = false;
-    for connector_id in connectors {
-      let Some(local_tx_id) = self
-        .connectors
-        .get(&connector_id)
-        .and_then(|state| state.transaction.as_ref())
-        .filter(|tx| tx.started_online)
-        .map(|transaction| transaction.local_id)
-      else {
-        continue;
-      };
-      if self.transaction_end_pending(connector_id, local_tx_id) {
-        continue;
+    if !self.has_outbound_queue_capacity(count) {
+      return Ok(());
+    }
+    if let Some(id) = connector {
+      return enqueue(self, id);
+    }
+    let connectors: Vec<_> = self.connectors.keys().copied().collect();
+    for id in connectors {
+      enqueue(self, id)?;
+    }
+    Ok(())
+  }
+
+  /// Queues updates only for online starts without an outstanding end event.
+  fn enqueue_triggered_transaction_events(
+    &mut self,
+    connector: Option<u16>,
+  ) -> Result<()> {
+    let range = connector.map_or(u16::MIN..=u16::MAX, |id| id..=id);
+    let mut targets = Vec::new();
+    for (&id, state) in self.connectors.range(range) {
+      if let Some(tx) = &state.transaction
+        && tx.started_online
+        && !self.transaction_end_pending(id, tx.local_id)
+      {
+        targets.push((id, tx.local_id));
       }
+    }
+    // Check the batch before allocating any transaction sequence numbers.
+    if !self.has_outbound_queue_capacity(targets.len()) {
+      return Ok(());
+    }
+    for (connector_id, local_tx_id) in targets {
       self.enqueue_transaction_event(&TransactionEventRequest {
         connector: connector_id,
         local_tx_id,
@@ -211,12 +210,7 @@ impl Engine {
         remote_start_id: None,
         stopped_reason: None,
       })?;
-      enqueued = true;
     }
-    Ok(if enqueued {
-      ResponseStatus::Accepted
-    } else {
-      ResponseStatus::Rejected
-    })
+    Ok(())
   }
 }

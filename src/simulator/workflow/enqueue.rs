@@ -102,10 +102,15 @@ impl Engine {
     ))
   }
 
+  /// Checks whether a batch fits without using the reserved boot retry slot.
+  pub(super) fn has_outbound_queue_capacity(&self, count: usize) -> bool {
+    let limit = self.config.outbound_queue_limit;
+    limit == 0 || count <= limit.saturating_sub(self.queue.len())
+  }
+
   /// Returns the blocking capacity limit while allowing a necessary boot retry.
   fn outbound_queue_limit_reached(&self, action: &str) -> Option<usize> {
-    let limit = self.config.outbound_queue_limit;
-    if limit == 0 || self.queue.len() < limit {
+    if self.has_outbound_queue_capacity(1) {
       return None;
     }
     // Registration can gate every ordinary call in a full queue. One boot
@@ -113,7 +118,7 @@ impl Engine {
     let reserved = action == OutgoingAction::BootNotification.as_str()
       && self.registration_needs_retry()
       && !self.boot_request_pending_or_queued();
-    (!reserved).then_some(limit)
+    (!reserved).then_some(self.config.outbound_queue_limit)
   }
 
   /// Rejects the operation and reports the dropped action and queue depth.

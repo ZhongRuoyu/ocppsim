@@ -1215,15 +1215,22 @@ async fn invalid_request_fields_emit_one_validation_event() {
       } else {
         out_of_range["evse"] = json!({"id": 65_536});
       }
-      for (id, payload) in [
-        ("range", out_of_range),
-        ("missing-field", json!({})),
-        ("queue-full", json!({"requestedMessage": "MeterValues"})),
-      ] {
+      for (id, payload) in
+        [("range", out_of_range), ("missing-field", json!({}))]
+      {
         peer.send(json!([2, id, "TriggerMessage", payload])).await;
         let reply = peer.frame().await;
         assert_eq!(reply[0], 4);
         assert_eq!(reply[1], id);
+      }
+      // A valid request rejected due to queue pressure is not a format error.
+      for report in ["MeterValues", "Heartbeat", "StatusNotification"] {
+        peer
+          .send(
+            json!([2, report, "TriggerMessage", {"requestedMessage": report}]),
+          )
+          .await;
+        assert_eq!(peer.response(report).await["status"], "Rejected");
       }
       let history = peer.finish().await;
       let invalid: Vec<_> = history

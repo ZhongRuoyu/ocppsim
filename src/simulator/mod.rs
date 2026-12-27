@@ -824,17 +824,19 @@ impl Engine {
     self.ensure_outbound_queue_capacity(
       OutgoingAction::BootNotification.as_str(),
     )?;
-    self.queue_boot_with_registration_state()
+    self.queue_boot_with_registration_state()?;
+    Ok(())
   }
 
-  /// Publishes the awaiting state only after a boot request enters the queue.
-  fn queue_boot_with_registration_state(&mut self) -> Result<()> {
-    if self.enqueue_boot_notification()? {
+  /// Returns whether a boot entered the queue and began awaiting a response.
+  fn queue_boot_with_registration_state(&mut self) -> Result<bool> {
+    let queued = self.enqueue_boot_notification()?;
+    if queued {
       self.boot_registration_status = BootRegistrationStatus::AwaitingResponse;
       self.boot_retry_after = None;
       self.publish_state();
     }
-    Ok(())
+    Ok(queued)
   }
 
   /// Tests whether the last registration outcome calls for another attempt.
