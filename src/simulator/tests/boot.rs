@@ -141,6 +141,43 @@ fn zero_boot_interval_uses_backoff_and_trigger_bypasses_it() {
   }
 }
 
+#[tokio::test(start_paused = true)]
+async fn integral_decimal_boot_intervals_set_the_retry_or_heartbeat() {
+  for protocol in v2_x_protocols() {
+    for (status, interval) in [
+      ("Pending", "60.0"),
+      ("Rejected", "6e1"),
+      ("Accepted", "60.0"),
+    ] {
+      let mut station = simulator_for_tests_with_protocol(protocol);
+      station.connected = true;
+      station.enqueue_boot_with_registration_state().unwrap();
+      let (mut write, _read, _server_write, _server_read) =
+        in_memory_ws_pair().await;
+      station.try_send_next(&mut write).await.unwrap();
+      let id = &station.pending.as_ref().unwrap().message_id;
+      let response = format!(
+        r#"[3,"{id}",{{
+          "status":"{status}",
+          "interval":{interval},
+          "currentTime":"2026-11-03T00:00:00Z"
+        }}]"#
+      );
+      station.handle_ws_text(response, &mut write).await.unwrap();
+      if status == "Accepted" {
+        assert_eq!(station.heartbeat.as_ref().unwrap().seconds, 60);
+        assert!(station.boot_retry_remaining().is_none());
+      } else {
+        assert_eq!(
+          station.boot_retry_remaining(),
+          Some(Duration::from_secs(60))
+        );
+        assert!(station.heartbeat.is_none());
+      }
+    }
+  }
+}
+
 /// Requests a boot and returns the CSMS trigger response.
 async fn trigger_boot(station: &mut Engine, action: &str, id: &str) -> Value {
   let (mut write, _read, _server_write, mut server_read) =

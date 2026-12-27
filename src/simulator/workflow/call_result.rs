@@ -1,5 +1,7 @@
 //! Applies CSMS responses to registration, authorization, and transactions.
 
+use std::time::Duration;
+
 use tokio::time::Instant;
 
 use crate::ocpp::validate_heartbeat_interval;
@@ -106,7 +108,7 @@ impl Engine {
       .and_then(Value::as_str)
       .and_then(ResponseStatus::parse)
       .unwrap_or(ResponseStatus::Unknown);
-    let interval = payload.get("interval").and_then(Value::as_u64);
+    let interval = payload.get("interval").and_then(boot_interval_seconds);
     self.log(
       LogLevel::Info,
       format!(
@@ -152,7 +154,7 @@ impl Engine {
   ) {
     let retry_interval = interval
       .filter(|seconds| *seconds > 0)
-      .map_or(DEFAULT_BOOT_RETRY_INTERVAL, std::time::Duration::from_secs)
+      .map_or(DEFAULT_BOOT_RETRY_INTERVAL, Duration::from_secs)
       .min(MAX_BOOT_RETRY_INTERVAL);
     self.boot_retry_after = Instant::now().checked_add(retry_interval);
   }
@@ -530,6 +532,23 @@ impl Engine {
     );
     self.start_heartbeat(seconds);
   }
+}
+
+/// Reads whole seconds, including JSON Schema draft 6 integers such as `60.0`.
+fn boot_interval_seconds(value: &Value) -> Option<u64> {
+  if let Some(seconds) = value.as_u64() {
+    return Some(seconds);
+  }
+  let seconds = value.as_f64()?;
+  if seconds < 0.0 || seconds.fract() != 0.0 {
+    return None;
+  }
+  // Oversized intervals still use the retry cap or fail heartbeat validation.
+  Some(
+    Duration::try_from_secs_f64(seconds)
+      .unwrap_or(Duration::MAX)
+      .as_secs(),
+  )
 }
 
 /// Reads `idTagInfo.status`, treating missing or unfamiliar values as unknown.
