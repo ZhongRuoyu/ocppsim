@@ -1028,7 +1028,11 @@ fn certificate_signed_v2_1_accepts_optional_request_id() {
   );
 
   simulator.enqueue_sign_certificate(Some("ChargingStationCertificate"));
-  let request_id = simulator.security.pending_signing_request_ids[0];
+  let request = simulator.queue.pop_front().unwrap();
+  simulator
+    .apply_call_result_context(&request.context, &json!({"status":"Accepted"}))
+    .unwrap();
+  let request_id = request.payload["requestId"].as_i64().unwrap();
   assert!(
     simulator
       .certificate_signed_v2_x(&json!({
@@ -1066,6 +1070,108 @@ fn certificate_signed_v2_1_accepts_optional_request_id() {
   );
 }
 
+#[tokio::test(start_paused = true)]
+async fn only_accepted_signing_requests_enable_correlation() {
+  for outcome in [
+    "unsent",
+    "disconnect",
+    "timeout",
+    "error",
+    "Rejected",
+    "Accepted",
+  ] {
+    let mut station = simulator_for_tests_with_protocol(OcppVersion::V2_1);
+    station.connected = true;
+    station.enqueue_sign_certificate(Some("ChargingStationCertificate"));
+    let cert = json!({"requestId":1, "certificateChain":TEST_CERTIFICATE});
+    assert_eq!(
+      station.certificate_signed_v2_x(&cert).unwrap(),
+      ResponseStatus::Rejected
+    );
+    if outcome == "unsent" {
+      station.handle_disconnect("signing request never sent");
+    } else {
+      let (mut write, _rx, _tx, _read) =
+        super::ws_lifecycle::in_memory_ws_pair().await;
+      station.try_send_next(&mut write).await.unwrap();
+      assert_eq!(
+        station.certificate_signed_v2_x(&cert).unwrap(),
+        ResponseStatus::Rejected
+      );
+      match outcome {
+        "timeout" => {
+          tokio::time::advance(station.config.request_timeout).await;
+          station.check_pending_timeout();
+        }
+        "disconnect" => station.handle_disconnect("lost signing response"),
+        "error" => station.handle_call_error("m1", "GenericError", "").unwrap(),
+        status => station
+          .handle_call_result("m1", &json!({"status":status}))
+          .unwrap(),
+      }
+    }
+    let expected = if outcome == "Accepted" {
+      ResponseStatus::Accepted
+    } else {
+      ResponseStatus::Rejected
+    };
+    assert_eq!(station.certificate_signed_v2_x(&cert).unwrap(), expected);
+    assert!(station.security.signing_requests.is_empty());
+  }
+}
+
+#[tokio::test]
+async fn signing_requests_remain_bound_to_their_purpose_and_station() {
+  let mut station = simulator_for_tests_with_protocol(OcppVersion::V2_1);
+  for purpose in ["V2GCertificate", "V2G20Certificate"] {
+    station.enqueue_sign_certificate(Some(purpose));
+    let call = station.queue.pop_front().unwrap();
+    station
+      .apply_call_result_context(&call.context, &json!({"status":"Accepted"}))
+      .unwrap();
+  }
+  station.handle_disconnect("same station");
+  let mut config = connection_config_for_protocol(OcppVersion::V2_1);
+  config.heartbeat_seconds = None;
+  station.apply_connection_config(config.clone());
+  assert!(
+    station
+      .certificate_signed_v2_x(&json!({"requestId":1}))
+      .is_err()
+  );
+  for invalid in [
+    json!({"requestId":1, "certificateChain":"invalid-certificate"}),
+    json!({"requestId":1, "certificateChain":TEST_CERTIFICATE,
+      "certificateType":"V2G20Certificate"}),
+  ] {
+    assert_eq!(
+      station.certificate_signed_v2_x(&invalid).unwrap(),
+      ResponseStatus::Rejected
+    );
+  }
+  let mut cert = json!({"requestId":1, "certificateChain":TEST_CERTIFICATE});
+  assert_eq!(
+    station.certificate_signed_v2_x(&cert).unwrap(),
+    ResponseStatus::Accepted
+  );
+  assert_eq!(
+    station.security.certificates[0].certificate_type,
+    "V2GCertificate"
+  );
+  assert_eq!(
+    station.certificate_signed_v2_x(&cert).unwrap(),
+    ResponseStatus::Rejected
+  );
+  assert_eq!(station.security.signing_requests.len(), 1);
+  config.cp_id = "another-station".into();
+  station.apply_connection_config(config);
+  cert["requestId"] = json!(2);
+  assert_eq!(
+    station.certificate_signed_v2_x(&cert).unwrap(),
+    ResponseStatus::Rejected
+  );
+}
+
 #[test]
 fn sign_certificate_v2_1_ignores_dropped_queue_entries() {
   let mut simulator = simulator_for_tests_with_protocol(OcppVersion::V2_1);
@@ -1075,13 +1181,13 @@ fn sign_certificate_v2_1_ignores_dropped_queue_entries() {
   simulator.enqueue_sign_certificate(Some("ChargingStationCertificate"));
 
   assert_eq!(simulator.queue.len(), 1);
-  assert_eq!(simulator.security.pending_signing_request_ids.len(), 0);
+  assert!(simulator.security.signing_requests.is_empty());
   assert_eq!(simulator.security.next_signing_request_id, 1);
 
   simulator.queue.clear();
   simulator.enqueue_sign_certificate(Some("ChargingStationCertificate"));
 
-  assert_eq!(simulator.security.pending_signing_request_ids, vec![1]);
+  assert!(simulator.security.signing_requests.is_empty());
   assert_eq!(simulator.security.next_signing_request_id, 2);
   assert_eq!(
     queued_payload(&simulator, "SignCertificate")["requestId"],

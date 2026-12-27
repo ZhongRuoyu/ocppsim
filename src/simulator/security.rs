@@ -594,7 +594,7 @@ impl Engine {
   /// Queues a simulated signing request and tracks its ID in OCPP 2.1.
   pub(in crate::simulator) fn enqueue_sign_certificate(
     &mut self,
-    certificate_type: Option<&str>,
+    certificate_type: Option<&'static str>,
   ) {
     let request_id = (self.config.protocol == OcppVersion::V2_1)
       .then_some(self.security.next_signing_request_id);
@@ -606,11 +606,18 @@ impl Engine {
     if self.enqueue_call(
       OutgoingAction::SignCertificate.as_str(),
       payload,
-      PendingContext::SignCertificate,
-    ) && let Some(id) = request_id
+      PendingContext::SignCertificate {
+        request: request_id.map(|id| {
+          (
+            id,
+            certificate_type
+              .unwrap_or(CertificateType::ChargingStationCertificate.as_str()),
+          )
+        }),
+      },
+    ) && request_id.is_some()
     {
       self.security.next_signing_request_id += 1;
-      self.security.pending_signing_request_ids.push(id);
     }
   }
 
@@ -711,31 +718,38 @@ impl Engine {
     &mut self,
     payload: &Value,
   ) -> Result<ResponseStatus> {
+    let supplied_type = payload
+      .get("certificateType")
+      .map(|_| required_string_field(payload, "certificateType"))
+      .transpose()?;
+    let mut certificate_type = supplied_type
+      .unwrap_or(CertificateType::ChargingStationCertificate.as_str());
+    let mut matching_id = None;
     if self.config.protocol == OcppVersion::V2_1
       && payload.get("requestId").is_some()
     {
-      let request_id = required_i64_field(payload, "requestId")?;
-      if !self
-        .security
-        .pending_signing_request_ids
-        .contains(&request_id)
-      {
+      let id = required_i64_field(payload, "requestId")?;
+      let Some(&purpose) = self.security.signing_requests.get(&id) else {
+        return Ok(ResponseStatus::Rejected);
+      };
+      if supplied_type.is_some_and(|value| value != purpose) {
         return Ok(ResponseStatus::Rejected);
       }
-      self
-        .security
-        .pending_signing_request_ids
-        .retain(|item| *item != request_id);
+      certificate_type = purpose;
+      matching_id = Some(id);
     }
-    let certificate_type = payload
-      .get("certificateType")
-      .and_then(Value::as_str)
-      .unwrap_or(CertificateType::ChargingStationCertificate.as_str());
-    self.certificate_signed(
+    let status = self.certificate_signed(
       payload,
       certificate_type,
       SecurityEventType::InvalidChargingStationCertificate,
-    )
+    )?;
+    // A malformed or rejected chain can be corrected and resubmitted.
+    if status == ResponseStatus::Accepted
+      && let Some(id) = matching_id
+    {
+      self.security.signing_requests.remove(&id);
+    }
+    Ok(status)
   }
 
   /// Simulates a log upload and reports progress for supported URL schemes.

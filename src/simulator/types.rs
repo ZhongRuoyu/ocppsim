@@ -691,7 +691,10 @@ pub(in crate::simulator) enum PendingContext {
     event_id: u64,
   },
   /// Request to sign a simulated certificate.
-  SignCertificate,
+  SignCertificate {
+    /// OCPP 2.1 correlation ID and requested certificate purpose.
+    request: Option<(i64, &'static str)>,
+  },
   /// OCPP 1.6 signed firmware progress report.
   SignedFirmwareStatusNotification,
   /// Authorization requested independently of a remote start.
@@ -817,8 +820,8 @@ pub(in crate::simulator) struct SecurityState {
   pub(in crate::simulator) next_event_id: u64,
   /// Next OCPP 2.1 certificate signing correlation ID.
   pub(in crate::simulator) next_signing_request_id: i64,
-  /// Signing requests still eligible for a matching signed certificate.
-  pub(in crate::simulator) pending_signing_request_ids: Vec<i64>,
+  /// Accepted OCPP 2.1 signing requests awaiting their signed chain.
+  pub(in crate::simulator) signing_requests: BTreeMap<i64, &'static str>,
   /// Reconnect scheduled after a change to security settings.
   pub(in crate::simulator) pending_reconnect: Option<SecurityReconnectPlan>,
 }
@@ -847,7 +850,7 @@ impl SecurityState {
       notifications_deferred: false,
       next_event_id: 1,
       next_signing_request_id: 1,
-      pending_signing_request_ids: Vec::new(),
+      signing_requests: BTreeMap::new(),
       pending_reconnect: None,
     }
   }

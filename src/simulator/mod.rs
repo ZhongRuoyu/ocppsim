@@ -1172,6 +1172,9 @@ impl Engine {
   fn apply_connection_config(&mut self, config: SimulatorConnectionConfig) {
     self.snapshot_changes.all = true;
     let previous_boot_scope = self.boot_registration_scope();
+    if !config.same_transaction_target(&self.config) {
+      self.security.signing_requests.clear();
+    }
     self.config.ocpp_configs = config.ocpp_configs;
     self.config.config_warnings = config.config_warnings;
     self.config.profile = config.profile;
@@ -1855,7 +1858,7 @@ impl Engine {
       | PendingContext::DiagnosticsStatusNotification
       | PendingContext::FirmwareStatusNotification
       | PendingContext::LogStatusNotification
-      | PendingContext::SignCertificate
+      | PendingContext::SignCertificate { .. }
       | PendingContext::SignedFirmwareStatusNotification
       | PendingContext::Authorize { .. }
       | PendingContext::RemoteStartAuthorizeV1_6 { .. }

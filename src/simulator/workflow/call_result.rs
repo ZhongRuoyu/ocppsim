@@ -41,8 +41,8 @@ impl Engine {
         self.mark_security_event_notification_sent(*event_id);
         self.log_acknowledged("SecurityEventNotification");
       }
-      PendingContext::SignCertificate => {
-        self.log_sign_certificate_call_result(payload);
+      PendingContext::SignCertificate { request } => {
+        self.apply_sign_certificate_call_result(*request, payload);
       }
       PendingContext::SignedFirmwareStatusNotification => {
         self.log_acknowledged("SignedFirmwareStatusNotification");
@@ -178,12 +178,21 @@ impl Engine {
     self.log(LogLevel::Info, format!("DataTransfer status={status}"));
   }
 
-  /// Reports the CSMS decision on a certificate signing request.
-  fn log_sign_certificate_call_result(&mut self, payload: &Value) {
+  /// Enables correlation only once the CSMS accepts the signing request.
+  fn apply_sign_certificate_call_result(
+    &mut self,
+    request: Option<(i64, &'static str)>,
+    payload: &Value,
+  ) {
     let status = payload
       .get("status")
       .and_then(Value::as_str)
       .unwrap_or(ResponseStatus::Unknown.as_str());
+    if status == ResponseStatus::Accepted.as_str()
+      && let Some((id, purpose)) = request
+    {
+      self.security.signing_requests.insert(id, purpose);
+    }
     self.log(LogLevel::Info, format!("SignCertificate status={status}"));
   }
 
