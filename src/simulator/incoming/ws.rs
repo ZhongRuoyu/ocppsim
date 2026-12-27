@@ -213,7 +213,7 @@ impl Engine {
     self.handle_call_error(message_id, code, description)
   }
 
-  /// Checks registration before recording a CALL ID or rejecting a duplicate.
+  /// Checks registration and tracks CALL IDs for the WebSocket session.
   async fn accept_inbound_call(
     &mut self,
     write: &mut impl WsMessageSink,
@@ -236,6 +236,9 @@ impl Engine {
       }
       // OCPP 2.x B03.FR.08 also applies to triggers for an early boot.
       (_, BootRegistrationStatus::Rejected) => {
+        // SecurityError takes precedence even for duplicates, but a retry
+        // after registration must still be recognized on this connection.
+        self.record_inbound_message_id(message_id)?;
         self
           .send_call_error(
             write,

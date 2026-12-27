@@ -294,6 +294,42 @@ async fn rejected_v2_x_registration_blocks_calls_until_retry() {
 }
 
 #[tokio::test]
+async fn rejected_v2_x_calls_remain_duplicates_after_registration() {
+  for protocol in v2_x_protocols() {
+    let (mut write, _read, _server_write, mut server_read) =
+      in_memory_ws_pair().await;
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    let call = build_call(
+      "replayed",
+      "ChangeAvailability",
+      &json!({"operationalStatus": "Inoperative", "evse": {"id": 1}}),
+    );
+    for (status, expected) in [
+      (BootRegistrationStatus::Rejected, "SecurityError"),
+      (BootRegistrationStatus::Rejected, "SecurityError"),
+      (
+        BootRegistrationStatus::Accepted,
+        "OccurrenceConstraintViolation",
+      ),
+    ] {
+      station.boot_registration_status = status;
+      station
+        .handle_ws_text(call.clone(), &mut write)
+        .await
+        .unwrap();
+      let OcppFrame::CallError { code, .. } =
+        read_ocpp_frame(&mut server_read).await
+      else {
+        panic!("expected CALLERROR while {status:?}");
+      };
+      assert_eq!(code, expected);
+      assert_eq!(station.connectors[&1].status, ConnectorStatus::Available);
+      assert!(station.queue.is_empty());
+    }
+  }
+}
+
+#[tokio::test]
 async fn registered_station_rejects_boot_triggers_only_in_v2_x() {
   for (protocol, action) in TRIGGERS {
     let mut station = simulator_for_tests_with_protocol(protocol);

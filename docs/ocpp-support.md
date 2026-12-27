@@ -493,6 +493,8 @@ response while registration is `Pending` or awaiting a boot response.
 For OCPP 2.x, all inbound CSMS calls receive a `SecurityError` CALLERROR while
 boot registration is `Rejected`.
 This includes boot triggers and leaves the retry deadline unchanged.
+The station retains these message ids so a repeated call on the same
+connection is still a duplicate after registration succeeds.
 In other registration states before acceptance, `RequestStartTransaction` and
 `RequestStopTransaction` receive a `Rejected` response.
 
