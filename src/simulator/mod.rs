@@ -1566,7 +1566,7 @@ impl Engine {
     // Later stops may have observed an earlier stop's Finishing status.
     // A pending call already reached the transport and is excluded here.
     for call in queue.iter().rev() {
-      self.restore_unsent_stop(&call.context);
+      self.roll_back_stop(&call.context);
       match call.context {
         PendingContext::StartTxV1_6 {
           connector,
@@ -1804,17 +1804,8 @@ impl Engine {
       PendingContext::StartTxV1_6 {
         connector,
         local_tx_id,
-      } => self
-        .cancel_transaction_start(*connector, *local_tx_id)
-        .and_then(|()| self.enqueue_status_notification(*connector)),
-      PendingContext::StopTxV1_6 {
-        connector,
-        local_tx_id,
-        ..
-      } => self
-        .restore_active_transaction_status(*connector, *local_tx_id)
-        .and_then(|()| self.enqueue_status_notification(*connector)),
-      PendingContext::TxEvent {
+      }
+      | PendingContext::TxEvent {
         connector,
         local_tx_id,
         event_type: TxEventType::Started,
@@ -1822,14 +1813,15 @@ impl Engine {
       } => self
         .cancel_transaction_start(*connector, *local_tx_id)
         .and_then(|()| self.enqueue_status_notification(*connector)),
-      PendingContext::TxEvent {
+      PendingContext::StopTxV1_6 { connector, .. }
+      | PendingContext::TxEvent {
         connector,
-        local_tx_id,
         event_type: TxEventType::Ended,
         ..
-      } => self
-        .restore_active_transaction_status(*connector, *local_tx_id)
-        .and_then(|()| self.enqueue_status_notification(*connector)),
+      } => {
+        self.roll_back_stop(context);
+        self.enqueue_status_notification(*connector)
+      }
       PendingContext::TxEvent { .. }
       | PendingContext::Heartbeat
       | PendingContext::DataTransfer

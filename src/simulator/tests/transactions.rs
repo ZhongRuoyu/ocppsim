@@ -97,17 +97,54 @@ fn start_rollback_preserves_explicit_connector_status() {
     station.stop_transaction(1, None, false, true).unwrap();
     station.reject_call_result("start");
     assert!(station.connectors[&1].transaction.is_none());
-    assert_eq!(station.connectors[&1].status, ConnectorStatus::Faulted);
+    assert_fault_preserved(&station);
     assert!(station.validate_start_connector(1).is_err());
-    let field = if protocol == OcppVersion::V1_6 {
-      "status"
-    } else {
-      "connectorStatus"
-    };
-    assert!(!station.queue.is_empty());
-    for call in &station.queue {
-      assert_eq!(call.payload[field], "Faulted");
+  }
+}
+
+#[test]
+fn stop_rollback_preserves_explicit_connector_status() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for fault_during_stop in [false, true] {
+      let mut station = simulator_for_tests_with_protocol(protocol);
+      station
+        .start_transaction(1, "driver".into(), false, None, true)
+        .unwrap();
+      station.queue.clear();
+      if protocol == OcppVersion::V1_6 {
+        station.set_v1_6_transaction_id(1, 1, 42).unwrap();
+      }
+      if !fault_during_stop {
+        station.set_connector_status(1, "Faulted", false).unwrap();
+      }
+      station.stop_transaction(1, None, false, true).unwrap();
+      station.pending = Some(PendingCall {
+        message_id: "stop".into(),
+        sent_at: Instant::now(),
+        call: station.queue.pop_front().unwrap(),
+      });
+      if fault_during_stop {
+        station.set_connector_status(1, "Faulted", true).unwrap();
+      }
+      station.reject_call_result("stop");
+
+      assert!(station.connectors[&1].transaction.is_some());
+      assert_fault_preserved(&station);
     }
+  }
+}
+
+/// Checks the local status and every report queued during rollback.
+fn assert_fault_preserved(station: &Engine) {
+  assert_eq!(station.connectors[&1].status, ConnectorStatus::Faulted);
+  let field = if station.config.protocol == OcppVersion::V1_6 {
+    "status"
+  } else {
+    "connectorStatus"
+  };
+  assert!(!station.queue.is_empty());
+  for call in &station.queue {
+    assert_eq!(call.payload[field], "Faulted");
   }
 }
 

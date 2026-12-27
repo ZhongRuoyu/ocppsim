@@ -612,8 +612,8 @@ impl Engine {
     Ok(())
   }
 
-  /// Undoes the Finishing transition of a stop discarded before writing.
-  pub(in crate::simulator) fn restore_unsent_stop(
+  /// Undoes only the Finishing transition of a failed or unsent stop.
+  pub(in crate::simulator) fn roll_back_stop(
     &mut self,
     context: &PendingContext,
   ) {
@@ -645,24 +645,6 @@ impl Engine {
         previous_status
       };
     }
-  }
-
-  /// Restores the active status after a stop/end request fails or times out.
-  pub(in crate::simulator) fn restore_active_transaction_status(
-    &mut self,
-    connector: u16,
-    local_tx_id: u64,
-  ) -> Result<()> {
-    let status = self.active_charging_status(connector);
-    let connector_state = self.connector_mut(connector)?;
-    let Some(transaction) = connector_state.transaction.as_ref() else {
-      return Ok(());
-    };
-    if transaction.local_id != local_tx_id {
-      return Ok(());
-    }
-    connector_state.status = status;
-    Ok(())
   }
 
   /// Finds a connector by the transaction ID assigned by the OCPP 1.6 CSMS.
