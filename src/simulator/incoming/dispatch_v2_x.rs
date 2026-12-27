@@ -4,9 +4,10 @@ use super::super::payloads::{
   ListVersion_V2_X_Response, RequestStartTransactionResponse, to_value,
 };
 use super::super::{
-  Engine, IncomingAction_V2_X, LogLevel, OcppErrorCode, ResponseStatus, Result,
-  TransactionEventRequest, TransactionTriggerReason, TriggerMessage_V2_X,
-  TxEventType, Value, WsMessageSink, anyhow, json, validate_outbound_id_token,
+  ConnectorStatus, Engine, IncomingAction_V2_X, LogLevel, OcppErrorCode,
+  ResponseStatus, Result, TransactionEventRequest, TransactionTriggerReason,
+  TriggerMessage_V2_X, TxEventType, Value, WsMessageSink, anyhow, json,
+  validate_outbound_id_token,
 };
 use super::request::{
   RequestStartTransactionRequest_V2_X, RequestStopTransactionRequest_V2_X,
@@ -333,8 +334,15 @@ impl Engine {
     )?;
     self.ensure_outbound_queue_capacity("TransactionEvent")?;
 
-    let transaction = self
-      .connector_ref(connector)?
+    let state = self.connector_ref(connector)?;
+    // F01.FR.23 also applies when a transaction awaits authorization.
+    if matches!(
+      state.status,
+      ConnectorStatus::Faulted | ConnectorStatus::Unavailable
+    ) {
+      return Err(anyhow!("EVSE {connector} is {}.", state.status.display()));
+    }
+    let transaction = state
       .transaction
       .as_ref()
       .ok_or_else(|| anyhow!("No active transaction on EVSE {connector}."))?;

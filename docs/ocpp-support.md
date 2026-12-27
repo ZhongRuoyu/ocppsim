@@ -505,7 +505,8 @@ Already-active connectors reject local starts and OCPP 1.6 remote starts.
 For OCPP 2.x `RequestStartTransaction`, an active requested EVSE is accepted
 with the existing `transactionId` only while a transaction started online
 is awaiting authorization.
-Already-authorized active EVSEs are rejected.
+The station rejects the request if the EVSE is faulted or unavailable,
+or if the transaction is already authorized.
 When a remote start omits a connector or EVSE, the first startable connector is
 chosen.
 

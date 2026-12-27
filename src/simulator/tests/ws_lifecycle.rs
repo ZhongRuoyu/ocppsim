@@ -1545,6 +1545,51 @@ async fn request_start_v2_x_accepts_not_yet_authorized_active_evse() {
 }
 
 #[tokio::test]
+async fn request_start_v2_x_rejects_faulted_or_unavailable_active_evse() {
+  for protocol in v2_x_protocols() {
+    for status in [ConnectorStatus::Faulted, ConnectorStatus::Unavailable] {
+      let (mut write, _read, _server_write, mut server_read) =
+        in_memory_ws_pair().await;
+      let mut simulator = simulator_for_tests_with_protocol(protocol);
+      simulator
+        .start_transaction(1, "LOCAL".into(), false, None, true)
+        .unwrap();
+      simulator.try_send_next(&mut write).await.unwrap();
+      let _ = read_ocpp_frame(&mut server_read).await;
+      simulator
+        .set_connector_status(1, status.display(), false)
+        .unwrap();
+
+      simulator
+        .handle_incoming_call_v2_x(
+          &mut write,
+          "remote-start",
+          "RequestStartTransaction",
+          json!({
+            "evseId": 1, "remoteStartId": 12,
+            "idToken": {"idToken": "REMOTE", "type": "ISO14443"}
+          }),
+        )
+        .await
+        .unwrap();
+      let OcppFrame::CallResult { payload, .. } =
+        read_ocpp_frame(&mut server_read).await
+      else {
+        panic!("expected CALLRESULT frame");
+      };
+      assert_eq!(payload, json!({"status": "Rejected"}));
+      let state = &simulator.connectors[&1];
+      assert_eq!(state.status, status);
+      let tx = state.transaction.as_ref().unwrap();
+      assert_eq!(tx.id_token, "LOCAL");
+      assert_eq!(tx.id_token_type, "Central");
+      assert_eq!(tx.remote_start_id, None);
+      assert!(simulator.queue.is_empty());
+    }
+  }
+}
+
+#[tokio::test]
 async fn request_start_v2_x_rejects_authorized_active_evse() {
   for protocol in v2_x_protocols() {
     let (mut write, _read, _server_write, mut server_read) =
