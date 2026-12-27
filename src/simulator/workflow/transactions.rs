@@ -149,6 +149,86 @@ impl Engine {
     Ok(())
   }
 
+  /// Restores an accepted remote start before later events can pass it.
+  ///
+  /// A reconnect can reduce the queue limit. Keep each original sample
+  /// and token until a slot opens, unless the session ended offline.
+  pub(in crate::simulator) fn restore_remote_starts(&mut self) {
+    while self.has_outbound_queue_capacity(1)
+      && let Some(call) = self.retained_remote_starts.pop_front()
+    {
+      let PendingContext::TxEvent {
+        connector,
+        local_tx_id,
+        seq_no,
+        ..
+      } = call.context
+      else {
+        unreachable!("retained remote start must be a transaction event");
+      };
+      if let Ok(tx) = self.transaction_mut(connector, local_tx_id) {
+        // A trigger may have passed the sample whose slot this update took.
+        // Keep the original payload without reissuing an attempted number.
+        tx.seq_no = tx.seq_no.max(tx.highest_attempted_seq_no).max(seq_no);
+        self.queue.push_back(call);
+      }
+    }
+  }
+
+  /// Finds the first event for this session whose write has not begun.
+  pub(in crate::simulator) fn next_queued_transaction_event(
+    &self,
+    connector: u16,
+    local_tx_id: u64,
+  ) -> Option<(usize, TxEventType)> {
+    self
+      .queue
+      .iter()
+      .enumerate()
+      .find_map(|(index, call)| match call.context {
+        PendingContext::TxEvent {
+          connector: target,
+          local_tx_id: id,
+          event_type,
+          ..
+        } if target == connector && id == local_tx_id => {
+          Some((index, event_type))
+        }
+        _ => None,
+      })
+  }
+
+  /// Moves the newly queued remote start ahead of this session's updates.
+  pub(in crate::simulator) fn prioritize_remote_start_update(
+    &mut self,
+    index: usize,
+    connector: u16,
+    local_tx_id: u64,
+  ) {
+    let mut update = self.queue.pop_back().expect("queued remote start");
+    let PendingContext::TxEvent { seq_no, .. } = &mut update.context else {
+      unreachable!("remote start queued a transaction event");
+    };
+    // Rotate only this transaction's unsent sequence numbers. Reports retain
+    // their own receipts and samples, even with other EVSEs interleaved.
+    for call in self.queue.range_mut(index..).rev() {
+      if let PendingContext::TxEvent {
+        connector: target,
+        local_tx_id: id,
+        seq_no: previous,
+        ..
+      } = &mut call.context
+        && *target == connector
+        && *id == local_tx_id
+      {
+        std::mem::swap(seq_no, previous);
+        call.payload["seqNo"] = (*previous).into();
+      }
+    }
+    update.payload["seqNo"] = (*seq_no).into();
+    self.queue.insert(index, update);
+  }
+
   /// Checks the credential length against the active protocol's limit.
   fn validate_transaction_id_token(&self, id_token: &str) -> Result<()> {
     validate_outbound_id_token(self.config.protocol, id_token)

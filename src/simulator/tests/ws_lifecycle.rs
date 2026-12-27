@@ -1490,7 +1490,7 @@ async fn offline_v2_x_transaction_stays_local_after_connecting() {
 }
 
 #[tokio::test]
-async fn request_start_v2_x_accepts_not_yet_authorized_active_evse() {
+async fn request_start_v2_x_reuses_the_queued_start_snapshot() {
   for protocol in v2_x_protocols() {
     let (mut write, _read, _server_write, mut server_read) =
       in_memory_ws_pair().await;
@@ -1501,6 +1501,11 @@ async fn request_start_v2_x_accepts_not_yet_authorized_active_evse() {
     let transaction_id = simulator
       .active_transaction_uid(1)
       .expect("active transaction uid");
+    let original = simulator.queue[0].payload.clone();
+    simulator
+      .set_meter_value(1, MeterReading::energy(1200))
+      .unwrap();
+    simulator.config.outbound_queue_limit = 1;
 
     simulator
       .handle_incoming_call_v2_x(
@@ -1526,14 +1531,19 @@ async fn request_start_v2_x_accepts_not_yet_authorized_active_evse() {
     };
     assert_eq!(payload["status"], json!(ResponseStatus::Accepted.as_str()));
     assert_eq!(payload["transactionId"], json!(transaction_id));
-    let event = &simulator.queue.back().expect("remote-start update").payload;
-    assert_eq!(event["eventType"], "Updated");
+    assert_eq!(simulator.queue.len(), 1);
+    let event = &simulator.queue[0].payload;
+    assert_eq!(event["eventType"], "Started");
+    assert_eq!(event["timestamp"], original["timestamp"]);
+    assert_eq!(event["meterValue"], original["meterValue"]);
+    assert_eq!(event["seqNo"], original["seqNo"]);
     assert_eq!(event["triggerReason"], "RemoteStart");
     assert_eq!(event["transactionInfo"]["transactionId"], transaction_id);
     assert_eq!(event["transactionInfo"]["remoteStartId"], 12);
     assert_eq!(event["idToken"]["idToken"], "REMOTE-TOKEN");
     assert_eq!(event["idToken"]["type"], "ISO14443");
     let tx = simulator.connectors[&1].transaction.as_ref().unwrap();
+    assert_eq!(tx.seq_no, 1);
     assert_eq!(tx.id_token, "REMOTE-TOKEN");
     assert_eq!(tx.id_token_type, "ISO14443");
     assert_eq!(tx.remote_start_id, Some(12));
@@ -2935,7 +2945,7 @@ async fn request_start_rejects_invalid_token_type_before_start() {
 }
 
 #[tokio::test]
-async fn request_start_existing_transaction_rejects_full_queue() {
+async fn request_start_v2_x_rejects_when_an_update_cannot_queue() {
   for protocol in v2_x_protocols() {
     let (mut write, _read, _server_write, mut server_read) =
       in_memory_ws_pair().await;
@@ -2944,6 +2954,9 @@ async fn request_start_existing_transaction_rejects_full_queue() {
     simulator
       .start_transaction(1, "ORIGINAL".to_string(), false, None, true)
       .expect("start transaction");
+    simulator.try_send_next(&mut write).await.unwrap();
+    let _ = read_ocpp_frame(&mut server_read).await;
+    simulator.enqueue_heartbeat();
 
     simulator
       .handle_incoming_call_v2_x(
@@ -2969,6 +2982,7 @@ async fn request_start_existing_transaction_rejects_full_queue() {
     assert_eq!(tx.id_token_type, "Central");
     assert_eq!(tx.remote_start_id, None);
     assert_eq!(simulator.queue.len(), 1);
+    assert_eq!(simulator.queue[0].action, "Heartbeat");
   }
 }
 

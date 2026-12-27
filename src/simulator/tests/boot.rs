@@ -538,11 +538,11 @@ async fn triggered_transaction_events_still_obey_registration_state() {
   }
 }
 
-#[tokio::test]
-async fn disconnect_preserves_a_triggered_event_that_passed_a_queued_update() {
+/// Sends trigger 3 while registration holds back sample 2.
+async fn triggered_update_ahead_of_sample(protocol: OcppVersion) -> Engine {
   let (mut write, _read, _server_write, mut server_read) =
     in_memory_ws_pair().await;
-  let mut simulator = simulator_for_tests_with_protocol(OcppVersion::V2_1);
+  let mut simulator = simulator_for_tests_with_protocol(protocol);
   start_online_transaction(&mut simulator, &mut write).await;
   let OcppFrame::Call { payload, .. } = read_ocpp_frame(&mut server_read).await
   else {
@@ -571,11 +571,60 @@ async fn disconnect_preserves_a_triggered_event_that_passed_a_queued_update() {
   assert_eq!(payload["seqNo"], 3);
   assert_eq!(simulator.queue[0].payload["seqNo"], 2);
 
+  simulator
+}
+
+#[tokio::test]
+async fn disconnect_preserves_a_triggered_event_that_passed_a_queued_update() {
+  let mut simulator = triggered_update_ahead_of_sample(OcppVersion::V2_1).await;
   simulator.handle_disconnect("Disconnected.");
   simulator.connected = true;
   simulator.boot_registration_status = BootRegistrationStatus::Accepted;
-  simulator.send_meter_value(1, energy, true).unwrap();
+  simulator
+    .send_meter_value(1, Measurand::EnergyActiveImportRegister, true)
+    .unwrap();
   assert_eq!(simulator.queue[0].payload["seqNo"], 4);
+}
+
+#[tokio::test]
+async fn replaying_a_remote_start_cannot_reuse_a_triggered_sequence() {
+  for protocol in v2_x_protocols() {
+    let (mut write, _read, _server_write, mut server_read) =
+      in_memory_ws_pair().await;
+    let mut station = triggered_update_ahead_of_sample(protocol).await;
+    let id = station.pending.as_ref().unwrap().message_id.clone();
+    station.handle_call_result(&id, &json!({})).unwrap();
+
+    // The remote start takes the unsent sample's slot before disconnect.
+    station.boot_registration_status = BootRegistrationStatus::Accepted;
+    station
+      .handle_incoming_call(
+        &mut write,
+        "remote",
+        "RequestStartTransaction",
+        json!({
+          "evseId": 1, "remoteStartId": 42,
+          "idToken": {"idToken": "remote", "type": "Central"}
+        }),
+      )
+      .await
+      .unwrap();
+    let OcppFrame::CallResult { payload, .. } =
+      read_ocpp_frame(&mut server_read).await
+    else {
+      panic!("expected a remote start response");
+    };
+    assert_eq!(payload["status"], "Accepted");
+    station.handle_disconnect("Remote start still queued.");
+    station.connected = true;
+    station.try_send_next(&mut write).await.unwrap();
+    let replay = station.pending.as_ref().unwrap();
+    assert_eq!(replay.call.payload["triggerReason"], "RemoteStart");
+    assert_eq!(replay.call.payload["seqNo"], 2);
+    station.stop_transaction(1, None, false, true).unwrap();
+    assert_eq!(station.queue[0].payload["eventType"], "Ended");
+    assert_eq!(station.queue[0].payload["seqNo"], 4);
+  }
 }
 
 async fn start_online_transaction(
@@ -587,9 +636,9 @@ async fn start_online_transaction(
     .start_transaction(1, "TOKEN".into(), false, None, true)
     .unwrap();
   simulator.try_send_next(write).await.unwrap();
-  let start = simulator.pending.as_ref().unwrap().message_id.clone();
-  simulator.handle_call_result(&start, &json!({})).unwrap();
-  simulator.queue.clear(); // Discard the automatic status notification.
+  // The start reached the wire but its credential is still unconfirmed.
+  simulator.handle_disconnect("Lost the start response.");
+  simulator.connected = true;
 }
 
 #[tokio::test]

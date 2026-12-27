@@ -1,13 +1,13 @@
 //! Dispatches OCPP 2.x actions and writes their replies.
 
 use super::super::payloads::{
-  ListVersion_V2_X_Response, RequestStartTransactionResponse, to_value,
+  IdTokenPayload, ListVersion_V2_X_Response, RequestStartTransactionResponse,
+  to_value,
 };
 use super::super::{
-  ConnectorStatus, Engine, IncomingAction_V2_X, LogLevel, OcppErrorCode,
-  ResponseStatus, Result, TransactionEventRequest, TransactionTriggerReason,
-  TriggerMessage_V2_X, TxEventType, Value, WsMessageSink, anyhow, json,
-  validate_outbound_id_token,
+  Engine, IncomingAction_V2_X, LogLevel, OcppErrorCode, ResponseStatus, Result,
+  TransactionEventRequest, TransactionTriggerReason, TriggerMessage_V2_X,
+  TxEventType, Value, WsMessageSink, anyhow, json, validate_outbound_id_token,
 };
 use super::request::{
   RequestStartTransactionRequest_V2_X, RequestStopTransactionRequest_V2_X,
@@ -332,14 +332,9 @@ impl Engine {
     Self::validate_remote_start_charging_profile(
       request.charging_profile.as_ref(),
     )?;
-    self.ensure_outbound_queue_capacity("TransactionEvent")?;
-
     let state = self.connector_ref(connector)?;
     // F01.FR.23 also applies when a transaction awaits authorization.
-    if matches!(
-      state.status,
-      ConnectorStatus::Faulted | ConnectorStatus::Unavailable
-    ) {
+    if state.status.out_of_service() {
       return Err(anyhow!("EVSE {connector} is {}.", state.status.display()));
     }
     let transaction = state
@@ -354,19 +349,48 @@ impl Engine {
     }
     let local_tx_id = transaction.local_id;
     self.ensure_transaction_can_queue_event(connector, local_tx_id)?;
+    let next_event = self.next_queued_transaction_event(connector, local_tx_id);
+    let trigger = TransactionTriggerReason::RemoteStart;
+    if let Some((index, _)) = next_event
+      && self.queue[index].is_remote_start()
+    {
+      return Err(anyhow!(
+        "EVSE {connector} already has a queued remote start."
+      ));
+    }
+    if !matches!(next_event, Some((_, TxEventType::Started))) {
+      self.ensure_outbound_queue_capacity("TransactionEvent")?;
+    }
+
     let transaction = self.transaction_mut(connector, local_tx_id)?;
     transaction.id_token.clone_from(&request.id_token);
     transaction.id_token_type.clone_from(&request.id_token_type);
     transaction.remote_start_id = Some(request.remote_start_id);
-    self.enqueue_transaction_event(&TransactionEventRequest {
-      connector,
-      local_tx_id,
-      event_type: TxEventType::Updated,
-      trigger_reason: TransactionTriggerReason::RemoteStart,
-      id_token: Some(request.id_token.clone()),
-      remote_start_id: Some(request.remote_start_id),
-      stopped_reason: None,
-    })?;
+    // F01.FR.19 and F01.FR.25 require correlation on the next event.
+    // Keep an unsent start's original readings, timestamp, and receipt.
+    if let Some((index, TxEventType::Started)) = next_event {
+      let payload = &mut self.queue[index].payload;
+      payload["triggerReason"] = trigger.as_str().into();
+      payload["transactionInfo"]["remoteStartId"] =
+        request.remote_start_id.into();
+      payload["idToken"] = to_value(&IdTokenPayload {
+        id_token: &request.id_token,
+        token_type: &request.id_token_type,
+      });
+    } else {
+      self.enqueue_transaction_event(&TransactionEventRequest {
+        connector,
+        local_tx_id,
+        event_type: TxEventType::Updated,
+        trigger_reason: trigger,
+        id_token: Some(request.id_token.clone()),
+        remote_start_id: Some(request.remote_start_id),
+        stopped_reason: None,
+      })?;
+      if let Some((index, _)) = next_event {
+        self.prioritize_remote_start_update(index, connector, local_tx_id);
+      }
+    }
     self.apply_remote_start_charging_profile(
       connector,
       request.charging_profile.as_ref(),

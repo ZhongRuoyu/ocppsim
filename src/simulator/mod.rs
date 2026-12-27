@@ -634,6 +634,7 @@ impl Engine {
       dispatch: None,
       response_origin: None,
       local_auth_list_version: 0,
+      retained_remote_starts: VecDeque::new(),
       queue: VecDeque::new(),
       pending: None,
       next_message_id: 1,
@@ -1562,10 +1563,11 @@ impl Engine {
 
   /// Unwinds queued transaction changes before interrupting their receipts.
   fn take_interrupted_calls(&mut self) -> VecDeque<QueuedCall> {
-    let mut queue = std::mem::take(&mut self.queue);
+    let calls = std::mem::take(&mut self.queue);
+    let mut queue = VecDeque::new();
     // Keep the pending call visible during rollback. A queued duplicate
     // cannot undo an earlier stop that may already have reached the CSMS.
-    for call in queue.iter().rev() {
+    for call in calls.into_iter().rev() {
       self.roll_back_stop(&call.context);
       match call.context {
         PendingContext::StartTxV1_6 {
@@ -1594,10 +1596,17 @@ impl Engine {
         } => {
           if let Ok(tx) = self.transaction_mut(connector, local_tx_id) {
             tx.seq_no = tx.highest_attempted_seq_no;
+            // The original start was attempted, but this accepted remote
+            // update was never written. Retain its token and readings.
+            if call.is_remote_start() {
+              self.retained_remote_starts.push_front(call);
+              continue;
+            }
           }
         }
         _ => {}
       }
+      queue.push_front(call);
     }
     if let Some(pending) = self.pending.take() {
       queue.push_front(pending.call);
@@ -1647,23 +1656,20 @@ impl Engine {
     &mut self,
     write: &mut impl WsMessageSink,
   ) -> Result<()> {
+    self.restore_remote_starts();
     if self.pending.is_some() {
       return Ok(());
     }
-    let Some(mut call) = self.queue.pop_front() else {
+    // Keep the entire queue visible while checking transaction dependencies.
+    let Some(index) = self
+      .queue
+      .iter()
+      .position(|call| self.queued_call_allowed(call))
+    else {
       return Ok(());
     };
-    if !self.queued_call_allowed(&call) {
-      if let Some(index) = self
-        .queue
-        .iter()
-        .position(|queued| self.queued_call_allowed(queued))
-        && let Some(allowed_call) = self.queue.remove(index)
-      {
-        self.queue.push_front(call);
-        self.queue.push_front(allowed_call);
-        return Ok(());
-      }
+    let mut call = self.queue.remove(index).expect("eligible queued call");
+    if index != 0 {
       self.queue.push_front(call);
       return Ok(());
     }
@@ -1678,6 +1684,8 @@ impl Engine {
       );
       return Ok(());
     }
+    // Fill the freed slot before accepting another CSMS command.
+    self.restore_remote_starts();
     self.enqueue_pending_security_event_notifications();
 
     let message_id = self.next_message_id();
@@ -1737,7 +1745,8 @@ impl Engine {
     ) {
       return false;
     }
-    // A triggered update may bypass registration, but never its online start.
+    // During Pending a trigger can pass ordinary reports, but the start
+    // and any accepted RemoteStart must reach the CSMS first (F01.FR.25).
     if call.triggered_by_csms
       && let PendingContext::TxEvent {
         connector,
@@ -1751,7 +1760,12 @@ impl Engine {
         .and_then(|state| state.transaction.as_ref())
       && tx.local_id == local_tx_id
       && tx.started_online
-      && tx.highest_attempted_seq_no == 0
+      && (tx.highest_attempted_seq_no == 0
+        || (self.boot_registration_status == BootRegistrationStatus::Pending
+          && tx.remote_start_id.is_some()
+          && self
+            .next_queued_transaction_event(connector, local_tx_id)
+            .is_some_and(|(index, _)| self.queue[index].is_remote_start())))
     {
       return false;
     }

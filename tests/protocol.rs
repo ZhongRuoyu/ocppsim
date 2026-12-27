@@ -1754,11 +1754,193 @@ async fn invalid_start_responses_roll_back_unsent_transaction_requests() {
 }
 
 #[tokio::test]
+async fn remote_start_correlates_the_next_unsent_start() {
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 100).await;
+    let mut hold = peer.handle.heartbeat().unwrap();
+    let heartbeat = peer.call("Heartbeat").await;
+    let mut start = peer.handle.start_transaction(1, "driver").unwrap();
+    peer.wait_queued(start.id()).await;
+    peer
+      .send(json!([2, "remote", "RequestStartTransaction", {
+        "evseId": 1, "remoteStartId": 12,
+        "idToken": {"idToken": "remote-token", "type": "ISO14443"}
+      }]))
+      .await;
+    let response = peer.response("remote").await;
+    assert_eq!(response["status"], "Accepted");
+    // Another request must not overwrite the accepted start on the wire.
+    peer
+      .send(json!([2, "another", "RequestStartTransaction", {
+        "evseId": 1, "remoteStartId": 13,
+        "idToken": {"idToken": "another-token", "type": "Central"}
+      }]))
+      .await;
+    assert_eq!(peer.response("another").await["status"], "Rejected");
+    peer.reply(&heartbeat, json!({"currentTime": NOW})).await;
+    wait_operation(&mut hold).await.unwrap();
+
+    let started = peer.call("TransactionEvent").await;
+    let event = &started[3];
+    assert_eq!(event["eventType"], "Started");
+    assert_eq!(event["triggerReason"], "RemoteStart");
+    assert_eq!(event["transactionInfo"]["remoteStartId"], 12);
+    assert_eq!(
+      event["transactionInfo"]["transactionId"],
+      response["transactionId"]
+    );
+    assert_eq!(event["idToken"]["idToken"], "remote-token");
+    assert_eq!(event["idToken"]["type"], "ISO14443");
+    peer
+      .reply(&started, accepted_start_response(protocol))
+      .await;
+    let receipt = start.wait_for(DEADLINE).await.unwrap().unwrap();
+    assert_eq!(receipt.transaction.remote_start_id, Some(12));
+    assert_eq!(receipt.message_id.as_deref(), started[1].as_str());
+    let (_, end) = peer
+      .exchange(
+        peer.handle.stop_transaction_online(1, None).unwrap(),
+        "TransactionEvent",
+        json!({}),
+      )
+      .await;
+    assert_eq!(end[3]["eventType"], "Ended");
+    assert_eq!(end[3]["seqNo"], 2);
+    let history = peer.finish().await;
+    assert_correlated(&history, start.id(), &started, true);
+  }
+}
+
+#[tokio::test]
+async fn reconnect_preserves_only_unattempted_remote_start_updates() {
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 1).await;
+    let mut start = peer.handle.start_transaction(1, "driver").unwrap();
+    let started = peer.call("TransactionEvent").await;
+    peer
+      .send(json!([2, "remote", "RequestStartTransaction", {
+        "evseId":1, "remoteStartId":12,
+        "idToken":{"idToken":"remote-token", "type":"Central"}
+      }]))
+      .await;
+    let tx = &started[3]["transactionInfo"]["transactionId"];
+    assert_eq!(peer.response("remote").await["transactionId"], *tx);
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    assert_eq!(
+      start.wait().await.unwrap_err().delivery(),
+      Delivery::Uncertain
+    );
+
+    // The remote update was queued behind the local start.
+    let mut connect = peer.handle.connect().unwrap();
+    peer.socket = Csms::accept(&peer.listener, protocol).await;
+    wait_operation(&mut connect).await.unwrap();
+    let update = peer.call("TransactionEvent").await;
+    assert_eq!(update[3]["seqNo"], 2);
+    assert_eq!(update[3]["triggerReason"], "RemoteStart");
+    assert_eq!(update[3]["transactionInfo"]["transactionId"], *tx);
+    assert_eq!(update[3]["transactionInfo"]["remoteStartId"], 12);
+    assert_eq!(update[3]["idToken"]["idToken"], "remote-token");
+
+    // Losing the response to an attempted update must not repeat it.
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    let mut connect = peer.handle.connect().unwrap();
+    peer.socket = Csms::accept(&peer.listener, protocol).await;
+    wait_operation(&mut connect).await.unwrap();
+    peer
+      .send(json!([2, "trigger", "TriggerMessage", {
+        "requestedMessage":"TransactionEvent"
+      }]))
+      .await;
+    assert_eq!(peer.response("trigger").await["status"], "Accepted");
+    let next = peer.call("TransactionEvent").await;
+    assert_eq!(next[3]["seqNo"], 3);
+    assert_eq!(next[3]["triggerReason"], "Trigger");
+    peer.reply(&next, json!({})).await;
+    peer.finish().await;
+  }
+}
+
+#[tokio::test]
+async fn pending_registration_keeps_remote_start_ahead_of_triggers() {
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 100).await;
+    let mut start = peer.handle.start_transaction(1, "driver").unwrap();
+    let started = peer.call("TransactionEvent").await;
+    peer
+      .send(json!([2, "remote", "RequestStartTransaction", {
+        "evseId":1, "remoteStartId":12,
+        "idToken":{"idToken":"remote-token", "type":"Central"}
+      }]))
+      .await;
+    assert_eq!(peer.response("remote").await["status"], "Accepted");
+    let mut boot = peer.handle.boot().unwrap();
+    peer.wait_queued(boot.id()).await;
+    peer
+      .reply(&started, accepted_start_response(protocol))
+      .await;
+    start.wait_for(DEADLINE).await.unwrap().unwrap();
+    let request = peer.call("BootNotification").await;
+    peer
+      .reply(
+        &request,
+        json!({
+          "currentTime":NOW, "interval":60, "status":"Pending"
+        }),
+      )
+      .await;
+    assert_eq!(
+      wait_operation(&mut boot)
+        .await
+        .unwrap_err()
+        .rejection_status(),
+      Some(RejectionStatus::Pending)
+    );
+
+    // Unrelated triggers can still pass the blocked transaction.
+    for action in ["TransactionEvent", "Heartbeat"] {
+      peer
+        .send(json!([2, action, "TriggerMessage", {
+          "requestedMessage":action
+        }]))
+        .await;
+      assert_eq!(peer.response(action).await["status"], "Accepted");
+    }
+    let heartbeat = peer.call("Heartbeat").await;
+    peer.reply_background(&heartbeat).await;
+    peer
+      .send(json!([2, "retry", "TriggerMessage", {
+        "requestedMessage":"BootNotification"
+      }]))
+      .await;
+    assert_eq!(peer.response("retry").await["status"], "Accepted");
+    let retry = peer.call("BootNotification").await;
+    peer.reply(&retry, boot_response()).await;
+
+    let remote = peer.call("TransactionEvent").await;
+    assert_eq!(remote[3]["seqNo"], 2);
+    assert_eq!(remote[3]["triggerReason"], "RemoteStart");
+    assert_eq!(remote[3]["transactionInfo"]["remoteStartId"], 12);
+    peer.reply(&remote, accepted_start_response(protocol)).await;
+    let trigger = peer.call("TransactionEvent").await;
+    assert_eq!(trigger[3]["seqNo"], 3);
+    assert_eq!(trigger[3]["triggerReason"], "Trigger");
+    peer.reply(&trigger, json!({})).await;
+    peer.finish().await;
+  }
+}
+
+#[tokio::test]
 async fn remote_start_updates_also_require_token_info() {
   for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
     let mut peer = Csms::connect(protocol, 100).await;
     let mut start = peer.handle.start_transaction(1, "driver").unwrap();
     let started = peer.call("TransactionEvent").await;
+    let meter = peer
+      .handle
+      .send_meter(1, Measurand::EnergyActiveImportRegister)
+      .unwrap();
+    peer.wait_queued(meter.id()).await;
     // A remote start during authorization supplies a token in an update.
     peer
       .send(json!([2, "remote", "RequestStartTransaction", {
@@ -1773,6 +1955,9 @@ async fn remote_start_updates_also_require_token_info() {
     start.wait_for(DEADLINE).await.unwrap().unwrap();
     let update = peer.call("TransactionEvent").await;
     assert_eq!(update[3]["eventType"], "Updated");
+    assert_eq!(update[3]["seqNo"], 2);
+    assert_eq!(update[3]["triggerReason"], "RemoteStart");
+    assert_eq!(update[3]["transactionInfo"]["remoteStartId"], 12);
     assert_eq!(update[3]["idToken"]["idToken"], "remote-token");
     peer.reply(&update, json!({})).await;
     peer
@@ -1781,7 +1966,12 @@ async fn remote_start_updates_also_require_token_info() {
           if message_id == update[1].as_str().unwrap())
       })
       .await;
-    peer.simulator.shutdown().await.unwrap();
+    let (id, sample) =
+      peer.exchange(meter, "TransactionEvent", json!({})).await;
+    assert_eq!(sample[3]["triggerReason"], "MeterValuePeriodic");
+    assert_eq!(sample[3]["seqNo"], 3);
+    let history = peer.finish().await;
+    assert_correlated(&history, id, &sample, false);
   }
 }
 

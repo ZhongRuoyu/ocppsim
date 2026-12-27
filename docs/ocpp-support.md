@@ -507,6 +507,16 @@ with the existing `transactionId` only while a transaction started online
 is awaiting authorization.
 The station rejects the request if the EVSE is faulted or unavailable,
 or if the transaction is already authorized.
+If the local `Started` event is still queued, it carries the remote token,
+`remoteStartId`, and `RemoteStart` trigger without consuming another queue slot.
+If the start has already been sent, the station queues an `Updated` event
+with those details ahead of other updates for that transaction.
+The station retains an unsent update across reconnects while its transaction
+remains active.
+Once a write begins, the station cannot safely assume the update was lost.
+The station rejects a second remote start while the first is still queued.
+While registration is pending, a triggered transaction event waits behind
+that session's start and any queued remote start update.
 When a remote start omits a connector or EVSE, the first startable connector is
 chosen.
 

@@ -630,6 +630,14 @@ pub(in crate::simulator) struct QueuedCall {
   pub(in crate::simulator) triggered_by_csms: bool,
 }
 
+impl QueuedCall {
+  /// Identifies the event carrying a pending remote start's correlation ID.
+  pub(in crate::simulator) fn is_remote_start(&self) -> bool {
+    self.payload["triggerReason"]
+      == TransactionTriggerReason::RemoteStart.as_str()
+  }
+}
+
 /// The single transmitted CALL awaiting a reply.
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct PendingCall {
@@ -1027,6 +1035,8 @@ pub(in crate::simulator) struct Engine {
   pub(in crate::simulator) security: SecurityState,
   /// Version reported for the simulated local authorization list.
   pub(in crate::simulator) local_auth_list_version: i64,
+  /// Unsent remote start updates retained across a lost connection.
+  pub(in crate::simulator) retained_remote_starts: VecDeque<QueuedCall>,
   /// Outbound calls waiting for their turn on the wire.
   pub(in crate::simulator) queue: VecDeque<QueuedCall>,
   /// Single outstanding call awaiting a response or timeout.
