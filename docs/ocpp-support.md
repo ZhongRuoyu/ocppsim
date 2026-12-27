@@ -477,6 +477,8 @@ boot to finish first.
 Trigger-message boot requests bypass the interval as allowed by OCPP.
 They receive `Rejected` if a boot is already outstanding or cannot be queued.
 OCPP 2.x also rejects boot triggers while registration is accepted.
+An OCPP 2.x boot requested by the CSMS carries the reason `Triggered`.
+The reason does not affect the station identity check on reconnect.
 A full queue still admits one boot retry when registration blocks traffic.
 For OCPP 1.6, inbound CSMS calls are ignored without an OCPP response while
 boot registration is `Rejected` or `Failed`.

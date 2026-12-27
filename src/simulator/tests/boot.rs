@@ -101,6 +101,9 @@ async fn nonaccepted_boot_respects_response_interval() {
         simulator.check_boot_retry();
         assert_eq!(simulator.queue.len(), 1);
         assert_eq!(simulator.queue[0].action, "BootNotification");
+        if protocol != OcppVersion::V1_6 {
+          assert_eq!(simulator.queue[0].payload["reason"], "PowerUp");
+        }
       }
     }
   }
@@ -133,11 +136,17 @@ fn zero_boot_interval_uses_backoff_and_trigger_bypasses_it() {
       .expect("CSMS can request a boot before the interval expires");
     assert_eq!(simulator.queue.len(), 1);
     assert_eq!(simulator.queue[0].action, "BootNotification");
+    assert_eq!(simulator.queue[0].payload["reason"], "Triggered");
     assert!(simulator.boot_retry_after.is_none());
     assert_eq!(
       simulator.boot_registration_status,
       BootRegistrationStatus::AwaitingResponse
     );
+    // Only a change to station identity should force another registration.
+    simulator.boot_registration_status = BootRegistrationStatus::Accepted;
+    assert!(!simulator.should_enqueue_boot_on_connect().unwrap());
+    simulator.config.firmware.push('1');
+    assert!(simulator.should_enqueue_boot_on_connect().unwrap());
   }
 }
 
@@ -240,6 +249,7 @@ async fn registered_station_rejects_boot_triggers_only_in_v2_x() {
     if protocol == OcppVersion::V1_6 {
       assert_eq!(response["status"], "Accepted");
       assert_eq!(station.queue[0].action, "BootNotification");
+      assert!(station.queue[0].payload.get("reason").is_none());
     } else {
       assert_eq!(response["status"], "Rejected");
       assert!(station.queue.is_empty());

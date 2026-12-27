@@ -1013,7 +1013,7 @@ impl ConnectorStatus {
 
 wire_enum! {
   /// Reason for sending an OCPP 2.x `BootNotification`.
-  /// The simulator currently sends `PowerUp` for every registration attempt.
+  /// The simulator uses `Triggered` for CSMS requests and `PowerUp` otherwise.
   pub enum BootReason {
     /// An application error caused the station to restart.
     ApplicationReset => "ApplicationReset",

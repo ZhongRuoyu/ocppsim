@@ -1,21 +1,28 @@
 //! Schedules notifications and transaction events requested by the CSMS.
 
 use super::super::{
-  CertificateType, Engine, ExtendedTriggerMessage_V1_6, ResponseStatus, Result,
-  TransactionEventRequest, TransactionTriggerReason, TriggerMessage_V1_6,
-  TriggerMessage_V2_X, TxEventType,
+  BootReason, CertificateType, Engine, ExtendedTriggerMessage_V1_6,
+  OcppVersion, ResponseStatus, Result, TransactionEventRequest,
+  TransactionTriggerReason, TriggerMessage_V1_6, TriggerMessage_V2_X,
+  TxEventType,
 };
 
 impl Engine {
   /// Bypasses the retry delay while keeping registration tied to one boot.
   fn trigger_boot_notification(&mut self) -> Result<ResponseStatus> {
-    let first_triggered = self.queue.len();
     if self.boot_request_pending_or_queued()
       || !self.queue_boot_with_registration_state()?
     {
       return Ok(ResponseStatus::Rejected);
     }
-    Ok(self.finish_trigger(first_triggered))
+    let boot = self.queue.back_mut().expect("boot was just queued");
+    boot.triggered_by_csms = true;
+    if self.config.protocol != OcppVersion::V1_6 {
+      // Change only the wire payload. The reason is not part of the station
+      // identity compared on reconnect.
+      boot.payload["reason"] = BootReason::Triggered.as_str().into();
+    }
+    Ok(ResponseStatus::Accepted)
   }
 
   /// Handles OCPP 1.6 `TriggerMessage.req` by enqueueing requested messages.

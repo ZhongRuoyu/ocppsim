@@ -168,7 +168,7 @@ pub(super) struct BootNotificationV1_6Request<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct BootNotification_V2_X_Request<'a> {
-  /// Trigger for registration, currently `PowerUp`.
+  /// Reason for the registration attempt.
   pub reason: &'a str,
   /// Station attributes submitted for registration.
   pub charging_station: ChargingStationInfo<'a>,
