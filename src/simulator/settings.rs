@@ -280,6 +280,8 @@ impl SimulatorSettingsBuilder {
   /// Limits queued outbound OCPP requests. The single request awaiting a
   /// reply is counted separately. Zero disables this queue limit.
   /// A registration awaiting a retry has one extra slot for that boot request.
+  /// OCPP 1.6 remote authorization holds a slot for the following start.
+  /// Automatic status reports can wait for space, one per connector.
   pub fn outbound_queue_limit(mut self, limit: usize) -> Self {
     self.outbound_queue_limit = Some(limit);
     self

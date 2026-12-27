@@ -710,6 +710,95 @@ async fn pending_security_events_enqueue_when_queue_space_opens() {
   );
 }
 
+#[tokio::test(start_paused = true)]
+async fn security_reports_drain_when_authorization_releases_its_slot() {
+  for outcome in ["blocked", "error", "timeout"] {
+    let (mut write, _rx, _tx, mut read) = in_memory_ws_pair().await;
+    let mut station = simulator_for_tests();
+    station.connected = true;
+    station.config.outbound_queue_limit = 1;
+    station
+      .enqueue_remote_start_authorize_v1_6(1, "driver".into(), None)
+      .unwrap();
+    station.try_send_next(&mut write).await.unwrap();
+    let _ = read_ocpp_frame(&mut read).await;
+    station
+      .record_security_event(SecurityEventType::InvalidFirmwareSignature, None);
+    assert!(station.queue.is_empty());
+
+    match outcome {
+      "timeout" => {
+        tokio::time::advance(station.config.request_timeout).await;
+        station.check_pending_timeout();
+      }
+      "error" => station.handle_call_error("m1", "GenericError", "").unwrap(),
+      _ => station
+        .handle_call_result("m1", &json!({"idTagInfo":{"status":"Blocked"}}))
+        .unwrap(),
+    }
+    assert_eq!(station.first_startable_connector(), Some(1));
+    station.try_send_next(&mut write).await.unwrap();
+    let OcppFrame::Call {
+      action, message_id, ..
+    } = read_ocpp_frame(&mut read).await
+    else {
+      panic!("expected notification")
+    };
+    assert_eq!(action, "SecurityEventNotification");
+
+    // A protocol failure should wait for replay rather than spin.
+    station
+      .handle_call_error(&message_id, "GenericError", "")
+      .unwrap();
+    station.try_send_next(&mut write).await.unwrap();
+    assert!(station.queue.is_empty());
+    assert!(station.pending.is_none());
+    station.handle_disconnect("reconnect");
+    station.connected = true;
+    station.enqueue_pending_security_event_notifications();
+    assert_eq!(station.queue.len(), 1);
+  }
+}
+
+#[tokio::test]
+async fn failed_security_reports_cannot_retry_each_other() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let (mut write, _rx, _tx, _read) = in_memory_ws_pair().await;
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    station.connected = true;
+    station.config.outbound_queue_limit = 1;
+    for kind in [
+      SecurityEventType::InvalidFirmwareSignature,
+      SecurityEventType::SettingSystemTime,
+    ] {
+      station.record_security_event(kind, None);
+    }
+    for id in ["m1", "m2"] {
+      station.try_send_next(&mut write).await.unwrap();
+      assert_eq!(station.pending.as_ref().unwrap().message_id, id);
+      station.handle_call_error(id, "GenericError", "").unwrap();
+    }
+    station.try_send_next(&mut write).await.unwrap();
+    assert!(station.queue.is_empty());
+    assert!(station.pending.is_none());
+    // Independent traffic can still initiate replay.
+    station.enqueue_heartbeat();
+    station.try_send_next(&mut write).await.unwrap();
+    assert_eq!(station.queue[0].action, "SecurityEventNotification");
+    station.handle_call_result("m3", &json!({})).unwrap();
+    for id in ["m4", "m5"] {
+      station.try_send_next(&mut write).await.unwrap();
+      assert_eq!(
+        station.pending.as_ref().unwrap().call.action,
+        "SecurityEventNotification"
+      );
+      station.handle_call_result(id, &json!({})).unwrap();
+    }
+    assert!(station.queue.is_empty());
+    assert!(station.pending.is_none());
+  }
+}
+
 #[tokio::test]
 async fn boot_retry_is_prioritized_when_registration_is_not_accepted() {
   let (mut write, _read, _server_write, mut server_read) =

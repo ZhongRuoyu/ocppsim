@@ -441,7 +441,7 @@ impl Engine {
 
     let mut dropped_unsent = 0;
     while self.security.events.len() > limit {
-      let Some(index) = self
+      let index = self
         .security
         .events
         .iter()
@@ -453,14 +453,8 @@ impl Engine {
             event.notification_state == SecurityEventNotificationState::Queued
           })
         })
-        .or_else(|| {
-          self.security.events.iter().position(|event| {
-            event.notification_state == SecurityEventNotificationState::Pending
-          })
-        })
-      else {
-        break;
-      };
+        // Only unsent or failed events remain. Evict the oldest.
+        .unwrap_or(0);
 
       let event = self.security.events.remove(index);
       if event.notification_state != SecurityEventNotificationState::Sent {
@@ -486,16 +480,35 @@ impl Engine {
     if !self.connected || !self.post_boot_ocpp_requests_allowed() {
       return;
     }
+    self.security.notifications_deferred = false;
+    // Two rejected incidents must not keep causing each other's replay.
+    // A different outgoing request gives every failed incident one retry.
+    let retry = self.pending.as_ref().is_some_and(|pending| {
+      !matches!(
+        pending.call.context,
+        PendingContext::SecurityEventNotification { .. }
+      )
+    });
     let event_ids = self
       .security
       .events
-      .iter()
-      .filter(|event| {
-        event.notification_state == SecurityEventNotificationState::Pending
+      .iter_mut()
+      .filter_map(|event| {
+        if retry
+          && event.notification_state
+            == SecurityEventNotificationState::AwaitingRetry
+        {
+          event.notification_state = SecurityEventNotificationState::Pending;
+        }
+        (event.notification_state == SecurityEventNotificationState::Pending)
+          .then_some(event.id)
       })
-      .map(|event| event.id)
       .collect::<Vec<_>>();
     for event_id in event_ids {
+      if !self.has_outbound_queue_capacity(1) {
+        self.security.notifications_deferred = true;
+        break;
+      }
       self.enqueue_security_event_notification(event_id);
     }
   }
@@ -505,7 +518,7 @@ impl Engine {
     &mut self,
   ) {
     for event in &mut self.security.events {
-      if event.notification_state == SecurityEventNotificationState::Queued {
+      if event.notification_state != SecurityEventNotificationState::Sent {
         event.notification_state = SecurityEventNotificationState::Pending;
       }
     }
@@ -526,7 +539,7 @@ impl Engine {
     }
   }
 
-  /// Returns an unacknowledged event to the pending set.
+  /// Defers a failed notification until independent traffic or reconnect.
   pub(in crate::simulator) fn retry_security_event_notification(
     &mut self,
     event_id: u64,
@@ -538,7 +551,7 @@ impl Engine {
       .find(|event| event.id == event_id)
       && event.notification_state != SecurityEventNotificationState::Sent
     {
-      event.notification_state = SecurityEventNotificationState::Pending;
+      event.notification_state = SecurityEventNotificationState::AwaitingRetry;
     }
   }
 

@@ -434,6 +434,12 @@ When the limit is reached, later ordinary messages are dropped with a warning
 until the CSMS responds and queue space becomes available.
 An OCPP 1.6 remote start retains its queue slot while waiting for
 `Authorize` so an accepted response can queue `StartTransaction`.
+Automatic status reports and terminal `connector-status` changes use the
+next available slots.
+The Rust API rejects a submitted status change before updating local state
+if its report cannot be queued.
+While the queue is full, the simulator retains the latest unsent status per
+connector, including the OCPP 1.6 charge point.
 One extra slot allows a boot retry to unblock calls waiting for registration.
 Set the value to `0` to disable this cap for deliberate stress tests.
 

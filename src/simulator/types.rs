@@ -781,6 +781,8 @@ pub(in crate::simulator) struct SecurityState {
   pub(in crate::simulator) certificates: Vec<InstalledCertificate>,
   /// Retained events in recording order.
   pub(in crate::simulator) events: Vec<SecurityEvent>,
+  /// Whether a notification had to wait for outbound queue capacity.
+  pub(in crate::simulator) notifications_deferred: bool,
   /// Local identifier to assign to the next security event.
   pub(in crate::simulator) next_event_id: u64,
   /// Next OCPP 2.1 certificate signing correlation ID.
@@ -812,6 +814,7 @@ impl SecurityState {
       ),
       certificates: Vec::new(),
       events: Vec::new(),
+      notifications_deferred: false,
       next_event_id: 1,
       next_signing_request_id: 1,
       pending_signing_request_ids: Vec::new(),
@@ -885,6 +888,8 @@ pub(in crate::simulator) enum SecurityEventNotificationState {
   Pending,
   /// Queued or in flight and awaiting a response.
   Queued,
+  /// A previous attempt failed. Wait for unrelated traffic or reconnect.
+  AwaitingRetry,
   /// Acknowledged by a successful call result.
   Sent,
 }
@@ -1039,6 +1044,9 @@ pub(in crate::simulator) struct Engine {
   pub(in crate::simulator) retained_remote_starts: VecDeque<QueuedCall>,
   /// Outbound calls waiting for their turn on the wire.
   pub(in crate::simulator) queue: VecDeque<QueuedCall>,
+  /// Latest automatic report per connector waiting for queue space.
+  pub(in crate::simulator) deferred_statuses:
+    BTreeMap<u16, (ConnectorStatus, Option<OperationId>)>,
   /// Single outstanding call awaiting a response or timeout.
   pub(in crate::simulator) pending: Option<PendingCall>,
   /// Counter used to assign outgoing CALL identifiers.

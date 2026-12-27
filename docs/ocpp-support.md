@@ -91,6 +91,10 @@ Security events are recorded in local simulator state and queued for OCPP
 CALLRESULT.
 Events recorded while disconnected, or queued immediately before a security
 reconnect, are replayed after the next successful connection.
+Events blocked by queue capacity resume when a slot opens, even if a remote
+authorization releases its slot without starting a transaction.
+A failed notification waits for another kind of outgoing request or a
+reconnect before retrying, so failed notifications cannot retry each other.
 Events may also appear in a later simulated security-log export.
 Retention is capped by `security-event-limit`; sent events are discarded before
 unsent events when the cap is reached.

@@ -636,6 +636,7 @@ impl Engine {
       local_auth_list_version: 0,
       retained_remote_starts: VecDeque::new(),
       queue: VecDeque::new(),
+      deferred_statuses: BTreeMap::new(),
       pending: None,
       next_message_id: 1,
       next_tx_id: 1,
@@ -1519,6 +1520,7 @@ impl Engine {
     self.connected = true;
     self.pending = None;
     self.queue.clear();
+    self.deferred_statuses.clear();
     self.incoming_message_ids.clear();
     self.log(
       LogLevel::Info,
@@ -1563,6 +1565,7 @@ impl Engine {
 
   /// Unwinds queued transaction changes before interrupting their receipts.
   fn take_interrupted_calls(&mut self) -> VecDeque<QueuedCall> {
+    self.deferred_statuses.clear();
     let calls = std::mem::take(&mut self.queue);
     let mut queue = VecDeque::new();
     // Keep the pending call visible during rollback. A queued duplicate
@@ -1657,6 +1660,15 @@ impl Engine {
     write: &mut impl WsMessageSink,
   ) -> Result<()> {
     self.restore_remote_starts();
+    self.enqueue_deferred_status_notifications();
+    // Authorization failure or cancellation can free space without a
+    // write. Only wake capacity waiters here: a failed notification
+    // must not immediately retry itself on every idle loop iteration.
+    if self.security.notifications_deferred
+      && self.has_outbound_queue_capacity(1)
+    {
+      self.enqueue_pending_security_event_notifications();
+    }
     if self.pending.is_some() {
       return Ok(());
     }
@@ -1721,6 +1733,7 @@ impl Engine {
       sent_at: Instant::now(),
       call,
     });
+    self.enqueue_deferred_status_notifications();
     self.enqueue_pending_security_event_notifications();
     self.emit_runtime_state();
     let pending = self.pending.as_ref().expect("recorded the sent call");
@@ -1792,11 +1805,9 @@ impl Engine {
         "Timed out waiting for response to {action} (messageId={message_id})."
       ),
     );
-    let _ = self.with_response_origin(
-      pending.call.operation_id,
-      &pending.call.context,
-      Self::handle_pending_failure_context,
-    );
+    let _ = self.with_response_origin(pending.call.operation_id, |engine| {
+      engine.handle_pending_failure_context(&pending.call.context)
+    });
     self.emit_runtime_state();
     if let Some(operation) = pending.call.operation {
       operation

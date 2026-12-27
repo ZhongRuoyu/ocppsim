@@ -64,7 +64,7 @@ impl Csms {
   }
 
   /// Accepts registration and stops heartbeats.
-  /// Drains up to two initial status reports for OCPP 1.6 or one for 2.x.
+  /// Drains two initial status reports for OCPP 1.6 or one for 2.x.
   /// Reports for additional connectors may remain pending.
   async fn connect_on(
     listener: TcpListener,
@@ -81,11 +81,6 @@ impl Csms {
     let mut stop = peer.handle.stop_heartbeat().unwrap();
     wait_operation(&mut stop).await.unwrap();
     let reports = if protocol == OcppVersion::V1_6 { 2 } else { 1 };
-    let reports = if queue_limit == 0 {
-      reports
-    } else {
-      reports.min(queue_limit)
-    };
     for _ in 0..reports {
       let status = peer.call("StatusNotification").await;
       peer.reply(&status, json!({})).await;
@@ -1409,6 +1404,29 @@ async fn an_interrupted_boot_clears_registration_until_the_next_attempt() {
   );
   peer.simulator.shutdown().await.unwrap();
   assert_eq!(peer.handle.observations().snapshot().registration, None);
+}
+
+#[tokio::test]
+async fn delayed_boot_statuses_keep_the_boot_operation_id() {
+  let mut peer = Csms::connect(OcppVersion::V1_6, 1).await;
+  let boot = peer.handle.boot().unwrap();
+  let (origin, _) = peer
+    .exchange(boot, "BootNotification", boot_response())
+    .await;
+  for connector in [0, 1] {
+    let report = peer.call("StatusNotification").await;
+    assert_eq!(report[3]["connectorId"], connector);
+    peer
+      .event(|event| {
+        matches!(&event.kind, EventKind::Protocol(message)
+        if message.direction == Direction::Outgoing
+          && message.message_id.as_deref() == report[1].as_str()
+          && message.operation_id == Some(origin))
+      })
+      .await;
+    peer.reply_background(&report).await;
+  }
+  peer.finish().await;
 }
 
 #[tokio::test]

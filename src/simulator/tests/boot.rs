@@ -705,3 +705,98 @@ fn a_full_blocked_queue_admits_one_boot_retry() {
   assert_eq!(station.queue.len(), 2);
   assert_eq!(station.queue[1].action, "BootNotification");
 }
+
+#[tokio::test]
+async fn a_full_boot_retry_reports_every_connector_as_space_opens() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    let (mut write, _read, _server_write, mut peer) = in_memory_ws_pair().await;
+    station.connected = true;
+    station.config.outbound_queue_limit = 1;
+    station.boot_registration_status = BootRegistrationStatus::Pending;
+    station.enqueue_heartbeat();
+    station.check_boot_retry();
+    station.try_send_next(&mut write).await.unwrap();
+    station.try_send_next(&mut write).await.unwrap();
+    let OcppFrame::Call {
+      action, message_id, ..
+    } = read_ocpp_frame(&mut peer).await
+    else {
+      panic!("expected boot retry");
+    };
+    assert_eq!(action, "BootNotification");
+    station
+      .handle_call_result(
+        &message_id,
+        &json!({
+          "status": "Accepted", "interval": 3600, "currentTime": now_timestamp()
+        }),
+      )
+      .unwrap();
+
+    let first = u16::from(protocol != OcppVersion::V1_6);
+    let id = if first == 0 { "connectorId" } else { "evseId" };
+    for expected in std::iter::once(None).chain((first..=2).map(Some)) {
+      assert_eq!(station.queue.len(), 1);
+      station.try_send_next(&mut write).await.unwrap();
+      let OcppFrame::Call {
+        action,
+        message_id,
+        payload,
+      } = read_ocpp_frame(&mut peer).await
+      else {
+        panic!("expected a queued request");
+      };
+      let reply = if let Some(connector) = expected {
+        assert_eq!(action, "StatusNotification");
+        assert_eq!(payload[id], connector);
+        json!({})
+      } else {
+        assert_eq!(action, "Heartbeat");
+        json!({"currentTime": now_timestamp()})
+      };
+      station.handle_call_result(&message_id, &reply).unwrap();
+    }
+    assert!(station.queue.is_empty());
+    assert!(station.deferred_statuses.is_empty());
+  }
+}
+
+#[test]
+fn automatic_status_reports_coalesce_only_while_out_of_space() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    station.config.outbound_queue_limit = 1;
+    let (id, status) = if protocol == OcppVersion::V1_6 {
+      ("connectorId", "status")
+    } else {
+      ("evseId", "connectorStatus")
+    };
+    for target in ["Inoperative", "Operative"] {
+      let result = if protocol == OcppVersion::V1_6 {
+        station
+          .change_availability_v1_6(&json!({"connectorId": 0, "type": target}))
+      } else {
+        station.change_availability_v2_x(&json!({"operationalStatus": target}))
+      };
+      assert_eq!(result.unwrap(), ResponseStatus::Accepted);
+      assert_eq!(station.queue.len(), 1);
+    }
+    for (connector, expected) in
+      [(1, "Unavailable"), (1, "Available"), (2, "Available")]
+    {
+      station.enqueue_deferred_status_notifications();
+      assert_eq!(station.queue.len(), 1);
+      let report = station.queue.pop_front().unwrap();
+      assert_eq!(report.payload[id], connector);
+      assert_eq!(report.payload[status], expected);
+      assert!(!report.triggered_by_csms);
+    }
+    assert!(station.deferred_statuses.is_empty());
+
+    station.enqueue_boot_status_notifications().unwrap();
+    assert!(!station.deferred_statuses.is_empty());
+    station.handle_disconnect("test disconnect");
+    assert!(station.deferred_statuses.is_empty());
+  }
+}

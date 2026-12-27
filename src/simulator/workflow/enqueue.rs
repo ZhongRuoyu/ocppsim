@@ -50,8 +50,8 @@ impl Engine {
       self.log(
         LogLevel::Warn,
         format!(
-          "Outbound OCPP queue reached limit {limit}; later messages will be \
-          dropped until the CSMS responds."
+          "Outbound OCPP queue reached limit {limit}; later messages may be \
+          deferred or dropped until the CSMS responds."
         ),
       );
     }
@@ -103,7 +103,10 @@ impl Engine {
   }
 
   /// Checks whether a batch fits without using the reserved boot retry slot.
-  pub(super) fn has_outbound_queue_capacity(&self, count: usize) -> bool {
+  pub(in crate::simulator) fn has_outbound_queue_capacity(
+    &self,
+    count: usize,
+  ) -> bool {
     let limit = self.config.outbound_queue_limit;
     // Keep the slot freed by a remote Authorize for its StartTransaction.
     // Taking the pending call releases it before processing the response.
@@ -340,12 +343,33 @@ impl Engine {
     Ok(())
   }
 
+  /// Fills newly available slots without inheriting another call's origin.
+  pub(in crate::simulator) fn enqueue_deferred_status_notifications(&mut self) {
+    while self.has_outbound_queue_capacity(1)
+      && let Some((connector, (status, origin))) =
+        self.deferred_statuses.pop_first()
+    {
+      self.with_response_origin(origin, |engine| {
+        engine.enqueue_status_notification_with_status(connector, status);
+      });
+    }
+  }
+
   /// Queues the supplied state in the active protocol's status format.
   fn enqueue_status_notification_with_status(
     &mut self,
     connector: u16,
     status: ConnectorStatus,
   ) {
+    // Local operations and CSMS triggers check capacity before acting.
+    // Boot and other automatic reports can span multiple queue drains.
+    if self.dispatch.is_none() && !self.has_outbound_queue_capacity(1) {
+      self
+        .deferred_statuses
+        .insert(connector, (status, self.operation_origin()));
+      return;
+    }
+    self.deferred_statuses.remove(&connector);
     let payload = match self.config.protocol {
       OcppVersion::V1_6 => {
         Self::status_notification_v1_6_payload(connector, status)

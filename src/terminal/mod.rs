@@ -635,37 +635,28 @@ mod tests {
   #[tokio::test]
   async fn terminal_updates_local_status_with_a_full_queue() {
     timeout(Duration::from_secs(3), async {
-      let (simulator, mut app, _peer, mut diagnostics, _) =
+      let (simulator, mut app, mut peer, mut diagnostics, status) =
         registered_terminal(1).await;
       let cli_args = test_cli_args();
       let handle = simulator.handle();
-      // The peer still owes the boot status reply. Fill the only queue slot,
-      // then request a local change whose resulting report will be dropped.
-      for input in ["heartbeat", "connector-status 1 Faulted", "status"] {
+      // Connector zero is in flight and connector one fills the only slot.
+      for input in ["connector-status 1 Faulted", "status"] {
         assert!(!dispatch(input, &cli_args, handle, &mut app));
       }
-      let mut changed = false;
-      let mut dropped = false;
       while let Some(event) = diagnostics.recv().await {
-        match event {
-          Diagnostic::Log { message, .. } => {
-            if message == "Connector 1 status set to Faulted" {
-              changed = true;
-            } else if changed && message.contains("dropping StatusNotification")
-            {
-              dropped = true;
-            }
+        if let Diagnostic::Snapshot(snapshot) = event
+          && snapshot.connectors[&1].status == ConnectorStatus::Faulted
+        {
+          assert_eq!(snapshot.queue_depth, 1);
+          reply(&mut peer, &status, serde_json::json!({})).await;
+          for expected in ["Available", "Faulted"] {
+            let report = receive_call(&mut peer, "StatusNotification").await;
+            assert_eq!(report[3]["connectorId"], 1);
+            assert_eq!(report[3]["status"], expected);
+            reply(&mut peer, &report, serde_json::json!({})).await;
           }
-          Diagnostic::Snapshot(snapshot) if dropped => {
-            assert_eq!(snapshot.queue_depth, 1);
-            assert_eq!(
-              snapshot.connectors[&1].status,
-              ConnectorStatus::Faulted
-            );
-            simulator.shutdown().await.unwrap();
-            return;
-          }
-          _ => {}
+          simulator.shutdown().await.unwrap();
+          return;
         }
       }
       panic!("Expected the diagnostic snapshot for the status command");

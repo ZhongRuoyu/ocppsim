@@ -134,12 +134,11 @@ impl Engine {
   pub(in crate::simulator) fn with_response_origin<T>(
     &mut self,
     operation_id: Option<OperationId>,
-    context: &PendingContext,
-    f: impl FnOnce(&mut Self, &PendingContext) -> T,
+    f: impl FnOnce(&mut Self) -> T,
   ) -> T {
     let previous = self.response_origin;
     self.response_origin = operation_id;
-    let result = f(self, context);
+    let result = f(self);
     self.response_origin = previous;
     result
   }

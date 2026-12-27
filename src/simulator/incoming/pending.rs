@@ -37,11 +37,9 @@ impl Engine {
       operation.mark_responded();
       self.operation_response_status(&call, payload)
     });
-    let result = self.with_response_origin(
-      call.operation_id,
-      &call.context,
-      |engine, context| engine.apply_call_result_context(context, payload),
-    );
+    let result = self.with_response_origin(call.operation_id, |engine| {
+      engine.apply_call_result_context(&call.context, payload)
+    });
     if result.is_ok() {
       self.emit_runtime_state();
     } else {
@@ -100,11 +98,9 @@ impl Engine {
     }
 
     let pending = self.pending.take().expect("pending exists");
-    let _ = self.with_response_origin(
-      pending.call.operation_id,
-      &pending.call.context,
-      Self::handle_pending_failure_context,
-    );
+    let _ = self.with_response_origin(pending.call.operation_id, |engine| {
+      engine.handle_pending_failure_context(&pending.call.context)
+    });
     self.emit_runtime_state();
     if let Some(operation) = pending.call.operation {
       operation.mark_responded();
@@ -146,11 +142,10 @@ impl Engine {
       format!("{} failed: {} {}", pending.call.action, code, description),
     );
 
-    let result = self.with_response_origin(
-      pending.call.operation_id,
-      &pending.call.context,
-      Self::handle_pending_failure_context,
-    );
+    let result = self
+      .with_response_origin(pending.call.operation_id, |engine| {
+        engine.handle_pending_failure_context(&pending.call.context)
+      });
     if result.is_ok() {
       self.emit_runtime_state();
     } else {
