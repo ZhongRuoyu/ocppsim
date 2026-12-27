@@ -6,6 +6,7 @@ use super::super::payloads::{
   GetVariables_V2_X_Response, SetVariables_V2_X_Response, VariableResult_V2_X,
   to_value,
 };
+use super::super::support::payload_integer;
 use super::super::{
   ChargingRateUnit, ConfigurationOrigin, Engine, LogLevel, ResponseStatus,
   Result, Value, VariableAttributeType, anyhow, normalize_identifier,
@@ -47,7 +48,7 @@ impl Engine {
   ) -> Result<Value> {
     let request_id = payload
       .get("requestId")
-      .and_then(Value::as_i64)
+      .and_then(payload_integer)
       .ok_or_else(|| anyhow!("requestId is required."))?;
     let location = payload
       .get("log")
@@ -236,14 +237,14 @@ impl Engine {
 
     Ok(self.clear_charging_profiles_matching(targets, |profile| {
       profile_id.is_none_or(|value| {
-        profile.get("id").and_then(Value::as_i64) == Some(value)
+        profile.get("id").and_then(payload_integer) == Some(value)
       }) && purpose.is_none_or(|value| {
         profile
           .get("chargingProfilePurpose")
           .and_then(Value::as_str)
           == Some(value)
       }) && stack_level.is_none_or(|value| {
-        profile.get("stackLevel").and_then(Value::as_i64) == Some(value)
+        profile.get("stackLevel").and_then(payload_integer) == Some(value)
       })
     }))
   }

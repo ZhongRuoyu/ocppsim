@@ -84,8 +84,7 @@ jobs:
           cargo test --locked --all-targets --no-default-features \
             --features tls-aws-lc-rs
           cargo test --locked --all-targets --no-default-features \
-            --features terminal \
-            --features serde_json/arbitrary_precision
+            --features terminal
       - name: Run doc tests
         run: cargo test --locked --all-features --doc
       - name: Build and check docs

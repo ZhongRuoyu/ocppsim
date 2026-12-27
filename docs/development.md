@@ -132,7 +132,7 @@ cargo test --locked --all-targets --no-default-features
 cargo test --locked --all-targets --no-default-features \
   --features tls-aws-lc-rs
 cargo test --locked --all-targets --no-default-features \
-  --features terminal --features serde_json/arbitrary_precision
+  --features terminal
 cargo test --locked --all-features --doc
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
 docker build .
@@ -143,9 +143,6 @@ the AWS-LC fallback.
 The TLS tests check that the simulator respects the host's installed provider,
 leaves the process default unchanged, and reports a missing provider when
 neither the host nor the simulator supplies one.
-The terminal run without AWS-LC also enables `serde_json/arbitrary_precision`
-to check that `MeterDelta` preserves `i128` integers and rejects out-of-range
-values.
 Run doctests separately because `--all-targets` skips them.
 
 Keep comments focused on intent or non-obvious behavior.

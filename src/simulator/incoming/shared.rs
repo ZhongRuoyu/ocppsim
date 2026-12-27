@@ -2,7 +2,7 @@
 
 use super::super::{
   ChargingRateUnit, ConnectorStatus, Engine, ResponseStatus, Result, Value,
-  anyhow,
+  anyhow, required_i64_field,
 };
 use super::request::AvailabilityRequest;
 
@@ -164,12 +164,7 @@ impl Engine {
       return Ok(ResponseStatus::Rejected);
     };
 
-    Self::profile_charging_rate_unit(profile)?;
-    let Some(limit) = Self::extract_profile_limit(profile) else {
-      return Err(anyhow!(
-        "charging profile must include one numeric limit value."
-      ));
-    };
+    let limit = Self::validated_profile_limit(profile)?;
     for target in targets {
       self.charging_profiles.insert(target, profile.clone());
       self.set_offered_limit(target, Some(limit))?;
@@ -205,13 +200,20 @@ impl Engine {
     let Some(profile) = profile else {
       return Ok(());
     };
-    Self::profile_charging_rate_unit(profile)?;
-    if Self::extract_profile_limit(profile).is_some() {
-      return Ok(());
+    Self::validated_profile_limit(profile).map(|_| ())
+  }
+
+  /// Checks stored filters before applying any charging limits.
+  fn validated_profile_limit(profile: &Value) -> Result<f64> {
+    for field in ["chargingProfileId", "id", "stackLevel"] {
+      if profile.get(field).is_some() {
+        required_i64_field(profile, field)?;
+      }
     }
-    Err(anyhow!(
-      "charging profile must include one numeric limit value."
-    ))
+    Self::profile_charging_rate_unit(profile)?;
+    Self::extract_profile_limit(profile).ok_or_else(|| {
+      anyhow!("charging profile must include one numeric limit value.")
+    })
   }
 
   /// Builds target connectors for a charging-profile clear request.

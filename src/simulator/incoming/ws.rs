@@ -8,6 +8,7 @@ use crate::ocpp::OcppMessageTypeId;
 use crate::simulator::events::{Direction, EventKind};
 use crate::simulator::observation::pending_request;
 
+use super::super::support::{boot_interval_seconds, payload_integer};
 use super::super::{
   BootRegistrationStatus, Engine, LogLevel, MAX_INBOUND_MESSAGE_IDS, Message,
   OcppErrorCode, OcppFrame, OcppVersion, PendingContext, Result, Value,
@@ -650,10 +651,16 @@ impl Engine {
     if !errors.is_empty() {
       return Err(anyhow!(errors.join("; ")));
     }
+    // Schema validation can round a decimal very close to an integer.
+    if action == crate::ocpp::OutgoingAction::BootNotification.as_str()
+      && boot_interval_seconds(&payload["interval"]).is_none()
+    {
+      return Err(anyhow!("interval must be a whole number of seconds."));
+    }
     // The 1.6 schema leaves transactionId unbounded. A start can only
     // succeed if subsequent messages can reference the assigned ID.
     if action == crate::ocpp::OutgoingAction::StartTransaction.as_str()
-      && payload["transactionId"].as_i64().is_none()
+      && payload_integer::<i64>(&payload["transactionId"]).is_none()
     {
       return Err(anyhow!(
         "transactionId must fit in a signed 64-bit integer."

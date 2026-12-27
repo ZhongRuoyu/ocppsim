@@ -2286,6 +2286,170 @@ async fn non_strict_mode_rejects_malformed_clear_charging_profile_v2_x() {
 }
 
 #[tokio::test]
+async fn integral_payload_numbers_work_in_both_validation_modes() {
+  for protocol in v2_x_protocols() {
+    for strict in [false, true] {
+      for (action, request) in [
+        (
+          "RequestStartTransaction",
+          json!({
+            "evseId": 1.0, "remoteStartId": 12.0,
+            "idToken": {"idToken":"TOKEN", "type":"Central"}
+          }),
+        ),
+        (
+          "TriggerMessage",
+          json!({
+            "requestedMessage":"StatusNotification", "evse":{"id":1.0}
+          }),
+        ),
+        (
+          "ChangeAvailability",
+          json!({
+            "operationalStatus":"Inoperative", "evse":{"id":1.0}
+          }),
+        ),
+      ] {
+        let (reply, station) = capture_inbound_call_response_with_strict(
+          protocol, strict, action, request,
+        )
+        .await;
+        let OcppFrame::CallResult { payload, .. } = reply else {
+          panic!("expected result for {action}: {reply:?}");
+        };
+        assert_eq!(payload["status"], "Accepted");
+        assert_eq!(station.queue.len(), 1);
+        if action == "RequestStartTransaction" {
+          let event = &station.queue[0].payload;
+          assert_eq!(event["transactionInfo"]["remoteStartId"], 12);
+        } else {
+          assert_eq!(station.queue[0].payload["evseId"], 1);
+        }
+      }
+    }
+  }
+}
+
+#[tokio::test]
+async fn integer_fields_preserve_wire_precision() {
+  for protocol in v2_x_protocols() {
+    for strict in [false, true] {
+      let mut station = simulator_for_tests_with_protocol(protocol);
+      station.config.strict = strict;
+      let (mut write, _rx, _tx, mut read) = in_memory_ws_pair().await;
+      for id in ["1e-400", "1.00000000000000001"] {
+        let frame = format!(
+          r#"[2,"{id}","ChangeAvailability",{{
+            "evse":{{"id":{id}}},"operationalStatus":"Inoperative"
+          }}]"#
+        );
+        station.handle_ws_text(frame, &mut write).await.unwrap();
+        assert!(matches!(
+          read_ocpp_frame(&mut read).await,
+          OcppFrame::CallError { .. }
+        ));
+        assert!(
+          station
+            .connectors
+            .values()
+            .all(|state| { state.status == ConnectorStatus::Available })
+        );
+      }
+      let frame = r#"[2,"start","RequestStartTransaction",{
+        "evseId":1,"remoteStartId":9007199254740993.0,
+        "idToken":{"idToken":"driver","type":"Central"}
+      }]"#;
+      station
+        .handle_ws_text(frame.into(), &mut write)
+        .await
+        .unwrap();
+      assert_eq!(
+        station.queue[0].payload["transactionInfo"]["remoteStartId"],
+        9_007_199_254_740_993_i64
+      );
+    }
+  }
+}
+
+#[tokio::test]
+async fn start_response_preserves_exact_transaction_id() {
+  for (id, expected) in [
+    ("9007199254740993.0", Some(9_007_199_254_740_993_i64)),
+    ("1.00000000000000001", None),
+  ] {
+    let mut station = simulator_for_tests();
+    station.config.strict = false;
+    let (mut write, _rx, _tx, _read) = in_memory_ws_pair().await;
+    station
+      .start_transaction(1, "driver".into(), false, None, true)
+      .unwrap();
+    station.try_send_next(&mut write).await.unwrap();
+    let frame = format!(
+      r#"[3,"m1",{{"transactionId":{id},"idTagInfo":{{"status":"Accepted"}}}}]"#
+    );
+    station.handle_ws_text(frame, &mut write).await.unwrap();
+    let transaction = station.connectors[&1].transaction.as_ref();
+    assert_eq!(transaction.and_then(|tx| tx.v1_6_transaction_id), expected);
+    assert_eq!(transaction.is_some(), expected.is_some());
+  }
+}
+
+#[test]
+fn stored_charging_profile_filters_preserve_wire_precision() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    let mut profile: Value = serde_json::from_str(
+      r#"{"stackLevel":1.00000000000000001,
+          "chargingSchedulePeriod":[{"limit":32}]}"#,
+    )
+    .unwrap();
+    assert!(station.apply_set_charging_profile(1, &profile).is_err());
+    assert!(station.charging_profiles.is_empty());
+    profile["stackLevel"] = serde_json::from_str("9007199254740993.0").unwrap();
+    station.apply_set_charging_profile(1, &profile).unwrap();
+    for (id, expected) in [
+      (9_007_199_254_740_992_i64, ResponseStatus::Unknown),
+      (9_007_199_254_740_993_i64, ResponseStatus::Accepted),
+    ] {
+      let filter = json!({"stackLevel":id});
+      let result = if protocol == OcppVersion::V1_6 {
+        station.clear_charging_profile_v1_6(&filter)
+      } else {
+        station.clear_charging_profile_v2_x(&json!({
+          "chargingProfileCriteria": filter
+        }))
+      };
+      assert_eq!(result.unwrap(), expected);
+    }
+  }
+}
+
+#[test]
+fn payload_integer_checks_scale_sign_and_bounds() {
+  use crate::simulator::support::payload_integer;
+
+  for (text, expected) in [
+    ("-15.00", Some(-15)),
+    ("0.012e3", Some(12)),
+    ("1230e-1", Some(123)),
+    ("1e-2", None),
+    ("-9223372036854775809.0", None),
+    ("9223372036854775807.0", Some(i64::MAX)),
+    ("9223372036854775808", None),
+    ("1e65", None),
+    ("-9223372036854775808", Some(i64::MIN)),
+    ("9223372036854775807", Some(i64::MAX)),
+  ] {
+    let value = serde_json::from_str(text).unwrap();
+    assert_eq!(payload_integer(&value), expected, "{text}");
+  }
+  assert_eq!(payload_integer::<u16>(&json!(-1.0)), None);
+  assert_eq!(payload_integer::<u16>(&json!(65536.0)), None);
+  assert_eq!(payload_integer::<u64>(&json!(u64::MAX)), Some(u64::MAX));
+  assert_eq!(payload_integer::<u64>(&json!("1")), None);
+}
+
+#[tokio::test]
 async fn non_strict_mode_rejects_non_integer_clear_charging_profile_id_v2_x() {
   for protocol in v2_x_protocols() {
     let (frame, simulator) = capture_inbound_call_response(

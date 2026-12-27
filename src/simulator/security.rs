@@ -699,8 +699,9 @@ impl Engine {
     payload: &Value,
   ) -> Result<ResponseStatus> {
     if self.config.protocol == OcppVersion::V2_1
-      && let Some(request_id) = payload.get("requestId").and_then(Value::as_i64)
+      && payload.get("requestId").is_some()
     {
+      let request_id = required_i64_field(payload, "requestId")?;
       if !self
         .security
         .pending_signing_request_ids

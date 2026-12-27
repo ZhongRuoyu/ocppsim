@@ -381,8 +381,7 @@ Invalid results and overflow leave the reading unchanged.
 `Display.ChargingComplete` and `Display.InletHot` are absolute-only flags,
 so all arithmetic on them is rejected, including zero adjustments.
 Integer arithmetic is exact across signed and unsigned 64-bit values.
-With `serde_json/arbitrary_precision`, the library can also apply integer
-deltas within the signed 128-bit range.
+The library also supports integer deltas within the signed 128-bit range.
 Integer literals and results outside the supported range are rejected
 instead of being rounded to floating point.
 Use integer operands for large integer readings; lossy mixed conversions

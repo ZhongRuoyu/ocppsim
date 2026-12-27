@@ -2,6 +2,7 @@
 
 #![allow(non_camel_case_types)]
 
+use super::super::support::payload_integer;
 use super::super::{
   ChargingRateUnit, ConnectorStatus, IdTokenType, OcppVersion, Result, Value,
   anyhow, normalize_identifier, optional_u16_field, required_i64_field,
@@ -559,11 +560,12 @@ fn required_nested_string_field<'a>(
     .ok_or_else(|| anyhow!("{object_field}.{field} is required."))
 }
 
-/// Returns the first integer found under the candidate field names.
+/// Reads the first present field without masking a malformed primary ID.
 fn required_i64_any_field(payload: &Value, fields: &[&str]) -> Option<i64> {
   fields
     .iter()
-    .find_map(|field| payload.get(field).and_then(Value::as_i64))
+    .find_map(|field| payload.get(field))
+    .and_then(payload_integer)
 }
 
 /// Copies an optional string and rejects present values of other types.
@@ -585,8 +587,7 @@ fn optional_i64_field(payload: &Value, field: &str) -> Result<Option<i64>> {
   let Some(value) = payload.get(field) else {
     return Ok(None);
   };
-  value
-    .as_i64()
+  payload_integer(value)
     .map(Some)
     .ok_or_else(|| anyhow!("{field} must be an integer."))
 }
@@ -631,7 +632,7 @@ fn optional_nested_u16_field(
   let Some(value) = object.get(field) else {
     return Ok(None);
   };
-  let raw = value.as_u64().ok_or_else(|| {
+  let raw = payload_integer::<u64>(value).ok_or_else(|| {
     anyhow!("{object_field}.{field} must be an unsigned integer.")
   })?;
   let parsed = u16::try_from(raw).map_err(|_| {

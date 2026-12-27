@@ -899,10 +899,18 @@ fn certificate_signed_v2_1_accepts_optional_request_id() {
 
   simulator.enqueue_sign_certificate(Some("ChargingStationCertificate"));
   let request_id = simulator.security.pending_signing_request_ids[0];
+  assert!(
+    simulator
+      .certificate_signed_v2_x(&json!({
+        "requestId": 1.5,
+        "certificateChain": TEST_CERTIFICATE
+      }))
+      .is_err()
+  );
   assert_eq!(
     simulator
       .certificate_signed_v2_x(&json!({
-        "requestId": request_id + 1,
+        "requestId": 2.0,
         "certificateChain": TEST_CERTIFICATE
       }))
       .expect("unknown request ID"),
@@ -911,7 +919,7 @@ fn certificate_signed_v2_1_accepts_optional_request_id() {
   assert_eq!(
     simulator
       .certificate_signed_v2_x(&json!({
-        "requestId": request_id,
+        "requestId": 1.0,
         "certificateChain": TEST_CERTIFICATE
       }))
       .expect("matching request ID"),

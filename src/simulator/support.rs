@@ -350,6 +350,55 @@ pub(in crate::simulator) fn required_string_field<'a>(
     .ok_or_else(|| anyhow!("{field} is required."))
 }
 
+/// Reads an integral JSON number within the requested type's bounds.
+///
+/// Draft 6 permits decimal and exponent notation for integers. Use the
+/// stored decimal digits so arbitrary-precision fractions cannot round to
+/// a valid identifier and casts cannot saturate out-of-range values.
+pub(in crate::simulator) fn payload_integer<T: TryFrom<i128>>(
+  value: &Value,
+) -> Option<T> {
+  let number = value.as_number()?;
+  if let Some(integer) = number.as_i128() {
+    return T::try_from(integer).ok();
+  }
+  let (significant, power) = integer_parts(number.as_str())?;
+  let scale = 10_i128.checked_pow(u32::try_from(power).ok()?)?;
+  let integer = significant.parse::<i128>().ok()?.checked_mul(scale)?;
+  T::try_from(integer).ok()
+}
+
+/// Caps oversized positive whole intervals without rounding fractions.
+pub(in crate::simulator) fn boot_interval_seconds(
+  value: &Value,
+) -> Option<u64> {
+  payload_integer(value).or_else(|| {
+    let text = value.as_number()?.as_str();
+    (!text.starts_with('-') && integer_parts(text).is_some())
+      .then_some(u64::MAX)
+  })
+}
+
+/// Splits a whole JSON decimal into its signed digits and power of ten.
+fn integer_parts(text: &str) -> Option<(String, u64)> {
+  let (coefficient, exponent) =
+    text.split_once(['e', 'E']).unwrap_or((text, "0"));
+  let fraction = coefficient.split_once('.').map_or(0, |(_, f)| f.len());
+  let mut digits = coefficient.replace('.', "");
+  let significant = digits.trim_end_matches('0');
+  if matches!(significant, "" | "-") {
+    return Some(("0".into(), 0));
+  }
+  let zeros = digits.len() - significant.len();
+  let power = exponent
+    .parse::<i64>()
+    .ok()?
+    .checked_sub(i64::try_from(fraction).ok()?)?
+    .checked_add(i64::try_from(zeros).ok()?)?;
+  digits.truncate(significant.len());
+  Some((digits, u64::try_from(power).ok()?))
+}
+
 /// Reads a required integer field from an inbound request payload.
 pub(in crate::simulator) fn required_i64_field(
   payload: &Value,
@@ -357,7 +406,7 @@ pub(in crate::simulator) fn required_i64_field(
 ) -> Result<i64> {
   payload
     .get(field)
-    .and_then(Value::as_i64)
+    .and_then(payload_integer)
     .ok_or_else(|| anyhow!("{field} is required."))
 }
 
@@ -378,7 +427,7 @@ pub(in crate::simulator) fn required_u64_field(
 ) -> Result<u64> {
   payload
     .get(field)
-    .and_then(Value::as_u64)
+    .and_then(payload_integer)
     .ok_or_else(|| anyhow!("{field} is required and must be unsigned."))
 }
 
@@ -390,8 +439,7 @@ pub(in crate::simulator) fn optional_u16_field(
   let Some(value) = payload.get(field) else {
     return Ok(None);
   };
-  let raw = value
-    .as_u64()
+  let raw = payload_integer::<u64>(value)
     .ok_or_else(|| anyhow!("{field} must be an unsigned integer."))?;
   let parsed = u16::try_from(raw).map_err(|_| {
     anyhow!("{field} is outside the supported connector range.")

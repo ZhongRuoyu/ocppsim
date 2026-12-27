@@ -6,6 +6,7 @@ use tokio::time::Instant;
 
 use crate::ocpp::validate_heartbeat_interval;
 
+use super::super::support::{boot_interval_seconds, payload_integer};
 use super::super::{
   BootRegistrationStatus, ConfigurationKey, ConfigurationOrigin,
   ConnectorStatus, DEFAULT_BOOT_RETRY_INTERVAL, Engine, LogLevel,
@@ -275,7 +276,7 @@ impl Engine {
   ) -> Result<()> {
     let status = parse_v1_6_id_tag_status(payload);
     let Some(transaction_id) =
-      payload.get("transactionId").and_then(Value::as_i64)
+      payload.get("transactionId").and_then(payload_integer)
     else {
       self.log(
         LogLevel::Warn,
@@ -525,23 +526,6 @@ impl Engine {
     );
     self.start_heartbeat(seconds);
   }
-}
-
-/// Reads whole seconds, including JSON Schema draft 6 integers such as `60.0`.
-fn boot_interval_seconds(value: &Value) -> Option<u64> {
-  if let Some(seconds) = value.as_u64() {
-    return Some(seconds);
-  }
-  let seconds = value.as_f64()?;
-  if seconds < 0.0 || seconds.fract() != 0.0 {
-    return None;
-  }
-  // Oversized intervals still use the retry cap or fail heartbeat validation.
-  Some(
-    Duration::try_from_secs_f64(seconds)
-      .unwrap_or(Duration::MAX)
-      .as_secs(),
-  )
 }
 
 /// Reads `idTagInfo.status`, treating missing or unfamiliar values as unknown.

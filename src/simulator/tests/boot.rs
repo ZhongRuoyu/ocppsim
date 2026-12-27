@@ -187,6 +187,30 @@ async fn integral_decimal_boot_intervals_set_the_retry_or_heartbeat() {
   }
 }
 
+#[tokio::test(start_paused = true)]
+async fn rounded_fractions_cannot_set_a_boot_interval() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for status in ["Accepted", "Pending", "Rejected"] {
+      let mut station = simulator_for_tests_with_protocol(protocol);
+      station.connected = true;
+      station.enqueue_boot_with_registration_state().unwrap();
+      let (mut write, _rx, _tx, _read) = in_memory_ws_pair().await;
+      station.try_send_next(&mut write).await.unwrap();
+      let response = format!(
+        r#"[3,"m1",{{"status":"{status}","interval":1.99999999999999999,
+          "currentTime":"2026-11-03T00:00:00Z"}}]"#
+      );
+      station.handle_ws_text(response, &mut write).await.unwrap();
+      assert_eq!(
+        station.boot_registration_status,
+        BootRegistrationStatus::Failed
+      );
+      assert_eq!(station.boot_retry_remaining(), Some(Duration::from_secs(1)));
+      assert!(station.heartbeat.is_none());
+    }
+  }
+}
+
 /// Requests a report and returns the CSMS trigger response.
 async fn trigger(
   station: &mut Engine,

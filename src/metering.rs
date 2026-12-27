@@ -594,7 +594,7 @@ fn float_value_for_adjustment(value: &Number) -> Result<f64, String> {
 }
 
 /// Preserves the distinction between an exact zero and a fraction that
-/// underflows when the host enables arbitrary-precision JSON numbers.
+/// underflows during conversion to floating point.
 fn fraction_for_adjustment(number: &Number) -> Option<f64> {
   if !number.is_f64() {
     return None;

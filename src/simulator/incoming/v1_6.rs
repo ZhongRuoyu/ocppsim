@@ -5,6 +5,7 @@ use super::super::payloads::{
   DataTransferResponse, GetCompositeScheduleV1_6Response,
   GetConfigurationV1_6Response, GetDiagnosticsV1_6Response, to_value,
 };
+use super::super::support::payload_integer;
 use super::super::{
   ChargingRateUnit, ConfigurationKey, ConfigurationOrigin, Engine, LogLevel,
   ResponseStatus, Result, Value, anyhow, now_timestamp, required_string_field,
@@ -204,14 +205,15 @@ impl Engine {
 
     Ok(self.clear_charging_profiles_matching(targets, |profile| {
       profile_id.is_none_or(|value| {
-        profile.get("chargingProfileId").and_then(Value::as_i64) == Some(value)
+        profile.get("chargingProfileId").and_then(payload_integer)
+          == Some(value)
       }) && purpose.is_none_or(|value| {
         profile
           .get("chargingProfilePurpose")
           .and_then(Value::as_str)
           == Some(value)
       }) && stack_level.is_none_or(|value| {
-        profile.get("stackLevel").and_then(Value::as_i64) == Some(value)
+        profile.get("stackLevel").and_then(payload_integer) == Some(value)
       })
     }))
   }
