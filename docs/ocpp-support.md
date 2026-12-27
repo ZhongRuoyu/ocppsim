@@ -479,7 +479,7 @@ transport settings clears cached registration state so the next connection
 sends `BootNotification` even when the boot payload is otherwise unchanged.
 Manual `boot` commands respect the retry interval and require any outstanding
 boot to finish first.
-Trigger-message boot requests bypass the interval as allowed by OCPP.
+During `Pending` registration, boot triggers bypass the retry interval.
 They receive `Rejected` if a boot is already outstanding or cannot be queued.
 OCPP 2.x also rejects boot triggers while registration is accepted.
 An OCPP 2.x boot requested by the CSMS carries the reason `Triggered`.
@@ -489,8 +489,11 @@ For OCPP 1.6, inbound CSMS calls are ignored without an OCPP response while
 boot registration is `Rejected` or `Failed`.
 `RemoteStartTransaction` and `RemoteStopTransaction` receive a `Rejected`
 response while registration is `Pending` or awaiting a boot response.
-For OCPP 2.x, `RequestStartTransaction` and `RequestStopTransaction` receive a
-`Rejected` response until boot registration is accepted.
+For OCPP 2.x, all inbound CSMS calls receive a `SecurityError` CALLERROR while
+boot registration is `Rejected`.
+This includes boot triggers and leaves the retry deadline unchanged.
+In other registration states before acceptance, `RequestStartTransaction` and
+`RequestStopTransaction` receive a `Rejected` response.
 
 Transaction starts are accepted only on known, startable connectors.
 Unavailable, faulted, reserved, occupied, and finishing connectors reject

@@ -239,6 +239,60 @@ async fn triggered_boot_rejects_an_outstanding_boot() {
   }
 }
 
+#[tokio::test(start_paused = true)]
+async fn rejected_v2_x_registration_blocks_calls_until_retry() {
+  for protocol in v2_x_protocols() {
+    let (mut write, _read, _server_write, mut server_read) =
+      in_memory_ws_pair().await;
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    station.connected = true;
+    station.config.outbound_queue_limit = 1;
+    station.enqueue_heartbeat();
+    station.boot_registration_status = BootRegistrationStatus::Rejected;
+    let retry = Instant::now() + Duration::from_secs(60);
+    station.boot_retry_after = Some(retry);
+
+    for (action, payload) in [
+      (
+        "ChangeAvailability",
+        json!({"operationalStatus": "Inoperative", "evse": {"id": 1}}),
+      ),
+      (
+        "TriggerMessage",
+        json!({"requestedMessage": "BootNotification"}),
+      ),
+    ] {
+      station
+        .handle_ws_text(build_call(action, action, &payload), &mut write)
+        .await
+        .unwrap();
+      let response = tokio::time::timeout(
+        Duration::from_secs(1),
+        read_ocpp_frame(&mut server_read),
+      )
+      .await
+      .expect("OCPP 2.x must answer even after rejection");
+      let OcppFrame::CallError {
+        message_id, code, ..
+      } = response
+      else {
+        panic!("expected CALLERROR for {action}");
+      };
+      assert_eq!(message_id, action);
+      assert_eq!(code, "SecurityError");
+    }
+
+    assert_eq!(station.connectors[&1].status, ConnectorStatus::Available);
+    assert_eq!(
+      station.boot_registration_status,
+      BootRegistrationStatus::Rejected
+    );
+    assert_eq!(station.boot_retry_after, Some(retry));
+    assert_eq!(station.queue.len(), 1);
+    assert_eq!(station.queue[0].action, "Heartbeat");
+  }
+}
+
 #[tokio::test]
 async fn registered_station_rejects_boot_triggers_only_in_v2_x() {
   for (protocol, action) in TRIGGERS {

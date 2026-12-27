@@ -114,23 +114,8 @@ impl Engine {
         action,
         payload,
       } => {
-        if self.config.protocol == OcppVersion::V1_6
-          && matches!(
-            self.boot_registration_status,
-            BootRegistrationStatus::Rejected | BootRegistrationStatus::Failed
-          )
-        {
-          self.log(
-            LogLevel::Warn,
-            format!(
-              "Ignoring inbound CALL {action} while boot registration is {:?}.",
-              self.boot_registration_status
-            ),
-          );
-          return Ok(());
-        }
         if !self
-          .accept_unique_inbound_call_id(write, &message_id)
+          .accept_inbound_call(write, &message_id, &action)
           .await?
         {
           return Ok(());
@@ -228,12 +213,42 @@ impl Engine {
     self.handle_call_error(message_id, code, description)
   }
 
-  /// Records a new CALL ID or sends an occurrence violation for a duplicate.
-  async fn accept_unique_inbound_call_id(
+  /// Checks registration before recording a CALL ID or rejecting a duplicate.
+  async fn accept_inbound_call(
     &mut self,
     write: &mut impl WsMessageSink,
     message_id: &str,
+    action: &str,
   ) -> Result<bool> {
+    match (self.config.protocol, self.boot_registration_status) {
+      (
+        OcppVersion::V1_6,
+        BootRegistrationStatus::Rejected | BootRegistrationStatus::Failed,
+      ) => {
+        self.log(
+          LogLevel::Warn,
+          format!(
+            "Ignoring inbound CALL {action} while boot registration is {:?}.",
+            self.boot_registration_status
+          ),
+        );
+        return Ok(false);
+      }
+      // OCPP 2.x B03.FR.08 also applies to triggers for an early boot.
+      (_, BootRegistrationStatus::Rejected) => {
+        self
+          .send_call_error(
+            write,
+            message_id,
+            OcppErrorCode::SecurityError.as_str(),
+            "Boot registration was rejected.",
+            json!({}),
+          )
+          .await?;
+        return Ok(false);
+      }
+      _ => {}
+    }
     if self.record_inbound_message_id(message_id)? {
       return Ok(true);
     }
