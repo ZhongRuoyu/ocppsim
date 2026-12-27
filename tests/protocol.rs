@@ -823,6 +823,43 @@ async fn online_stop_preserves_the_transaction_for_a_registered_retry() {
 }
 
 #[tokio::test]
+async fn cached_registration_replays_unacknowledged_security_events() {
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 100).await;
+    peer
+      .send(json!([2, "update", "UpdateFirmware", {
+        "requestId": 9,
+        "firmware": {
+          "location": "https://csms.example/firmware.bin",
+          "retrieveDateTime": NOW,
+          "signingCertificate": "invalid-certificate"
+        }
+      }]))
+      .await;
+    assert_eq!(
+      peer.response("update").await["status"],
+      "InvalidCertificate"
+    );
+    let event = peer.call("SecurityEventNotification").await;
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+
+    // With heartbeats paused, reconnect alone must cause the replay.
+    let mut reconnect = peer.handle.connect().unwrap();
+    peer.socket = Csms::accept(&peer.listener, protocol).await;
+    wait_operation(&mut reconnect).await.unwrap();
+    let replay = peer.frame().await;
+    assert_eq!(replay[2], "SecurityEventNotification");
+    assert_eq!(replay[3], event[3]);
+    peer.reply(&replay, json!({})).await;
+    let beat = peer.handle.heartbeat().unwrap();
+    peer
+      .exchange(beat, "Heartbeat", json!({"currentTime": NOW}))
+      .await;
+    peer.simulator.shutdown().await.unwrap();
+  }
+}
+
+#[tokio::test]
 async fn transport_changes_require_registration_on_reconnect() {
   let settings = SimulatorSettings::builder()
     .basic_auth_password("11111111111111111111111111111111");

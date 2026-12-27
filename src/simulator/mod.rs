@@ -1531,6 +1531,7 @@ impl Engine {
         LogLevel::Info,
         "Skipping BootNotification on reconnect; boot payload is unchanged.",
       );
+      self.enqueue_pending_security_event_notifications();
     }
     self.emit_snapshot();
 
