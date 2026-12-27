@@ -5,9 +5,10 @@ use super::super::payloads::{
   to_value,
 };
 use super::super::{
-  Engine, IncomingAction_V2_X, LogLevel, OcppErrorCode, ResponseStatus, Result,
-  TransactionEventRequest, TransactionTriggerReason, TriggerMessage_V2_X,
-  TxEventType, Value, WsMessageSink, anyhow, json, validate_outbound_id_token,
+  Engine, IncomingAction_V2_X, LogLevel, OcppErrorCode, PendingContext,
+  ResponseStatus, Result, TransactionEventRequest, TransactionTriggerReason,
+  TriggerMessage_V2_X, TxEventType, Value, WsMessageSink, anyhow, json,
+  validate_outbound_id_token,
 };
 use super::request::{
   ConnectorTarget, RequestStartTransactionRequest_V2_X,
@@ -369,11 +370,22 @@ impl Engine {
     let transaction = self.transaction_mut(connector, local_tx_id)?;
     transaction.id_token.clone_from(&request.id_token);
     transaction.id_token_type.clone_from(&request.id_token_type);
+    transaction.credential_generation += 1;
     transaction.remote_start_id = Some(request.remote_start_id);
     // F01.FR.19 and F01.FR.25 require correlation on the next event.
     // Keep an unsent start's original readings, timestamp, and receipt.
     if let Some((index, TxEventType::Started)) = next_event {
-      let payload = &mut self.queue[index].payload;
+      let generation = transaction.credential_generation;
+      let start = &mut self.queue[index];
+      let PendingContext::TxEvent {
+        credential_generation,
+        ..
+      } = &mut start.context
+      else {
+        unreachable!("expected a queued start event");
+      };
+      *credential_generation = Some(generation);
+      let payload = &mut start.payload;
       payload["triggerReason"] = trigger.as_str().into();
       payload["transactionInfo"]["remoteStartId"] =
         request.remote_start_id.into();

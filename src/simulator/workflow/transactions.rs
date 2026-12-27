@@ -72,6 +72,7 @@ impl Engine {
       transaction_uid: uuid::Uuid::new_v4().to_string(),
       id_token: id_token.clone(),
       id_token_type,
+      credential_generation: 0,
       authorization_accepted: false,
       deauthorized: false,
       v1_6_transaction_id: None,

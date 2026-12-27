@@ -609,6 +609,8 @@ pub(in crate::simulator) struct TransactionState {
   pub(in crate::simulator) id_token: String,
   /// OCPP 2.x token classification.
   pub(in crate::simulator) id_token_type: String,
+  /// Distinguishes replacements even when a remote start ID is reused.
+  pub(in crate::simulator) credential_generation: u64,
   /// Whether the CSMS has accepted the transaction credential.
   pub(in crate::simulator) authorization_accepted: bool,
   /// Whether the transaction lost authorization.
@@ -747,6 +749,8 @@ pub(in crate::simulator) enum PendingContext {
     event_type: TxEventType,
     /// Sequence reserved for this event.
     seq_no: u64,
+    /// Identifies the credential sent with this event, if any.
+    credential_generation: Option<u64>,
   },
 }
 

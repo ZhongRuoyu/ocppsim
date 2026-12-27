@@ -10,9 +10,9 @@ use super::super::support::{boot_interval_seconds, payload_integer};
 use super::super::{
   BootRegistrationStatus, ConfigurationKey, ConfigurationOrigin,
   ConnectorStatus, DEFAULT_BOOT_RETRY_INTERVAL, Engine, LogLevel,
-  MAX_BOOT_RETRY_INTERVAL, PendingContext, REDACTED_SENSITIVE_VALUE,
-  ResponseStatus, Result, StopReason, TransactionTriggerReason, TxEventType,
-  Value, authorize_status,
+  MAX_BOOT_RETRY_INTERVAL, OcppVersion, PendingContext,
+  REDACTED_SENSITIVE_VALUE, ResponseStatus, Result, StopReason,
+  TransactionTriggerReason, TxEventType, Value, authorize_status,
 };
 
 impl Engine {
@@ -89,12 +89,14 @@ impl Engine {
         connector,
         local_tx_id,
         event_type,
+        credential_generation,
         ..
       } => {
         self.apply_transaction_event_call_result(
           *connector,
           *local_tx_id,
           *event_type,
+          *credential_generation,
           payload,
         )?;
       }
@@ -305,7 +307,7 @@ impl Engine {
       ),
     );
     if status == ResponseStatus::Accepted {
-      self.mark_transaction_authorized(connector, local_tx_id);
+      self.mark_transaction_authorized(connector, local_tx_id, None);
     } else {
       self.enqueue_deauthorized_stop_v1_6(connector, local_tx_id)?;
     }
@@ -398,12 +400,14 @@ impl Engine {
     connector: u16,
     local_tx_id: u64,
     event_type: TxEventType,
+    credential_generation: Option<u64>,
     payload: &Value,
   ) -> Result<()> {
     if self.apply_transaction_event_authorization_status(
       connector,
       local_tx_id,
       event_type,
+      credential_generation,
       payload,
     )? {
       return Ok(());
@@ -434,6 +438,7 @@ impl Engine {
     connector: u16,
     local_tx_id: u64,
     event_type: TxEventType,
+    credential_generation: Option<u64>,
     payload: &Value,
   ) -> Result<bool> {
     if event_type == TxEventType::Ended {
@@ -443,7 +448,11 @@ impl Engine {
       return Ok(false);
     };
     if status == ResponseStatus::Accepted {
-      self.mark_transaction_authorized(connector, local_tx_id);
+      self.mark_transaction_authorized(
+        connector,
+        local_tx_id,
+        credential_generation,
+      );
       return Ok(false);
     }
 
@@ -459,20 +468,21 @@ impl Engine {
     Ok(true)
   }
 
-  /// Records acceptance for a matching session unless already deauthorized.
-  fn mark_transaction_authorized(&mut self, connector: u16, local_tx_id: u64) {
-    // A response to an older queued event cannot revive a deauthorized session.
-    let Some(transaction) = self
-      .connector_mut(connector)
-      .ok()
-      .and_then(|state| state.transaction.as_mut())
-      .filter(|transaction| {
-        transaction.local_id == local_tx_id && !transaction.deauthorized
-      })
-    else {
-      return;
-    };
-    transaction.authorization_accepted = true;
+  /// Records acceptance only for the current credential of a live session.
+  fn mark_transaction_authorized(
+    &mut self,
+    connector: u16,
+    local_tx_id: u64,
+    credential_generation: Option<u64>,
+  ) {
+    // Only OCPP 2.x allows a remote start to replace a pending credential.
+    if let Ok(tx) = self.transaction_mut(connector, local_tx_id)
+      && !tx.deauthorized
+      && (tx.start_protocol == OcppVersion::V1_6
+        || credential_generation == Some(tx.credential_generation))
+    {
+      tx.authorization_accepted = true;
+    }
   }
 
   /// Suspends the rejected session and queues or revises its final event.

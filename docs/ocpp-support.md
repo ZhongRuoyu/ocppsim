@@ -560,6 +560,9 @@ For OCPP 2.x, a `TransactionEvent` that includes an `idToken` requires
 `idTokenInfo.status` in the response, even when strict mode is disabled.
 If the status is missing from the response to a `Started` event, the simulator
 rolls back the local transaction and cancels unsent requests that depend on it.
+An `Accepted` response authorizes only the credential supplied by that event.
+Replies to earlier credentials or events without an `idToken` cannot authorize
+a replacement token.
 
 A non-accepted `TransactionEventResponse.idTokenInfo.status`
 for a `Started` or `Updated` event deauthorizes the transaction before queueing

@@ -1988,6 +1988,7 @@ async fn remote_start_correlates_the_next_unsent_start() {
       .await;
     let receipt = start.wait_for(DEADLINE).await.unwrap().unwrap();
     assert_eq!(receipt.transaction.remote_start_id, Some(12));
+    assert!(receipt.transaction.authorization_accepted);
     assert_eq!(receipt.message_id.as_deref(), started[1].as_str());
     let (_, end) = peer
       .exchange(
@@ -2144,7 +2145,8 @@ async fn remote_start_updates_also_require_token_info() {
     peer
       .reply(&started, accepted_start_response(protocol))
       .await;
-    start.wait_for(DEADLINE).await.unwrap().unwrap();
+    let receipt = start.wait_for(DEADLINE).await.unwrap().unwrap();
+    assert!(!receipt.transaction.authorization_accepted);
     let update = peer.call("TransactionEvent").await;
     assert_eq!(update[3]["eventType"], "Updated");
     assert_eq!(update[3]["seqNo"], 2);
@@ -2162,8 +2164,64 @@ async fn remote_start_updates_also_require_token_info() {
       peer.exchange(meter, "TransactionEvent", json!({})).await;
     assert_eq!(sample[3]["triggerReason"], "MeterValuePeriodic");
     assert_eq!(sample[3]["seqNo"], 3);
+    let snapshot = peer.handle.observations().snapshot();
+    let tx = snapshot.connectors[&1].transaction.as_ref().unwrap();
+    assert!(!tx.authorization_accepted);
     let history = peer.finish().await;
     assert_correlated(&history, id, &sample, false);
+  }
+}
+
+#[tokio::test]
+async fn only_the_current_token_can_authorize_a_remote_start() {
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 10).await;
+    // Reuse the remote ID so it cannot stand in for the credential.
+    let request = |token: &str| {
+      json!([2, token, "RequestStartTransaction", {
+        "evseId": 1, "remoteStartId": 12,
+        "idToken": {"idToken": token, "type": "Central"}
+      }])
+    };
+    peer.send(request("first")).await;
+    assert_eq!(peer.response("first").await["status"], "Accepted");
+    let first = peer.call("TransactionEvent").await;
+    peer.send(request("second")).await;
+    assert_eq!(peer.response("second").await["status"], "Accepted");
+    peer.reply(&first, accepted_start_response(protocol)).await;
+    let second = peer.call("TransactionEvent").await;
+    assert_eq!(second[3]["idToken"]["idToken"], "second");
+    let snapshot = peer.handle.observations().snapshot();
+    let tx = snapshot.connectors[&1].transaction.as_ref().unwrap();
+    assert!(!tx.authorization_accepted);
+    peer
+      .send(json!([4, second[1], "GenericError", "", {}]))
+      .await;
+
+    // A later sample belongs to the same session but supplied no credential.
+    let meter = peer
+      .handle
+      .send_meter(1, Measurand::EnergyActiveImportRegister)
+      .unwrap();
+    let (_, sample) = peer
+      .exchange(meter, "TransactionEvent", accepted_start_response(protocol))
+      .await;
+    assert!(sample[3].get("idToken").is_none());
+    let snapshot = peer.handle.observations().snapshot();
+    let tx = snapshot.connectors[&1].transaction.as_ref().unwrap();
+    assert!(!tx.authorization_accepted);
+
+    peer.send(request("retry")).await;
+    assert_eq!(peer.response("retry").await["status"], "Accepted");
+    let retry = peer.call("TransactionEvent").await;
+    assert_eq!(retry[3]["idToken"]["idToken"], "retry");
+    peer.reply(&retry, accepted_start_response(protocol)).await;
+    peer.send(request("another")).await;
+    assert_eq!(peer.response("another").await["status"], "Rejected");
+    let snapshot = peer.handle.observations().snapshot();
+    let tx = snapshot.connectors[&1].transaction.as_ref().unwrap();
+    assert!(tx.authorization_accepted);
+    peer.finish().await;
   }
 }
 

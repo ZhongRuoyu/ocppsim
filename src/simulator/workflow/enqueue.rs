@@ -519,6 +519,10 @@ impl Engine {
       local_tx_id: request.local_tx_id,
       event_type: request.event_type,
       seq_no: transaction.seq_no,
+      credential_generation: request
+        .id_token
+        .as_ref()
+        .map(|_| transaction.credential_generation),
     };
     self.try_enqueue_call(action, payload, context)
   }
