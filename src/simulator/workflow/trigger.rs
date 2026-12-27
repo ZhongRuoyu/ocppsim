@@ -7,6 +7,17 @@ use super::super::{
 };
 
 impl Engine {
+  /// Bypasses the retry delay while keeping registration tied to one boot.
+  fn trigger_boot_notification(&mut self) -> Result<ResponseStatus> {
+    if self.boot_request_pending_or_queued() {
+      return Ok(ResponseStatus::Rejected);
+    }
+    let first_triggered = self.queue.len();
+    self.queue_boot_with_registration_state()?;
+    self.mark_triggered_calls(first_triggered);
+    Ok(ResponseStatus::Accepted)
+  }
+
   /// Handles OCPP 1.6 `TriggerMessage.req` by enqueueing requested messages.
   pub(in crate::simulator) fn trigger_message_v1_6_standard(
     &mut self,
@@ -16,7 +27,7 @@ impl Engine {
     let first_triggered = self.queue.len();
     match requested {
       TriggerMessage_V1_6::BootNotification => {
-        self.queue_boot_with_registration_state()?;
+        return self.trigger_boot_notification();
       }
       TriggerMessage_V1_6::DiagnosticsStatusNotification => {
         self.enqueue_diagnostics_status_notification(
@@ -49,7 +60,7 @@ impl Engine {
     let first_triggered = self.queue.len();
     match requested {
       ExtendedTriggerMessage_V1_6::BootNotification => {
-        self.queue_boot_with_registration_state()?;
+        return self.trigger_boot_notification();
       }
       ExtendedTriggerMessage_V1_6::FirmwareStatusNotification => {
         self.enqueue_firmware_status_notification("Idle", None);
@@ -83,7 +94,7 @@ impl Engine {
     let first_triggered = self.queue.len();
     match requested {
       TriggerMessage_V2_X::BootNotification => {
-        self.queue_boot_with_registration_state()?;
+        return self.trigger_boot_notification();
       }
       TriggerMessage_V2_X::FirmwareStatusNotification => {
         self.enqueue_firmware_status_notification("Idle", None);

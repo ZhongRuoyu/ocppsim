@@ -5,6 +5,13 @@ use crate::ocpp::{OcppFrame, build_call};
 use super::ws_lifecycle::{in_memory_ws_pair, read_ocpp_frame};
 use super::*;
 
+const TRIGGERS: [(OcppVersion, &str); 4] = [
+  (OcppVersion::V1_6, "TriggerMessage"),
+  (OcppVersion::V1_6, "ExtendedTriggerMessage"),
+  (OcppVersion::V2_0_1, "TriggerMessage"),
+  (OcppVersion::V2_1, "TriggerMessage"),
+];
+
 #[test]
 fn failed_boot_requests_retry_after_backoff() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
@@ -134,14 +141,51 @@ fn zero_boot_interval_uses_backoff_and_trigger_bypasses_it() {
   }
 }
 
+/// Requests a boot and returns the CSMS trigger response.
+async fn trigger_boot(station: &mut Engine, action: &str, id: &str) -> Value {
+  let (mut write, _read, _server_write, mut server_read) =
+    in_memory_ws_pair().await;
+  let payload = json!({"requestedMessage": "BootNotification"});
+  station
+    .handle_ws_text(build_call(id, action, &payload), &mut write)
+    .await
+    .unwrap();
+  let OcppFrame::CallResult { payload, .. } =
+    read_ocpp_frame(&mut server_read).await
+  else {
+    panic!("expected trigger response");
+  };
+  payload
+}
+
+#[tokio::test]
+async fn triggered_boot_rejects_an_outstanding_boot() {
+  for (protocol, action) in TRIGGERS {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    station.connected = true;
+    station.enqueue_boot_with_registration_state().unwrap();
+    let response = trigger_boot(&mut station, action, "queued").await;
+    assert_eq!(response["status"], "Rejected");
+    assert_eq!(station.queue.len(), 1);
+
+    let (mut write, _read, _server_write, _server_read) =
+      in_memory_ws_pair().await;
+    station.try_send_next(&mut write).await.unwrap();
+    let response = trigger_boot(&mut station, action, "pending").await;
+    assert_eq!(response["status"], "Rejected");
+    assert!(station.queue.is_empty());
+    assert_eq!(
+      station.boot_registration_status,
+      BootRegistrationStatus::AwaitingResponse
+    );
+    station.handle_disconnect("boot interrupted");
+    assert!(station.last_boot_notification_payload.is_none());
+  }
+}
+
 #[tokio::test]
 async fn pending_registration_sends_only_explicitly_triggered_reports() {
-  for (protocol, action) in [
-    (OcppVersion::V1_6, "TriggerMessage"),
-    (OcppVersion::V1_6, "ExtendedTriggerMessage"),
-    (OcppVersion::V2_0_1, "TriggerMessage"),
-    (OcppVersion::V2_1, "TriggerMessage"),
-  ] {
+  for (protocol, action) in TRIGGERS {
     let (mut write, _read, _server_write, mut server_read) =
       in_memory_ws_pair().await;
     let mut simulator = simulator_for_tests_with_protocol(protocol);
