@@ -38,6 +38,8 @@ These flags configure the connection target.
 After the terminal UI opens, type `connect` to open the WebSocket connection.
 
 By default, direct mode appends the charge point ID to the WebSocket URL path.
+In this mode, IDs cannot be a single or double dot or contain tabs, carriage
+returns, or line feeds because URL construction would change the identity.
 Use `--no-append-cp-id` when the CSMS endpoint already includes the final path.
 Charge point ids must be non-empty.
 For OCPP 2.0.1 and 2.1, ids are limited to 48 characters and cannot contain

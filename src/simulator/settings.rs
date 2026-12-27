@@ -613,6 +613,24 @@ NumberOfConnectors = 2
   }
 
   #[test]
+  fn appended_identity_must_survive_url_encoding() {
+    for id in [".", "..", "A\nB", "A\rB", "A\tB"] {
+      let builder =
+        SimulatorSettings::builder().connection("ws://localhost/ocpp", id);
+      assert!(builder.clone().build().is_err());
+      assert!(builder.append_cp_id(false).build().is_ok());
+    }
+    let settings = SimulatorSettings::builder()
+      .connection("ws://localhost/ocpp/", "A/B%2F")
+      .build()
+      .unwrap();
+    assert_eq!(
+      settings.config.connection_url().unwrap().path(),
+      "/ocpp/A%2FB%252F"
+    );
+  }
+
+  #[test]
   fn target_and_tls_prerequisites_are_validated_without_file_reads() {
     let builder = SimulatorSettings::builder()
       .connection("wss://localhost/ocpp", "CP-1")

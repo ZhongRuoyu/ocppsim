@@ -535,6 +535,12 @@ pub(crate) fn validate_charge_point_identity(
   if cp_id.is_empty() {
     bail!("charge point ID must not be empty.");
   }
+  // URL path construction skips dot segments and strips tabs and newlines.
+  if config.append_cp_id
+    && (matches!(cp_id, "." | "..") || cp_id.contains(['\t', '\n', '\r']))
+  {
+    bail!("charge point ID cannot be preserved as a URL path segment.");
+  }
 
   let is_v2_x =
     matches!(config.protocol, OcppVersion::V2_0_1 | OcppVersion::V2_1);
