@@ -8,16 +8,16 @@ use super::super::payloads::{
 };
 use super::super::support::payload_integer;
 use super::super::{
-  ChargingRateUnit, ConfigurationOrigin, Engine, LogLevel, ResponseStatus,
-  Result, Value, VariableAttributeType, anyhow, normalize_identifier,
-  now_timestamp,
+  ChargingRateUnit, ConfigurationKey, ConfigurationOrigin, Engine, LogLevel,
+  ResponseStatus, Result, Value, VariableAttributeType, anyhow,
+  normalize_identifier, now_timestamp, required_u64_field,
 };
 use super::request::{
   AvailabilityRequest, CancelReservationRequest,
   ClearChargingProfileRequest_V2_X, CompositeScheduleRequest_V2_X,
   DataTransferRequest_V2_X, ReserveNowRequest_V2_X, SendLocalListRequest_V2_X,
   SetChargingProfileRequest_V2_X, UnlockConnectorRequest_V2_X,
-  UpdateFirmwareRequest_V2_X,
+  UpdateFirmwareRequest_V2_X, optional_string_field,
 };
 use crate::sensitive::redact_url_secrets;
 
@@ -94,7 +94,15 @@ impl Engine {
     let mut results = Vec::with_capacity(entries.len());
 
     for entry in entries {
-      results.push(self.get_variable_result_v2_x(entry)?);
+      let (key, mut result) = self.resolve_variable(entry)?;
+      if let Some(key) = key {
+        if key.is_sensitive() {
+          result.attribute_status = ResponseStatus::Rejected.as_str();
+        } else {
+          result.attribute_value = Some(self.configuration[&key].value.clone());
+        }
+      }
+      results.push(result);
     }
 
     Ok(to_value(&GetVariables_V2_X_Response {
@@ -116,14 +124,26 @@ impl Engine {
     }
     // Validate every entry before applying writes that can restart transport
     // or heartbeat tasks. A malformed batch must leave configuration intact.
-    let entries = entries
-      .iter()
-      .map(SetVariableEntry::parse)
-      .collect::<Result<Vec<_>>>()?;
-    let results = entries
-      .into_iter()
-      .map(|entry| self.set_variable_result_v2_x(entry))
-      .collect();
+    let mut writes = Vec::with_capacity(entries.len());
+    for entry in entries {
+      let (key, result) = self.resolve_variable(entry)?;
+      let value = entry
+        .get("attributeValue")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+          anyhow!("setVariableData.attributeValue is required.")
+        })?;
+      writes.push((key, value, result));
+    }
+    let mut results = Vec::with_capacity(writes.len());
+    for (key, value, mut result) in writes {
+      if let Some(key) = key {
+        result.attribute_status = self
+          .set_configuration_value(key, value, ConfigurationOrigin::Csms)
+          .as_str();
+      }
+      results.push(result);
+    }
 
     Ok(to_value(&SetVariables_V2_X_Response {
       set_variable_result: results,
@@ -277,153 +297,98 @@ impl Engine {
     }))
   }
 
-  /// Reads one variable and rejects attempts to retrieve credentials.
-  fn get_variable_result_v2_x(
+  /// Resolves a complete device model address for both reads and writes.
+  /// Unsupported addresses get per-entry results. Malformed descriptors
+  /// fail the request before any configuration change.
+  fn resolve_variable(
     &self,
     entry: &Value,
-  ) -> Result<VariableResult_V2_X> {
-    let component = variable_component(entry)?;
-    let variable = variable_name(entry)?;
-    let attribute_type = variable_attribute_type(entry);
-    let base = VariableResult_V2_X::from_entry(
-      entry,
-      ResponseStatus::UnknownVariable.as_str(),
+  ) -> Result<(Option<ConfigurationKey>, VariableResult_V2_X)> {
+    let component = default_instance_name(entry, "component")?;
+    let variable = default_instance_name(entry, "variable")?;
+    check_descriptor_fields(
+      &entry["component"],
+      &["name", "instance", "evse"],
     )?;
-
-    if !is_supported_variable_component(component) {
-      return Ok(VariableResult_V2_X {
-        attribute_status: ResponseStatus::UnknownComponent.as_str(),
-        ..base
-      });
-    }
-    if !is_supported_variable_attribute(attribute_type) {
-      return Ok(VariableResult_V2_X {
-        attribute_status: ResponseStatus::NotSupportedAttributeType.as_str(),
-        ..base
-      });
-    }
-    if let Some((key, configuration)) = self.configuration_entry(variable) {
-      if key == super::super::ConfigurationKey::BasicAuthPassword
-        || key == super::super::ConfigurationKey::AuthorizationKey
-      {
-        return Ok(VariableResult_V2_X {
-          attribute_status: ResponseStatus::Rejected.as_str(),
-          ..base
-        });
+    check_descriptor_fields(&entry["variable"], &["name", "instance"])?;
+    let attribute = optional_string_field(entry, "attributeType")?
+      .as_deref()
+      .map_or(
+        Some(VariableAttributeType::Actual),
+        VariableAttributeType::parse,
+      )
+      .ok_or_else(|| anyhow!("Invalid attributeType."))?;
+    let evse = entry["component"].get("evse");
+    if let Some(evse) = evse {
+      check_descriptor_fields(evse, &["id", "connectorId"])?;
+      required_u64_field(evse, "id")?;
+      if evse.get("connectorId").is_some() {
+        required_u64_field(evse, "connectorId")?;
       }
-      return Ok(VariableResult_V2_X {
-        attribute_status: ResponseStatus::Accepted.as_str(),
-        attribute_value: Some(configuration.value.clone()),
-        ..base
-      });
     }
 
-    Ok(base)
-  }
-
-  /// Applies a supported variable write and returns the per-entry result.
-  fn set_variable_result_v2_x(
-    &mut self,
-    entry: SetVariableEntry<'_>,
-  ) -> VariableResult_V2_X {
-    let SetVariableEntry {
-      component,
-      variable,
-      attribute_type,
-      attribute_value,
-      result: base,
-    } = entry;
-
-    if !is_supported_variable_component(component) {
-      return VariableResult_V2_X {
-        attribute_status: ResponseStatus::UnknownComponent.as_str(),
-        ..base
-      };
-    }
-    if !is_supported_variable_attribute(attribute_type) {
-      return VariableResult_V2_X {
-        attribute_status: ResponseStatus::NotSupportedAttributeType.as_str(),
-        ..base
-      };
-    }
-
-    let Some(configuration_key) = self.configuration_key(variable) else {
-      return base;
+    let key = variable.and_then(|name| self.configuration_key(name));
+    let status = if evse.is_some()
+      || !component.is_some_and(is_supported_variable_component)
+    {
+      ResponseStatus::UnknownComponent
+    } else if key.is_none() {
+      ResponseStatus::UnknownVariable
+    } else if matches!(
+      attribute,
+      VariableAttributeType::MinSet | VariableAttributeType::MaxSet
+    ) {
+      ResponseStatus::NotSupportedAttributeType
+    } else {
+      ResponseStatus::Accepted
     };
-    VariableResult_V2_X {
-      attribute_status: self
-        .set_configuration_value(
-          configuration_key,
-          attribute_value,
-          ConfigurationOrigin::Csms,
-        )
-        .as_str(),
-      ..base
+    let result = VariableResult_V2_X::from_entry(entry, status.as_str())?;
+    Ok((key.filter(|_| status == ResponseStatus::Accepted), result))
+  }
+}
+
+/// Checks the fields copied verbatim into variable responses.
+/// Only `customData` allows arbitrary vendor fields.
+fn check_descriptor_fields(value: &Value, fields: &[&str]) -> Result<()> {
+  let object = value
+    .as_object()
+    .ok_or_else(|| anyhow!("Expected a descriptor."))?;
+  for (key, item) in object {
+    if key == "customData" {
+      if item["vendorId"]
+        .as_str()
+        .is_none_or(|id| id.chars().count() > 255)
+      {
+        return Err(anyhow!("Invalid descriptor customData.vendorId."));
+      }
+    } else if !fields.contains(&key.as_str()) {
+      return Err(anyhow!("Unknown variable descriptor field."));
     }
   }
+  Ok(())
 }
 
-/// Parsed device model write paired with its response metadata.
-struct SetVariableEntry<'a> {
-  /// Name of the component that owns the variable.
-  component: &'a str,
-  /// Name used to look up the corresponding OCPP key.
-  variable: &'a str,
-  /// Requested attribute, or `None` for an unknown token.
-  attribute_type: Option<VariableAttributeType>,
-  /// Text supplied for the configuration write.
-  attribute_value: &'a str,
-  /// Response template preserving the request's component and variable.
-  result: VariableResult_V2_X,
-}
-
-impl<'a> SetVariableEntry<'a> {
-  /// Extracts the requested write and prepares an unknown-variable result.
-  fn parse(entry: &'a Value) -> Result<Self> {
-    Ok(Self {
-      component: variable_component(entry)?,
-      variable: variable_name(entry)?,
-      attribute_type: variable_attribute_type(entry),
-      attribute_value: entry
-        .get("attributeValue")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-          anyhow!("setVariableData.attributeValue is required.")
-        })?,
-      result: VariableResult_V2_X::from_entry(
-        entry,
-        ResponseStatus::UnknownVariable.as_str(),
-      )?,
-    })
+/// Returns the component or variable name for the default instance.
+/// An omitted or empty instance selects that default.
+fn default_instance_name<'a>(
+  entry: &'a Value,
+  field: &str,
+) -> Result<Option<&'a str>> {
+  let descriptor = &entry[field];
+  let name = descriptor["name"]
+    .as_str()
+    .ok_or_else(|| anyhow!("{field}.name is required."))?;
+  let instance = optional_string_field(descriptor, "instance")?;
+  // Both responses echo even unsupported addresses. Reject malformed
+  // selectors before a valid sibling in the same batch can take effect.
+  if name.chars().count() > 50
+    || instance.as_ref().is_some_and(|id| id.chars().count() > 50)
+  {
+    return Err(anyhow!(
+      "{field} name and instance must fit in 50 characters."
+    ));
   }
-}
-
-/// Borrows the required component name from a variable request.
-fn variable_component(entry: &Value) -> Result<&str> {
-  entry
-    .get("component")
-    .and_then(Value::as_object)
-    .and_then(|component| component.get("name"))
-    .and_then(Value::as_str)
-    .ok_or_else(|| anyhow!("component.name is required."))
-}
-
-/// Borrows the required variable name from a device model entry.
-fn variable_name(entry: &Value) -> Result<&str> {
-  entry
-    .get("variable")
-    .and_then(Value::as_object)
-    .and_then(|variable| variable.get("name"))
-    .and_then(Value::as_str)
-    .ok_or_else(|| anyhow!("variable.name is required."))
-}
-
-/// Parses a named attribute and defaults to `Actual` without a string token.
-fn variable_attribute_type(entry: &Value) -> Option<VariableAttributeType> {
-  entry.get("attributeType").and_then(Value::as_str).map_or(
-    Some(VariableAttributeType::Actual),
-    VariableAttributeType::parse,
-  )
+  Ok(instance.is_none_or(|name| name.is_empty()).then_some(name))
 }
 
 /// Recognizes station and security controller component aliases.
@@ -431,15 +396,5 @@ fn is_supported_variable_component(component: &str) -> bool {
   matches!(
     normalize_identifier(component).as_str(),
     "chargingstation" | "securityctrl" | "securityctrlr"
-  )
-}
-
-/// Checks whether the request targets an actual or target value.
-fn is_supported_variable_attribute(
-  attribute_type: Option<VariableAttributeType>,
-) -> bool {
-  matches!(
-    attribute_type,
-    Some(VariableAttributeType::Actual | VariableAttributeType::Target)
   )
 }

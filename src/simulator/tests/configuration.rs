@@ -513,6 +513,45 @@ fn assert_get_variables_reads_configuration(simulator: &Engine, schema: &str) {
 }
 
 #[test]
+fn variable_addresses_must_fit_the_echoed_descriptors() {
+  for_each_v2_x_simulator(|protocol, mut station| {
+    let heartbeat = ConfigurationKey::HeartbeatInterval;
+    let before = station.configuration[&heartbeat].clone();
+    for field in ["component", "variable"] {
+      for key in ["name", "instance"] {
+        let mut entry = get_variable_data("HeartbeatInterval");
+        // Schema lengths are in characters, including multibyte names.
+        entry[field][key] = json!("\u{00e9}".repeat(50));
+        let result = station
+          .get_variables_v2_x(&json!({"getVariableData":[entry]}))
+          .unwrap();
+        assert_eq!(result["getVariableResult"][0][field], entry[field]);
+        assert_schema_valid(
+          &schema_path(v2_x_schema_dir(protocol), "GetVariablesResponse.json"),
+          &result,
+        );
+
+        entry[field][key] = json!("x".repeat(51));
+        assert!(
+          station
+            .get_variables_v2_x(&json!({"getVariableData":[entry]}))
+            .is_err()
+        );
+        entry["attributeValue"] = json!("19");
+        assert!(
+          station
+            .set_variables_v2_x(&json!({"setVariableData":[
+              set_variable_data("HeartbeatInterval", "17"), entry
+            ]}))
+            .is_err()
+        );
+        assert_eq!(station.configuration[&heartbeat], before);
+      }
+    }
+  });
+}
+
+#[test]
 fn get_variables_v2_x_reports_component_and_attribute_errors() {
   for_each_v2_x_simulator(|protocol, simulator| {
     let response = simulator

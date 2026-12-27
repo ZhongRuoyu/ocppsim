@@ -4,9 +4,9 @@ use super::super::types::{
   SecurityProfileFallback, SecurityReconnectPlan, StopState,
 };
 use super::super::{
-  CertificateType, ConfigurationEntry, ConfigurationKey, ConfigurationOrigin,
-  ConnectorState, ConnectorStatus, Engine, OcppVersion, PendingContext,
-  ResponseStatus, Result, TransactionState, TxEventType, anyhow,
+  CertificateType, ConfigurationKey, ConfigurationOrigin, ConnectorState,
+  ConnectorStatus, Engine, OcppVersion, PendingContext, ResponseStatus, Result,
+  TransactionState, TxEventType, anyhow,
 };
 use super::configuration::validate_configuration_value;
 use crate::ocpp::{
@@ -335,27 +335,6 @@ impl Engine {
       entry.origin = origin;
       self.snapshot_changes.configuration.insert(key);
     }
-  }
-
-  /// Finds a configuration entry by case-insensitive variable name.
-  pub(in crate::simulator) fn configuration_entry(
-    &self,
-    variable: &str,
-  ) -> Option<(ConfigurationKey, &ConfigurationEntry)> {
-    let key = ConfigurationKey::parse(variable)?;
-    if matches!(
-      key,
-      ConfigurationKey::AuthorizationKey | ConfigurationKey::BasicAuthPassword
-    ) {
-      return self
-        .configuration
-        .get_key_value(&key)
-        .map(|(key, value)| (*key, value));
-    }
-    self
-      .configuration
-      .get_key_value(&key)
-      .map(|(key, value)| (*key, value))
   }
 
   /// Finds the canonical configuration key for a variable name.

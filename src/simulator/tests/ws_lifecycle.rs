@@ -1971,10 +1971,127 @@ async fn v1_6_update_firmware_returns_not_supported_for_whitepaper() {
 }
 
 #[tokio::test]
+async fn variable_scope_is_checked_for_each_read_and_write() {
+  for protocol in v2_x_protocols() {
+    for strict in [false, true] {
+      let (mut write, _read, _server_write, mut server_read) =
+        in_memory_ws_pair().await;
+      let mut station = simulator_for_tests_with_protocol(protocol);
+      station.config.strict = strict;
+      station.connected = true;
+      let mut entries = vec![set_variable_data("HeartbeatInterval", "17"); 6];
+      entries[0]["component"]["evse"] = json!({"id":9});
+      entries[0]["component"]["evse"]["customData"] =
+        json!({"vendorId":"test", "extension":true});
+      entries[1]["component"]["evse"] = json!({"id":1, "connectorId":1});
+      entries[2]["component"]["instance"] = json!("other");
+      entries[3]["variable"]["instance"] = json!("other");
+      entries[4] = set_variable_data("BasicAuthPassword", "0123456789abcdef");
+      entries[4]["component"] =
+        json!({"name":"SecurityCtrlr", "evse":{"id":0}});
+      entries[5] = set_variable_data("MeterValueSampleInterval", "37");
+      entries[5]["component"]["instance"] = json!("");
+      entries[5]["variable"]["instance"] = json!("");
+      let previous =
+        station.configuration[&ConfigurationKey::HeartbeatInterval].clone();
+
+      for (action, data, result) in [
+        ("SetVariables", "setVariableData", "setVariableResult"),
+        ("GetVariables", "getVariableData", "getVariableResult"),
+      ] {
+        station
+          .handle_incoming_call(
+            &mut write,
+            action,
+            action,
+            json!({(data):entries}),
+          )
+          .await
+          .unwrap();
+        let OcppFrame::CallResult { payload, .. } =
+          read_ocpp_frame(&mut server_read).await
+        else {
+          panic!("expected {action} results");
+        };
+        assert_schema_valid(
+          &schema_path(
+            v2_x_schema_dir(protocol),
+            &format!("{action}Response.json"),
+          ),
+          &payload,
+        );
+        let results = payload[result].as_array().unwrap();
+        assert_eq!(results.len(), entries.len());
+        for (i, entry) in entries.iter_mut().enumerate() {
+          let expected = match i {
+            3 => "UnknownVariable",
+            5 => "Accepted",
+            _ => "UnknownComponent",
+          };
+          assert_eq!(results[i]["attributeStatus"], expected);
+          assert_eq!(results[i]["component"], entry["component"]);
+          assert_eq!(results[i]["variable"], entry["variable"]);
+          if i == 5 && action == "GetVariables" {
+            assert_eq!(results[i]["attributeValue"], "37");
+          } else {
+            assert!(results[i].get("attributeValue").is_none());
+          }
+          entry.as_object_mut().unwrap().remove("attributeValue");
+        }
+      }
+      assert_eq!(
+        station.configuration[&ConfigurationKey::HeartbeatInterval],
+        previous
+      );
+      assert!(station.security.basic_auth_password.is_none());
+      assert!(station.security.pending_reconnect.is_none());
+      assert!(station.security.events.is_empty());
+    }
+  }
+}
+
+#[tokio::test]
 async fn malformed_set_variables_batch_has_no_side_effects() {
   for protocol in v2_x_protocols() {
     for malformed in [
       json!({}),
+      json!({
+        "component":{"name":"ChargingStation", "instance":"x".repeat(51)},
+        "variable":{"name":"HeartbeatInterval"}, "attributeValue":"5"
+      }),
+      json!({
+        "component":{"name":"ChargingStation"}, "attributeType":"Other",
+        "variable":{"name":"HeartbeatInterval"}, "attributeValue":"5"
+      }),
+      json!({
+        "component":{"name":"ChargingStation"},
+        "variable":{"name":"HeartbeatInterval","evse":{"id":1}},
+        "attributeValue":"5"
+      }),
+      json!({
+        "component":{"name":"ChargingStation",
+          "evse":{"id":1,"customData":{"vendorId":"x".repeat(256)}}},
+        "variable":{"name":"HeartbeatInterval"}, "attributeValue":"5"
+      }),
+      json!({
+        "component":{"name":"ChargingStation", "evse":{}},
+        "variable":{"name":"HeartbeatInterval"}, "attributeValue":"5"
+      }),
+      json!({
+        "component":{
+          "name":"ChargingStation", "evse":{"id":1, "connectorId":"1"}
+        },
+        "variable":{"name":"HeartbeatInterval"}, "attributeValue":"5"
+      }),
+      json!({
+        "component":{"name":"ChargingStation", "instance":1},
+        "variable":{"name":"HeartbeatInterval"}, "attributeValue":"5"
+      }),
+      json!({
+        "component":{"name":"ChargingStation"},
+        "variable":{"name":"HeartbeatInterval", "instance":null},
+        "attributeValue":"5"
+      }),
       json!({
         "component": { "name": "ChargingStation" },
         "variable": { "name": "HeartbeatInterval" },

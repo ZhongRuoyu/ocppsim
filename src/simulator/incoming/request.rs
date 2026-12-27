@@ -601,7 +601,7 @@ fn required_i64_any_field(payload: &Value, fields: &[&str]) -> Option<i64> {
 }
 
 /// Copies an optional string and rejects present values of other types.
-fn optional_string_field(
+pub(super) fn optional_string_field(
   payload: &Value,
   field: &str,
 ) -> Result<Option<String>> {

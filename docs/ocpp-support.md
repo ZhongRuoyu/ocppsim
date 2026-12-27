@@ -299,8 +299,16 @@ password changes use the backwards-compatible `SecurityCtrlr` mapping.
 
 Supported variable attribute types are `Actual` and `Target`.
 `MinSet` and `MaxSet` return `NotSupportedAttributeType`.
-Unknown components return `UnknownComponent`, and unknown variables return
-`UnknownVariable`.
+These components and variables exist only at station scope.
+Unknown components, EVSE selectors and named component instances return
+`UnknownComponent`.
+Unknown variables and named variable instances return `UnknownVariable`.
+An empty instance selects the unnamed default.
+Valid entries in a batch still apply alongside unsupported entries.
+Malformed descriptors prevent the entire batch from being applied.
+Even in permissive mode, names and instances must fit the 50-character
+response fields, and an explicit attribute type must be a known enum value.
+Descriptor extensions belong in `customData` with a valid `vendorId`.
 Read-only variables reject writes.
 
 The local `config list`, `config get`, and `config set` commands use the same
