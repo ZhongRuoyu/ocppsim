@@ -12,6 +12,7 @@ use super::super::payloads::{
   StatusPayload, TransactionEvent_V2_X_Request, TransactionInfoPayload,
   to_value,
 };
+use super::super::types::StopState;
 use super::super::{
   BootReason, ConnectorState, ConnectorStatus, Engine, IdTokenType, LogLevel,
   OcppVersion, OutgoingAction, PendingContext, QueuedCall, ReadingContext,
@@ -497,6 +498,7 @@ impl Engine {
     self.ensure_transaction_can_queue_event(
       request.connector,
       request.local_tx_id,
+      request.event_type,
     )?;
     let action = OutgoingAction::TransactionEvent.as_str();
     self.ensure_outbound_queue_capacity(action)?;
@@ -688,6 +690,7 @@ impl Engine {
       transaction_id: state
         .transaction
         .as_ref()
+        .filter(|tx| tx.stop != StopState::Uncertain)
         .and_then(|transaction| transaction.v1_6_transaction_id),
       meter_value: vec![MeterValueEntry {
         timestamp,

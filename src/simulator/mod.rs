@@ -1612,6 +1612,7 @@ impl Engine {
       queue.push_front(call);
     }
     if let Some(pending) = self.pending.take() {
+      self.mark_stop_uncertain(&pending.call.context);
       queue.push_front(pending.call);
     }
     if self.boot_registration_status == BootRegistrationStatus::AwaitingResponse
@@ -1719,6 +1720,7 @@ impl Engine {
       )
       .await
     {
+      self.mark_stop_uncertain(&call.context);
       if let Some(operation) = &call.operation {
         self.publish_state();
         let kind = error
@@ -1795,6 +1797,7 @@ impl Engine {
       return;
     };
 
+    self.mark_stop_uncertain(&pending.call.context);
     self.observe_timeout(&pending);
     let action = &pending.call.action;
     let message_id = &pending.message_id;

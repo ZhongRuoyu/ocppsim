@@ -1,6 +1,8 @@
 //! Maintains live configuration, charging limits, and connector state.
 
-use super::super::types::{SecurityProfileFallback, SecurityReconnectPlan};
+use super::super::types::{
+  SecurityProfileFallback, SecurityReconnectPlan, StopState,
+};
 use super::super::{
   CertificateType, ConfigurationEntry, ConfigurationKey, ConfigurationOrigin,
   ConnectorState, ConnectorStatus, Engine, OcppVersion, PendingContext,
@@ -479,10 +481,20 @@ impl Engine {
     &self,
     connector: u16,
     local_tx_id: u64,
+    event_type: TxEventType,
   ) -> Result<()> {
+    let uncertain = self
+      .connector_ref(connector)?
+      .transaction
+      .as_ref()
+      .is_some_and(|tx| {
+        tx.local_id == local_tx_id && tx.stop == StopState::Uncertain
+      });
     let reason = if self.has_local_only_transaction(connector) {
       "started offline"
-    } else if self.transaction_end_pending(connector, local_tx_id) {
+    } else if self.transaction_end_pending(connector, local_tx_id)
+      || (uncertain && event_type != TxEventType::Ended)
+    {
       "is already ending"
     } else {
       return Ok(());
@@ -629,32 +641,42 @@ impl Engine {
     Ok(())
   }
 
+  /// Retires rollback state when the CSMS may already have ended the
+  /// session. A later retry cannot establish that the first stop failed.
+  pub(in crate::simulator) fn mark_stop_uncertain(
+    &mut self,
+    context: &PendingContext,
+  ) {
+    if let Some((connector, local_tx_id)) = context.stop_target()
+      && let Ok(state) = self.connector_mut(connector)
+      && let Some(tx) = &mut state.transaction
+      && tx.local_id == local_tx_id
+    {
+      // Retain a suspension imposed by authorization or a charging limit.
+      // An explicit status override has already released the transition.
+      if let StopState::Reversible(previous) = tx.stop
+        && (tx.deauthorized || previous == ConnectorStatus::SuspendedEvse)
+      {
+        state.status = ConnectorStatus::SuspendedEvse;
+      }
+      tx.stop = StopState::Uncertain;
+    }
+  }
+
   /// Undoes only the Finishing transition of a failed or unsent stop.
   pub(in crate::simulator) fn roll_back_stop(
     &mut self,
     context: &PendingContext,
   ) {
-    let (PendingContext::StopTxV1_6 {
-      connector,
-      local_tx_id,
-    }
-    | PendingContext::TxEvent {
-      connector,
-      local_tx_id,
-      event_type: TxEventType::Ended,
-      ..
-    }) = *context
-    else {
-      return;
-    };
-    // Multiple 1.6 stops can share the same transition. Only unwind the
-    // last attempt, never a stop whose delivery is still uncertain.
-    if !self.transaction_end_pending(connector, local_tx_id)
+    // Multiple 1.6 stops can share the same transition.
+    if let Some((connector, local_tx_id)) = context.stop_target()
+      && !self.transaction_end_pending(connector, local_tx_id)
       && let Ok(state) = self.connector_mut(connector)
       && let Some(tx) = &mut state.transaction
       && tx.local_id == local_tx_id
-      && let Some(previous) = tx.stop_rollback_status.take()
+      && let StopState::Reversible(previous) = tx.stop
     {
+      tx.stop = StopState::Idle;
       state.status = if tx.deauthorized {
         ConnectorStatus::SuspendedEvse
       } else {
@@ -808,10 +830,11 @@ impl Engine {
     };
     // Limits only affect charging and station-imposed suspension. During a
     // stop, update the phase to restore without changing the visible state.
-    let phase = tx
-      .stop_rollback_status
-      .as_mut()
-      .unwrap_or(&mut state.status);
+    let phase = match &mut tx.stop {
+      StopState::Idle => &mut state.status,
+      StopState::Reversible(previous) => previous,
+      StopState::Uncertain => return Ok(()),
+    };
     if !matches!(
       phase,
       ConnectorStatus::Charging
@@ -822,7 +845,7 @@ impl Engine {
       return Ok(());
     }
     *phase = target;
-    if tx.stop_rollback_status.is_some() {
+    if matches!(tx.stop, StopState::Reversible(_)) {
       return Ok(());
     }
     self.enqueue_status_notification(connector)?;

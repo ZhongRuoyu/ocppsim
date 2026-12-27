@@ -394,8 +394,10 @@ impl Engine {
   /// An invalid response envelope can still identify its originating request.
   /// Leave unidentifiable traffic and unsolicited calls independent.
   fn reject_malformed_response(&mut self, text: &str) {
-    let Some(pending) =
-      self.pending.as_ref().filter(|p| p.has_observable_outcome())
+    let Some(pending) = self
+      .pending
+      .as_ref()
+      .filter(|p| p.requires_response_validation())
     else {
       return;
     };
@@ -593,15 +595,15 @@ impl Engine {
         "A TransactionEvent with idToken requires idTokenInfo.status.".into(),
       ));
     }
-    let observable = pending.has_observable_outcome();
-    if !self.config.strict && !observable {
+    let required = pending.requires_response_validation();
+    if !self.config.strict && !required {
       return None;
     }
     let action = pending.call.action.clone();
 
     match self.validate_incoming_response_schema(&action, payload) {
       Ok(IncomingResponseSchemaValidation::Valid) => None,
-      Ok(IncomingResponseSchemaValidation::MissingSchema) if observable => {
+      Ok(IncomingResponseSchemaValidation::MissingSchema) if required => {
         Some((action, "No response schema is available.".to_owned()))
       }
       Ok(IncomingResponseSchemaValidation::MissingSchema) => {

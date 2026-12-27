@@ -348,7 +348,11 @@ impl Engine {
       ));
     }
     let local_tx_id = transaction.local_id;
-    self.ensure_transaction_can_queue_event(connector, local_tx_id)?;
+    self.ensure_transaction_can_queue_event(
+      connector,
+      local_tx_id,
+      TxEventType::Updated,
+    )?;
     let next_event = self.next_queued_transaction_event(connector, local_tx_id);
     let trigger = TransactionTriggerReason::RemoteStart;
     if let Some((index, _)) = next_event

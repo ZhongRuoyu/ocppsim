@@ -577,6 +577,17 @@ pub(in crate::simulator) struct ConnectorState {
   pub(in crate::simulator) transaction: Option<TransactionState>,
 }
 
+/// Tracks whether an unsuccessful stop can still undo its transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::simulator) enum StopState {
+  /// No stop owns the current connector status.
+  Idle,
+  /// A queued stop or outstanding exchange owns the previous phase.
+  Reversible(ConnectorStatus),
+  /// A write may have reached the CSMS without a usable reply.
+  Uncertain,
+}
+
 /// Identities and delivery progress of a single charging session.
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct TransactionState {
@@ -587,9 +598,8 @@ pub(in crate::simulator) struct TransactionState {
   pub(in crate::simulator) start_protocol: OcppVersion,
   /// Status before the start or the latest explicit override during it.
   pub(in crate::simulator) start_rollback_status: ConnectorStatus,
-  /// Underlying phase while a stop owns the Finishing transition.
-  /// Explicit status changes supersede it, even a new Finishing status.
-  pub(in crate::simulator) stop_rollback_status: Option<ConnectorStatus>,
+  /// Stop delivery and rollback state, independent of explicit statuses.
+  pub(in crate::simulator) stop: StopState,
   /// Transaction number allocated within this simulator instance.
   pub(in crate::simulator) local_id: u64,
   /// Station-generated UUID used on OCPP 2.x requests.
@@ -650,11 +660,12 @@ pub(in crate::simulator) struct PendingCall {
 }
 
 impl PendingCall {
-  /// An automatic boot reports its outcome through registration state even
-  /// when no caller is waiting on a receipt.
-  pub(in crate::simulator) fn has_observable_outcome(&self) -> bool {
+  /// Requires a usable reply for receipts, registration and transaction
+  /// completion, including stops initiated by the CSMS or the simulator.
+  pub(in crate::simulator) fn requires_response_validation(&self) -> bool {
     self.call.operation.is_some()
       || matches!(self.call.context, PendingContext::Boot)
+      || self.call.context.stop_target().is_some()
   }
 }
 
@@ -734,6 +745,25 @@ pub(in crate::simulator) enum PendingContext {
     /// Sequence reserved for this event.
     seq_no: u64,
   },
+}
+
+impl PendingContext {
+  /// Identifies the session targeted by a stop in either wire format.
+  pub(in crate::simulator) fn stop_target(&self) -> Option<(u16, u64)> {
+    match *self {
+      Self::StopTxV1_6 {
+        connector,
+        local_tx_id,
+      }
+      | Self::TxEvent {
+        connector,
+        local_tx_id,
+        event_type: TxEventType::Ended,
+        ..
+      } => Some((connector, local_tx_id)),
+      _ => None,
+    }
+  }
 }
 
 /// Boot registration state for the configured target.

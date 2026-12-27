@@ -468,8 +468,9 @@ OCPP 2.x for schema-invalid inbound CALL payloads.
 Schema-invalid CALLRESULT payloads are not applied, and OCPP 2.1 also receives
 `CALLRESULTERROR`.
 
-Without strict mode, the simulator validates only the fields needed by its
-implemented behavior and ignores optional fields outside that behavior.
+Without strict mode, the simulator still validates responses to boots,
+transaction stops and requests with a Rust operation receipt.
+Other exchanges may ignore optional fields outside the implemented behavior.
 
 Certificate management, signing, signed firmware, log retrieval, and security
 event workflows are simulator-level implementations.

@@ -75,7 +75,7 @@ impl Engine {
     result
   }
 
-  /// Rolls back a request whose response failed validation.
+  /// Applies failure handling for a matching response that failed validation.
   pub(in crate::simulator) fn reject_call_result(&mut self, message_id: &str) {
     let Some(pending) = &self.pending else {
       self.log(
@@ -98,6 +98,9 @@ impl Engine {
     }
 
     let pending = self.pending.take().expect("pending exists");
+    // A malformed reply proves the peer responded, but it may already have
+    // applied a stop. Retire rollback before handling the protocol error.
+    self.mark_stop_uncertain(&pending.call.context);
     let _ = self.with_response_origin(pending.call.operation_id, |engine| {
       engine.handle_pending_failure_context(&pending.call.context)
     });

@@ -3,6 +3,7 @@
 use super::super::payloads::{
   StartTransactionV1_6Request, StopTransactionV1_6Request, to_value,
 };
+use super::super::types::StopState;
 use super::super::{
   ConnectorStatus, Engine, IdTokenType, LogLevel, OcppVersion, OutgoingAction,
   PendingContext, QueuedCall, REDACTED_SENSITIVE_VALUE, Result, StopReason,
@@ -66,7 +67,7 @@ impl Engine {
       started_online: is_connected,
       start_protocol,
       start_rollback_status: connector_state.status,
-      stop_rollback_status: None,
+      stop: StopState::Idle,
       local_id: local_tx_id,
       transaction_uid: uuid::Uuid::new_v4().to_string(),
       id_token: id_token.clone(),
@@ -276,8 +277,9 @@ impl Engine {
     if !state.status.out_of_service()
       && state.status != ConnectorStatus::Finishing
       && let Some(tx) = &mut state.transaction
+      && tx.stop != StopState::Uncertain
     {
-      tx.stop_rollback_status = Some(state.status);
+      tx.stop = StopState::Reversible(state.status);
       state.status = ConnectorStatus::Finishing;
     }
     self.log_transaction_stopped(connector);
@@ -406,21 +408,9 @@ impl Engine {
     connector: u16,
     local_tx_id: u64,
   ) -> bool {
-    self.outstanding_calls().any(|call| {
-      matches!(
-        call.context,
-        PendingContext::StopTxV1_6 {
-          connector: target,
-          local_tx_id: transaction,
-        }
-        | PendingContext::TxEvent {
-          connector: target,
-          local_tx_id: transaction,
-          event_type: TxEventType::Ended,
-          ..
-        } if target == connector && transaction == local_tx_id
-      )
-    })
+    self
+      .outstanding_calls()
+      .any(|call| call.context.stop_target() == Some((connector, local_tx_id)))
   }
 
   /// Binds a stop's CSMS ID or records the sequence of an attempted write.
@@ -529,7 +519,9 @@ impl Engine {
     if let Some(tx) = &mut connector_state.transaction {
       // A failed start must undo only the transaction's own transitions.
       tx.start_rollback_status = status;
-      tx.stop_rollback_status = None;
+      if matches!(tx.stop, StopState::Reversible(_)) {
+        tx.stop = StopState::Idle;
+      }
     }
     self.mark_operation_applied();
     self.log(

@@ -134,6 +134,27 @@ impl Sink<Message> for StalledSink {
   }
 }
 
+#[tokio::test(start_paused = true)]
+async fn interrupted_stop_writes_cannot_be_rolled_back_by_a_retry() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    station.connected = true;
+    station
+      .start_transaction(1, "driver".into(), false, None, true)
+      .unwrap();
+    station.queue.clear();
+    if protocol == OcppVersion::V1_6 {
+      station.set_v1_6_transaction_id(1, 1, 42).unwrap();
+    }
+    station.stop_transaction(1, None, false, true).unwrap();
+    assert!(!station.send_next_or_disconnect(&mut StalledSink).await);
+    station.connected = true;
+    station.stop_transaction(1, None, false, true).unwrap();
+    station.handle_disconnect("retry never sent");
+    assert_eq!(station.connectors[&1].status, ConnectorStatus::Finishing);
+  }
+}
+
 #[tokio::test]
 async fn stalled_text_and_pong_writes_disconnect_on_timeout() {
   let mut simulator = simulator_for_tests();

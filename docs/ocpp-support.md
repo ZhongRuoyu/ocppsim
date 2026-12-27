@@ -504,6 +504,13 @@ In other registration states before acceptance, `RequestStartTransaction` and
 When the outbound queue is full, the simulator rejects a remote stop and
 keeps the transaction active so the CSMS can retry.
 
+Stop confirmations undergo validation even in permissive mode.
+A malformed reply can arrive after the CSMS has already ended a transaction.
+The simulator retains the transaction for a stop retry, blocks further
+OCPP 2.x updates and omits its ID from new OCPP 1.6 meter reports.
+A valid CALLERROR restores the previous phase only when no earlier stop
+has an uncertain outcome.
+
 Transaction starts are accepted only on known, startable connectors.
 Unavailable, faulted, reserved, occupied, and finishing connectors reject
 starts.
@@ -557,8 +564,8 @@ an `Ended` event.
 A queued end is reused with its original sequence number, timestamp, and meter
 reading, and its reason is changed to `DeAuthorized`.
 Queue pressure in this flow does not disconnect the simulator.
-If the end cannot be queued, fails, times out, or receives an invalid response
-in strict mode, the transaction remains suspended.
+If the end cannot be queued, fails, times out, or receives an invalid response,
+the transaction remains suspended.
 A later local or remote stop retains the `DeAuthorized` reason and
 `Deauthorized` trigger.
 Charging profile changes and later authorization responses cannot restore

@@ -300,104 +300,116 @@ fn disconnect_restores_only_unsent_stops() {
 }
 
 #[test]
-fn stop_transaction_timeout_restores_v1_6_status() {
-  let mut simulator = simulator_for_tests();
-  simulator.config.request_timeout = Duration::from_millis(1);
-  simulator
-    .start_transaction(1, "TOKEN".to_string(), false, None, false)
-    .expect("start should succeed");
-  simulator
-    .set_v1_6_transaction_id(1, 1, 123)
-    .expect("assign CSMS transaction ID");
-  let local_tx_id = simulator
-    .connectors
-    .get(&1)
-    .and_then(|state| state.transaction.as_ref())
-    .map(|tx| tx.local_id)
-    .expect("local transaction");
-  simulator
-    .stop_transaction(1, Some("Local"), false, true)
-    .expect("stop should enqueue");
-  let stop_call = simulator.queue.pop_front().unwrap();
-  assert_eq!(stop_call.action, "StopTransaction");
-  simulator.pending = Some(PendingCall {
-    message_id: "stop-timeout".to_string(),
-    sent_at: Instant::now()
-      .checked_sub(Duration::from_secs(1))
-      .expect("past instant"),
-    call: stop_call,
-  });
-
-  simulator.check_pending_timeout();
-
-  assert!(simulator.pending.is_none());
-  assert_eq!(
-    simulator
-      .connectors
-      .get(&1)
-      .and_then(|state| state.transaction.as_ref())
-      .map(|tx| tx.local_id),
-    Some(local_tx_id)
-  );
-  assert_eq!(
-    simulator
-      .connectors
-      .get(&1)
-      .map(|item| item.status.display()),
-    Some("Charging")
-  );
-  let status_payload = queued_payload(&simulator, "StatusNotification");
-  assert_eq!(status_payload["status"], json!("Charging"));
+fn stop_timeouts_keep_the_session_for_retry_without_resuming_charging() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut station = pending_stop(protocol, None);
+    station.config.request_timeout = Duration::ZERO;
+    station.check_pending_timeout();
+    assert!(station.pending.is_none());
+    assert_eq!(station.connectors[&1].status, ConnectorStatus::Finishing);
+    let tx = station.connectors[&1].transaction.as_ref().unwrap();
+    assert_eq!(tx.local_id, 1);
+    let report = queued_payload(&station, "StatusNotification");
+    if protocol == OcppVersion::V1_6 {
+      assert_eq!(report["status"], "Finishing");
+    } else {
+      assert_eq!(report["connectorStatus"], "Occupied");
+    }
+    station.queue.clear();
+    station.stop_transaction(1, None, true, true).unwrap();
+    let retry = station.queue.pop_front().unwrap();
+    station
+      .apply_call_result_context(&retry.context, &json!({}))
+      .unwrap();
+    assert!(station.connectors[&1].transaction.is_none());
+  }
 }
 
 #[test]
-fn transaction_event_end_timeout_restores_v2_x_status() {
-  for_each_v2_x_simulator(|_, mut simulator| {
-    simulator.config.request_timeout = Duration::from_millis(1);
-    simulator
-      .start_transaction(1, "TOKEN".to_string(), false, None, true)
-      .expect("start should succeed");
-    simulator.queue.clear();
-    let local_tx_id = simulator
-      .connectors
-      .get(&1)
-      .and_then(|state| state.transaction.as_ref())
-      .map(|tx| tx.local_id)
-      .expect("local transaction");
-    simulator
-      .stop_transaction(1, Some("Local"), false, true)
-      .expect("stop should enqueue");
-    let end_call = simulator.queue.pop_front().unwrap();
-    assert_eq!(end_call.payload["eventType"], "Ended");
-    simulator.pending = Some(PendingCall {
-      message_id: "end-timeout".to_string(),
-      sent_at: Instant::now()
-        .checked_sub(Duration::from_secs(1))
-        .expect("past instant"),
-      call: end_call,
-    });
+fn a_definitive_first_stop_error_still_restores_the_previous_status() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut station =
+      pending_stop(protocol, Some(ConnectorStatus::SuspendedEv));
+    station
+      .handle_call_error("stop", "GenericError", "")
+      .unwrap();
+    assert_eq!(station.connectors[&1].status, ConnectorStatus::SuspendedEv);
+  }
+}
 
-    simulator.check_pending_timeout();
+#[tokio::test]
+async fn invalid_stop_replies_are_uncertain_even_without_a_receipt() {
+  use super::ws_lifecycle::in_memory_ws_pair;
+  use crate::simulator::types::StopState;
 
-    assert!(simulator.pending.is_none());
-    assert_eq!(
-      simulator
-        .connectors
-        .get(&1)
-        .and_then(|state| state.transaction.as_ref())
-        .map(|tx| tx.local_id),
-      Some(local_tx_id)
-    );
-    assert_eq!(
-      simulator
-        .connectors
-        .get(&1)
-        .map(|item| item.status.display()),
-      Some("Occupied")
-    );
-    let status_payload = queued_payload(&simulator, "StatusNotification");
-    assert_eq!(status_payload["connectorStatus"], json!("Occupied"));
-  });
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for frame in [
+      json!([3, "stop", {"extension": true}]),
+      json!([3, "stop"]),
+      json!([4, "stop", "GenericError"]),
+    ] {
+      let (mut write, _read, _server_write, _server_read) =
+        in_memory_ws_pair().await;
+      let mut station = pending_stop(protocol, None);
+      station
+        .handle_ws_text(json!([3, "other"]).to_string(), &mut write)
+        .await
+        .unwrap();
+      assert!(station.pending.is_some());
+      station
+        .handle_ws_text(frame.to_string(), &mut write)
+        .await
+        .unwrap();
+      assert!(station.pending.is_none());
+      let state = &station.connectors[&1];
+      assert_eq!(state.status, ConnectorStatus::Finishing);
+      assert_eq!(
+        state.transaction.as_ref().unwrap().stop,
+        StopState::Uncertain
+      );
+    }
+  }
+}
+
+#[test]
+fn failed_retries_cannot_undo_a_stop_with_an_unknown_outcome() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for failure in ["unsent", "error", "invalid", "timeout"] {
+      let mut station = pending_stop(protocol, None);
+      station.handle_disconnect("lost stop reply");
+      station.connected = true;
+      station.stop_transaction(1, None, false, true).unwrap();
+      if failure == "unsent" {
+        station.handle_disconnect("unsent retry");
+      } else {
+        station.pending = Some(PendingCall {
+          message_id: "retry".into(),
+          sent_at: Instant::now(),
+          call: station.queue.pop_front().unwrap(),
+        });
+        match failure {
+          "error" => station
+            .handle_call_error("retry", "GenericError", "")
+            .unwrap(),
+          "invalid" => station.reject_call_result("retry"),
+          _ => {
+            station.config.request_timeout = Duration::ZERO;
+            station.check_pending_timeout();
+          }
+        }
+      }
+      for limit in [Some(0.0), None] {
+        station.set_offered_limit(1, limit).unwrap();
+        station.apply_charging_profile_state(1).unwrap();
+        assert_eq!(station.connectors[&1].status, ConnectorStatus::Finishing);
+      }
+      station.set_connector_status(1, "Faulted", false).unwrap();
+      station.stop_transaction(1, None, true, true).unwrap();
+      station.handle_disconnect("fault during another retry");
+      assert_eq!(station.connectors[&1].status, ConnectorStatus::Faulted);
+      assert!(station.connectors[&1].transaction.is_some());
+    }
+  }
 }
 
 #[test]

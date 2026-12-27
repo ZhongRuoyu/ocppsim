@@ -208,7 +208,13 @@ impl Engine {
     for (&id, state) in self.connectors.range(range) {
       if let Some(tx) = &state.transaction
         && tx.started_online
-        && !self.transaction_end_pending(id, tx.local_id)
+        && self
+          .ensure_transaction_can_queue_event(
+            id,
+            tx.local_id,
+            TxEventType::Updated,
+          )
+          .is_ok()
       {
         targets.push((id, tx.local_id));
       }

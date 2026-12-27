@@ -1429,6 +1429,93 @@ async fn delayed_boot_statuses_keep_the_boot_operation_id() {
   peer.finish().await;
 }
 
+/// Checks local meter requests and CSMS triggers after a possibly final stop.
+async fn assert_no_transaction_updates(peer: &mut Csms, protocol: OcppVersion) {
+  let mut meter = peer
+    .handle
+    .send_meter(1, Measurand::EnergyActiveImportRegister)
+    .unwrap();
+  if protocol == OcppVersion::V1_6 {
+    let (_, sample) = peer.exchange(meter, "MeterValues", json!({})).await;
+    assert!(sample[3].get("transactionId").is_none());
+    peer
+      .send(json!([2, "trigger", "TriggerMessage", {
+        "requestedMessage":"MeterValues", "connectorId":1
+      }]))
+      .await;
+    assert_eq!(peer.response("trigger").await["status"], "Accepted");
+    let sample = peer.call("MeterValues").await;
+    assert!(sample[3].get("transactionId").is_none());
+    peer.reply(&sample, json!({})).await;
+  } else {
+    assert_eq!(
+      wait_operation(&mut meter).await.unwrap_err().kind(),
+      ErrorKind::Unavailable
+    );
+    peer
+      .send(json!([2, "trigger", "TriggerMessage", {
+        "requestedMessage":"TransactionEvent"
+      }]))
+      .await;
+    assert_eq!(peer.response("trigger").await["status"], "Rejected");
+  }
+}
+
+#[tokio::test]
+async fn an_uncertain_stop_allows_retry_but_no_later_transaction_updates() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 100).await;
+    let _ = peer.start_local_transaction(protocol).await;
+    let mut first = peer.handle.stop_transaction(1, None).unwrap();
+    let action = if protocol == OcppVersion::V1_6 {
+      "StopTransaction"
+    } else {
+      "TransactionEvent"
+    };
+    let _ = peer.call(action).await;
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    assert_eq!(
+      first.wait().await.unwrap_err().delivery(),
+      Delivery::Uncertain
+    );
+
+    let mut connect = peer.handle.connect().unwrap();
+    peer.socket = Csms::accept(&peer.listener, protocol).await;
+    wait_operation(&mut connect).await.unwrap();
+    assert_no_transaction_updates(&mut peer, protocol).await;
+    let _heartbeat = peer.handle.heartbeat().unwrap();
+    peer.call("Heartbeat").await;
+    let mut retry = peer.handle.stop_transaction(1, None).unwrap();
+    peer.wait_queued(retry.id()).await;
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    assert_eq!(
+      retry.wait().await.unwrap_err().delivery(),
+      Delivery::NotSent
+    );
+    assert_eq!(
+      peer.handle.observations().snapshot().connectors[&1].status,
+      ocppsim::ConnectorStatus::Finishing
+    );
+
+    let mut connect = peer.handle.connect().unwrap();
+    peer.socket = Csms::accept(&peer.listener, protocol).await;
+    wait_operation(&mut connect).await.unwrap();
+    peer
+      .exchange(
+        peer.handle.stop_transaction(1, None).unwrap(),
+        action,
+        json!({}),
+      )
+      .await;
+    assert!(
+      peer.handle.observations().snapshot().connectors[&1]
+        .transaction
+        .is_none()
+    );
+    peer.finish().await;
+  }
+}
+
 #[tokio::test]
 async fn remote_stops_can_be_retried_after_queue_pressure() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
@@ -2258,27 +2345,68 @@ async fn ending_transactions_reject_later_events() {
 }
 
 #[tokio::test]
-async fn null_stop_responses_fail_and_leave_the_transaction_active() {
-  for strict in [false, true] {
-    let settings = SimulatorSettings::builder().strict(strict);
-    let mut peer = Csms::connect_with(settings, 100).await;
-    let _ = peer.start_local_transaction(OcppVersion::V1_6).await;
-    let mut stop = peer.handle.stop_transaction(1, None).unwrap();
-    let request = peer.call("StopTransaction").await;
-    peer.reply(&request, Value::Null).await;
-    let error = wait_operation(&mut stop).await.unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Protocol);
-    assert_eq!(error.delivery(), Delivery::Responded);
-    let state = &peer.handle.observations().snapshot().connectors[&1];
-    assert_eq!(state.transaction.as_ref().unwrap().csms_id, Some(42));
-    assert_eq!(state.status, ocppsim::ConnectorStatus::Charging);
-    peer
-      .exchange(
-        peer.handle.stop_transaction(1, None).unwrap(),
-        "StopTransaction",
-        json!({}),
-      )
-      .await;
+async fn invalid_stop_replies_allow_only_a_stop_retry_for_the_transaction() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for strict in [false, true] {
+      let settings = SimulatorSettings::builder()
+        .protocol(protocol)
+        .strict(strict);
+      let mut peer = Csms::connect_with(settings, 100).await;
+      let _ = peer.start_local_transaction(protocol).await;
+      let action = if protocol == OcppVersion::V1_6 {
+        "StopTransaction"
+      } else {
+        "TransactionEvent"
+      };
+      let mut stop = peer.handle.stop_transaction_online(1, None).unwrap();
+      let request = peer.call(action).await;
+      if protocol == OcppVersion::V1_6 {
+        peer.reply(&request, Value::Null).await;
+      } else {
+        assert_eq!(request[3]["eventType"], "Ended");
+        peer.reply(&request, json!({"extension":true})).await;
+      }
+      let error = wait_operation(&mut stop).await.unwrap_err();
+      assert_eq!(error.kind(), ErrorKind::Protocol);
+      assert_eq!(error.delivery(), Delivery::Responded);
+      if strict && protocol == OcppVersion::V2_1 {
+        let correction = peer.frame().await;
+        assert_eq!(correction[0], 5);
+        assert_eq!(correction[1], request[1]);
+      }
+
+      // A definitive error for a retry cannot settle the first attempt.
+      let mut retry = peer.handle.stop_transaction(1, None).unwrap();
+      let sent = peer.call(action).await;
+      peer.send(json!([4, sent[1], "GenericError", "", {}])).await;
+      wait_operation(&mut retry).await.unwrap_err();
+      let state = &peer.handle.observations().snapshot().connectors[&1];
+      assert_eq!(state.status, ocppsim::ConnectorStatus::Finishing);
+      assert_no_transaction_updates(&mut peer, protocol).await;
+
+      let (_, ack) = peer
+        .exchange(
+          peer.handle.stop_transaction(1, None).unwrap(),
+          action,
+          json!({}),
+        )
+        .await;
+      if protocol == OcppVersion::V1_6 {
+        assert_eq!(ack[3]["transactionId"], 42);
+      } else {
+        assert_eq!(ack[3]["eventType"], "Ended");
+        assert_eq!(
+          ack[3]["transactionInfo"]["transactionId"],
+          request[3]["transactionInfo"]["transactionId"]
+        );
+      }
+      assert!(
+        peer.handle.observations().snapshot().connectors[&1]
+          .transaction
+          .is_none()
+      );
+      peer.finish().await;
+    }
   }
 }
 

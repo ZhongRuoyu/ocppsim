@@ -379,7 +379,8 @@ impl SimulatorHandle {
   ///
   /// The receipt reports a missing reading, unsupported measurand, unknown
   /// connector, or unavailable connection or registration.
-  /// An outstanding OCPP 2.x end returns [`ErrorKind::Unavailable`].
+  /// An outstanding OCPP 2.x end or one with an uncertain outcome returns
+  /// [`ErrorKind::Unavailable`].
   pub fn send_meter(
     &self,
     connector: u16,
@@ -507,6 +508,9 @@ impl SimulatorHandle {
   /// `StopTransaction` (1.6) or the `Ended` transaction event (2.x).
   /// A valid stop confirmation acknowledges the stop even if its optional
   /// token information reports expired or denied authorization.
+  /// A matching malformed reply reports [`ErrorKind::Protocol`] with
+  /// [`crate::Delivery::Responded`]. The transaction remains available for
+  /// a stop retry because the CSMS may already have ended it.
   /// An OCPP 1.6 stop can wait for a pending start's transaction ID.
   ///
   /// # Errors

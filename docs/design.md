@@ -125,13 +125,19 @@ Transactions created only while offline are not synchronized to the CSMS.
 
 When a disconnect discards a queued stop, the continuing transaction
 recovers its previous connector status unless a later change superseded it.
-A stop whose write began can leave the connector finishing while its remote
-outcome is unknown.
+A lost connection, interrupted write, response timeout, or malformed reply
+can leave the outcome of a stop uncertain.
+A matching invalid reply still yields `Delivery::Responded` and a protocol
+error on the receipt.
+The connector stays in `Finishing` unless a suspension, service condition,
+or explicit override takes precedence.
+An unsuccessful retry cannot undo an earlier stop with an unknown outcome.
 Acknowledging the stop clears the transaction and preserves a fault or
 unavailability reported while the stop was pending.
 
-An outstanding OCPP 2.x end prevents subsequent transaction events on that
-transaction until its response or failure is processed.
+An outstanding OCPP 2.x end prevents later updates for that transaction.
+After an uncertain stop only another end is allowed.
+New OCPP 1.6 meter reports omit the transaction ID during that uncertainty.
 A CSMS-triggered update waits for its online start even during pending
 registration.
 On disconnect, each transaction can reuse discarded sequence numbers above
