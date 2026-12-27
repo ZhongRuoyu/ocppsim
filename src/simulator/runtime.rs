@@ -342,6 +342,8 @@ impl SimulatorHandle {
   /// # Errors
   ///
   /// An unknown connector or a full outbound queue prevents the change.
+  /// A deauthorized transaction rejects `Charging` and `Occupied` with
+  /// [`ErrorKind::Unavailable`] until it ends.
   pub fn set_connector_status(
     &self,
     connector: u16,

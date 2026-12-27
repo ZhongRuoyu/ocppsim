@@ -7,6 +7,7 @@ use tokio::time::Instant;
 use crate::ocpp::validate_heartbeat_interval;
 
 use super::super::support::{boot_interval_seconds, payload_integer};
+use super::super::types::StopState;
 use super::super::{
   BootRegistrationStatus, ConfigurationKey, ConfigurationOrigin,
   ConnectorStatus, DEFAULT_BOOT_RETRY_INTERVAL, Engine, LogLevel,
@@ -309,51 +310,54 @@ impl Engine {
     if status == ResponseStatus::Accepted {
       self.mark_transaction_authorized(connector, local_tx_id, None);
     } else {
-      self.enqueue_deauthorized_stop_v1_6(connector, local_tx_id)?;
+      self.stop_denied_transaction(connector, local_tx_id)?;
     }
     self.enqueue_status_notification(connector)?;
     Ok(())
   }
 
-  /// Marks the session deauthorized and reuses a queued stop when possible.
-  fn enqueue_deauthorized_stop_v1_6(
+  /// Suspends a denied transaction and reuses any queued stop attempts.
+  fn stop_denied_transaction(
     &mut self,
     connector: u16,
     local_tx_id: u64,
   ) -> Result<()> {
-    if let Some(transaction) =
-      self.connector_mut(connector)?.transaction.as_mut()
+    let state = self.connector_mut(connector)?;
+    let Some(tx) = state
+      .transaction
+      .as_mut()
+      .filter(|tx| tx.local_id == local_tx_id)
+    else {
+      return Ok(());
+    };
+    tx.deauthorized = true;
+    tx.authorization_accepted = false;
+    // A status override can release the stop's Finishing transition before
+    // the denial arrives. In that case no rollback will suspend charging.
+    if !state.status.out_of_service()
+      && !matches!(tx.stop, StopState::Reversible(_))
     {
-      transaction.deauthorized = true;
+      state.status = ConnectorStatus::SuspendedEvse;
     }
-    // Any queued stop can reach the wire if the preceding attempt fails.
-    // Keep each attempt's original timestamp and meter sample.
+
+    // Every queued 1.6 attempt can reach the wire. Preserve the samples,
+    // timestamps and sequence numbers already assigned to these stops.
     let mut stop_queued = false;
     for stop in self.queue.iter_mut().filter(|call| {
-      matches!(
-        call.context,
-        PendingContext::StopTxV1_6 {
-          connector: target,
-          local_tx_id: transaction,
-          ..
-        } if target == connector && transaction == local_tx_id
-      )
+      call.context.stop_target() == Some((connector, local_tx_id))
     }) {
-      stop.payload["reason"] = StopReason::DeAuthorized.as_str().into();
+      if matches!(stop.context, PendingContext::StopTxV1_6 { .. }) {
+        stop.payload["reason"] = StopReason::DeAuthorized.as_str().into();
+      } else {
+        stop.payload["triggerReason"] =
+          TransactionTriggerReason::Deauthorized.as_str().into();
+        stop.payload["transactionInfo"]["stoppedReason"] =
+          StopReason::DeAuthorized.as_str().into();
+      }
       stop_queued = true;
     }
     if stop_queued {
       return Ok(());
-    }
-    self.stop_denied_transaction(connector)
-  }
-
-  /// Stops a denied session without clearing a fault or losing the socket
-  /// when the outbound queue is full.
-  fn stop_denied_transaction(&mut self, connector: u16) -> Result<()> {
-    let state = self.connector_mut(connector)?;
-    if !state.status.out_of_service() {
-      state.status = ConnectorStatus::SuspendedEvse;
     }
     if let Err(error) = self.stop_transaction(connector, None, false, true) {
       self.log(
@@ -464,7 +468,8 @@ impl Engine {
         status.as_str()
       ),
     );
-    self.enqueue_deauthorized_transaction_end(connector, local_tx_id)?;
+    self.stop_denied_transaction(connector, local_tx_id)?;
+    self.emit_runtime_state();
     Ok(true)
   }
 
@@ -483,48 +488,6 @@ impl Engine {
     {
       tx.authorization_accepted = true;
     }
-  }
-
-  /// Suspends the rejected session and queues or revises its final event.
-  fn enqueue_deauthorized_transaction_end(
-    &mut self,
-    connector: u16,
-    local_tx_id: u64,
-  ) -> Result<()> {
-    let Some(transaction) = self
-      .connector_mut(connector)
-      .ok()
-      .and_then(|state| state.transaction.as_mut())
-      .filter(|transaction| transaction.local_id == local_tx_id)
-    else {
-      return Ok(());
-    };
-    // Persist the decision before queueing so failures cannot restore charging.
-    transaction.deauthorized = true;
-    transaction.authorization_accepted = false;
-
-    // A stop may already be queued behind the event being rejected. Preserve
-    // its original sequence number, timestamp, and meter reading.
-    if let Some(end) = self.queue.iter_mut().find(|call| {
-      matches!(
-        call.context,
-        PendingContext::TxEvent {
-          connector: target,
-          local_tx_id: transaction,
-          event_type: TxEventType::Ended,
-          ..
-        } if target == connector && transaction == local_tx_id
-      )
-    }) {
-      end.payload["triggerReason"] =
-        TransactionTriggerReason::Deauthorized.as_str().into();
-      end.payload["transactionInfo"]["stoppedReason"] =
-        StopReason::DeAuthorized.as_str().into();
-    } else {
-      self.stop_denied_transaction(connector)?;
-    }
-    self.emit_runtime_state();
-    Ok(())
   }
 
   /// Applies an accepted `BootNotification.conf.interval` to heartbeats.

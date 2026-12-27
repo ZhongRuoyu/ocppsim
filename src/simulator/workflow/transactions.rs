@@ -516,6 +516,22 @@ impl Engine {
       )?;
     }
     let connector_state = self.connector_mut(connector)?;
+    if matches!(
+      status,
+      ConnectorStatus::Charging | ConnectorStatus::Occupied
+    ) && connector_state
+      .transaction
+      .as_ref()
+      .is_some_and(|tx| tx.deauthorized)
+    {
+      return Err(
+        crate::OperationError::new(
+          crate::ErrorKind::Unavailable,
+          "Cannot resume charging on a deauthorized transaction.",
+        )
+        .into(),
+      );
+    }
     connector_state.status = status;
     if let Some(tx) = &mut connector_state.transaction {
       // A failed start must undo only the transaction's own transitions.

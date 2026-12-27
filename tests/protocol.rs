@@ -2343,6 +2343,64 @@ async fn strict_response_correction_retains_its_operation() {
 }
 
 #[tokio::test]
+async fn denied_start_preserves_earlier_reports_and_corrects_the_phase() {
+  use ocppsim::ConnectorStatus;
+
+  let mut peer = Csms::connect(OcppVersion::V1_6, 10).await;
+  let mut start = peer.handle.start_transaction(1, "driver").unwrap();
+  let request = peer.call("StartTransaction").await;
+  let mut stop = peer.handle.stop_transaction(1, None).unwrap();
+  let earlier = peer
+    .handle
+    .set_connector_status(1, ConnectorStatus::Charging)
+    .unwrap();
+  peer.wait_queued(earlier.id()).await;
+  peer
+    .reply(
+      &request,
+      json!({"transactionId":42, "idTagInfo":{"status":"Invalid"}}),
+    )
+    .await;
+  let error = start.wait_for(DEADLINE).await.unwrap().unwrap_err();
+  assert_eq!(error.kind(), ErrorKind::Rejected);
+  let end = peer.frame().await;
+  assert_eq!(end[2], "StopTransaction");
+  assert_eq!(end[3]["reason"], "DeAuthorized");
+  peer.send(json!([4, end[1], "GenericError", "", {}])).await;
+  let error = wait_operation(&mut stop).await.unwrap_err();
+  assert_eq!(error.kind(), ErrorKind::Protocol);
+
+  // The earlier receipt still belongs to the historical report. Check
+  // every later report up to a heartbeat queued after the failed stop.
+  let (_, previous) = peer
+    .exchange(earlier, "StatusNotification", json!({}))
+    .await;
+  assert_eq!(previous[3]["status"], "Charging");
+  assert!(previous[3]["timestamp"].is_string());
+  let mut heartbeat = peer.handle.heartbeat().unwrap();
+  let mut corrected = false;
+  loop {
+    let frame = peer.frame().await;
+    if frame[2] == "Heartbeat" {
+      peer.reply_background(&frame).await;
+      break;
+    }
+    assert_eq!(frame[2], "StatusNotification");
+    assert_eq!(frame[3]["connectorId"], 1);
+    assert_eq!(frame[3]["status"], "SuspendedEVSE");
+    peer.reply_background(&frame).await;
+    corrected = true;
+  }
+  wait_operation(&mut heartbeat).await.unwrap();
+  assert!(corrected);
+  let snapshot = peer.handle.observations().snapshot();
+  let state = &snapshot.connectors[&1];
+  assert_eq!(state.status, ConnectorStatus::SuspendedEvse);
+  assert!(state.transaction.as_ref().unwrap().deauthorized);
+  peer.finish().await;
+}
+
+#[tokio::test]
 async fn v1_6_samples_keep_the_start_id_even_across_a_queued_stop() {
   let mut peer = Csms::connect(OcppVersion::V1_6, 100).await;
   let mut start = peer.handle.start_transaction(1, "driver").unwrap();

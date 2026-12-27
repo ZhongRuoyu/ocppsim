@@ -170,6 +170,94 @@ fn out_of_service_status_survives_stops_and_denied_starts() {
 }
 
 #[test]
+fn denial_supersedes_charging_overrides_even_with_a_queued_stop() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for failure in ["unsent", "disconnect", "error", "timeout", "invalid"] {
+      let mut station = simulator_for_tests_with_protocol(protocol);
+      station
+        .start_transaction(1, "driver".into(), false, None, true)
+        .unwrap();
+      station.pending = Some(PendingCall {
+        message_id: "start".into(),
+        sent_at: Instant::now(),
+        call: station.queue.pop_front().unwrap(),
+      });
+      station.stop_transaction(1, None, false, true).unwrap();
+      let (status, denied) = if protocol == OcppVersion::V1_6 {
+        (
+          "Charging",
+          json!({"transactionId":42,"idTagInfo":{"status":"Invalid"}}),
+        )
+      } else {
+        ("Occupied", json!({"idTokenInfo":{"status":"Invalid"}}))
+      };
+      station.set_connector_status(1, status, true).unwrap();
+      // Give the queued observation a distinct time even if the stop
+      // fails in the same second. A denial must not rewrite history.
+      let earlier = station.queue.back_mut().unwrap();
+      earlier.payload["timestamp"] = json!("2026-01-01T00:00:00Z");
+      let original = earlier.payload.clone();
+      station.handle_call_result("start", &denied).unwrap();
+      assert_deauthorized_transaction(&station);
+
+      if failure == "unsent" {
+        station.handle_disconnect("stop discarded");
+      } else {
+        station.pending = Some(PendingCall {
+          message_id: "stop".into(),
+          sent_at: Instant::now(),
+          call: station.queue.pop_front().unwrap(),
+        });
+        match failure {
+          "disconnect" => station.handle_disconnect("stop reply lost"),
+          "error" => station
+            .handle_call_error("stop", "GenericError", "")
+            .unwrap(),
+          "invalid" => station.reject_call_result("stop"),
+          _ => {
+            station.config.request_timeout = Duration::ZERO;
+            station.check_pending_timeout();
+          }
+        }
+      }
+      for status in ["Charging", "Occupied"] {
+        assert!(station.set_connector_status(1, status, false).is_err());
+        assert_deauthorized_transaction(&station);
+      }
+      if failure == "error" {
+        assert_eq!(station.queue.front().unwrap().payload, original);
+        assert_suspended_report(&mut station);
+      }
+      station.set_connector_status(1, "Faulted", false).unwrap();
+      assert_eq!(station.connectors[&1].status, ConnectorStatus::Faulted);
+    }
+  }
+}
+
+/// Checks the current phase reported to the CSMS after a failed stop.
+fn assert_suspended_report(station: &mut Engine) {
+  use crate::ocpp::{TriggerMessage_V1_6, TriggerMessage_V2_X};
+
+  let field = if station.config.protocol == OcppVersion::V1_6 {
+    station
+      .trigger_message_v1_6_standard(
+        TriggerMessage_V1_6::StatusNotification,
+        Some(1),
+      )
+      .unwrap();
+    "/status"
+  } else {
+    station
+      .trigger_message_v2_x(TriggerMessage_V2_X::TransactionEvent, Some(1))
+      .unwrap();
+    "/transactionInfo/chargingState"
+  };
+  let report = station.queue.back().unwrap();
+  assert!(report.triggered_by_csms);
+  assert_eq!(report.payload.pointer(field).unwrap(), "SuspendedEVSE");
+}
+
+#[test]
 fn explicit_finishing_supersedes_stop_rollback() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     let mut station = pending_stop(protocol, None);

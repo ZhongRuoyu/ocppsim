@@ -560,6 +560,9 @@ The simulator queues no additional stop in that case.
 The local transaction is cleared after the stop is acknowledged.
 If the outbound queue is full or the stop fails, the transaction remains
 suspended with its CSMS ID, and a later local stop retries `DeAuthorized`.
+Status reports queued before the denial retain their original timestamps
+and states, including a previously requested `Charging` report.
+The subsequent reports reflect the denial and the outcome of the stop.
 
 For OCPP 2.x, a `TransactionEvent` that includes an `idToken` requires
 `idTokenInfo.status` in the response, even when strict mode is disabled.
@@ -590,6 +593,10 @@ An explicit fault takes priority over scheduled or immediate availability
 changes until the operator changes the connector status.
 Stopping a transaction or denying its authorization preserves `Faulted` and
 `Unavailable`.
+A denial suspends charging even if an operator changed the connector status
+after queueing a stop.
+The connector rejects local `Charging` and `Occupied` overrides until the
+deauthorized transaction ends.
 
 Reservations are keyed by reservation ID and duplicate IDs are rejected.
 Reservation support is partial in every version: token ownership and expiry
