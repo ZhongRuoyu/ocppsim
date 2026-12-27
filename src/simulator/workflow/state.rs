@@ -554,16 +554,14 @@ impl Engine {
       }
       !dependent
     });
-    let should_cancel = self
-      .connectors
-      .get(&connector)
-      .ok_or_else(|| anyhow!("Connector {connector} does not exist."))?
+    if let Some(tx) = self
+      .connector_ref(connector)?
       .transaction
       .as_ref()
-      .is_some_and(|tx| tx.local_id == local_tx_id);
-    if should_cancel {
-      let target_status = self
-        .inactive_connector_status(connector, ConnectorStatus::Available)?;
+      .filter(|tx| tx.local_id == local_tx_id)
+    {
+      let target_status =
+        self.inactive_connector_status(connector, tx.start_rollback_status)?;
       let connector_state = self.connector_mut(connector)?;
       connector_state.transaction = None;
       connector_state.meter_values.clear_transaction_readings();

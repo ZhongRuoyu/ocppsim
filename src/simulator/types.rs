@@ -566,6 +566,8 @@ pub(in crate::simulator) struct TransactionState {
   pub(in crate::simulator) started_online: bool,
   /// Protocol used to interpret identifiers and subsequent events.
   pub(in crate::simulator) start_protocol: OcppVersion,
+  /// Status before the start or the latest explicit override during it.
+  pub(in crate::simulator) start_rollback_status: ConnectorStatus,
   /// Transaction number allocated within this simulator instance.
   pub(in crate::simulator) local_id: u64,
   /// Station-generated UUID used on OCPP 2.x requests.

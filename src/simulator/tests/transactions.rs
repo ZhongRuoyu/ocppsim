@@ -68,6 +68,50 @@ fn authorize_result_logs_redacted_id_token() {
 }
 
 #[test]
+fn start_rollback_preserves_explicit_connector_status() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    station.set_connector_status(1, "Preparing", false).unwrap();
+    for connector in 1..=2 {
+      station
+        .start_transaction(connector, "driver".into(), false, None, true)
+        .unwrap();
+    }
+    station
+      .set_connector_status(2, "Unavailable", false)
+      .unwrap();
+    station.handle_disconnect("unsent starts");
+    assert_eq!(station.connectors[&1].status, ConnectorStatus::Preparing);
+    assert_eq!(station.connectors[&2].status, ConnectorStatus::Unavailable);
+
+    station
+      .start_transaction(1, "driver".into(), false, None, true)
+      .unwrap();
+    station.pending = Some(PendingCall {
+      message_id: "start".into(),
+      sent_at: Instant::now(),
+      call: station.queue.pop_front().unwrap(),
+    });
+    station.set_connector_status(1, "Faulted", true).unwrap();
+    // A dependent stop temporarily replaces the fault with Finishing.
+    station.stop_transaction(1, None, false, true).unwrap();
+    station.reject_call_result("start");
+    assert!(station.connectors[&1].transaction.is_none());
+    assert_eq!(station.connectors[&1].status, ConnectorStatus::Faulted);
+    assert!(station.validate_start_connector(1).is_err());
+    let field = if protocol == OcppVersion::V1_6 {
+      "status"
+    } else {
+      "connectorStatus"
+    };
+    assert!(!station.queue.is_empty());
+    for call in &station.queue {
+      assert_eq!(call.payload[field], "Faulted");
+    }
+  }
+}
+
+#[test]
 fn disconnect_restores_only_unsent_stops() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     let mut simulator = simulator_for_tests_with_protocol(protocol);

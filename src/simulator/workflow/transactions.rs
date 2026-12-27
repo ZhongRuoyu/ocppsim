@@ -65,6 +65,7 @@ impl Engine {
     connector_state.transaction = Some(TransactionState {
       started_online: is_connected,
       start_protocol,
+      start_rollback_status: connector_state.status,
       local_id: local_tx_id,
       transaction_uid: uuid::Uuid::new_v4().to_string(),
       id_token: id_token.clone(),
@@ -426,6 +427,10 @@ impl Engine {
     }
     let connector_state = self.connector_mut(connector)?;
     connector_state.status = status;
+    if let Some(tx) = &mut connector_state.transaction {
+      // A failed start must undo only the transaction's own transitions.
+      tx.start_rollback_status = status;
+    }
     self.mark_operation_applied();
     self.log(
       LogLevel::Info,
