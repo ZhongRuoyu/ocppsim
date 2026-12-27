@@ -1017,6 +1017,47 @@ fn v1_6_stop_cannot_report_an_offline_only_transaction() {
 }
 
 #[test]
+fn v1_6_denied_start_updates_every_queued_stop() {
+  let mut station = simulator_for_tests();
+  station
+    .start_transaction(1, "driver".into(), false, None, true)
+    .unwrap();
+  station.pending = Some(PendingCall {
+    message_id: "start".into(),
+    sent_at: Instant::now(),
+    call: station.queue.pop_front().unwrap(),
+  });
+  station.stop_transaction(1, None, false, true).unwrap();
+  station.stop_transaction(1, None, false, true).unwrap();
+  let retry = station.queue[1].payload.clone();
+  station
+    .handle_call_result(
+      "start",
+      &json!({"transactionId": 42, "idTagInfo": {"status": "Blocked"}}),
+    )
+    .unwrap();
+
+  let mut first = station.queue.pop_front().unwrap();
+  station.prepare_transaction_write(&mut first).unwrap();
+  assert_eq!(first.payload["reason"], "DeAuthorized");
+  station.pending = Some(PendingCall {
+    message_id: "first".into(),
+    sent_at: Instant::now(),
+    call: first,
+  });
+  station
+    .handle_call_error("first", "InternalError", "retry")
+    .unwrap();
+
+  let mut second = station.queue.pop_front().unwrap();
+  station.prepare_transaction_write(&mut second).unwrap();
+  assert_eq!(second.payload["reason"], "DeAuthorized");
+  assert_eq!(second.payload["transactionId"], 42);
+  assert_eq!(second.payload["timestamp"], retry["timestamp"]);
+  assert_eq!(second.payload["meterStop"], retry["meterStop"]);
+}
+
+#[test]
 fn v1_6_denied_start_stays_suspended_after_stop_failure() {
   for full_queue in [false, true] {
     for failure in ["timeout", "error"] {

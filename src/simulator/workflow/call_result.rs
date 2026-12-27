@@ -314,9 +314,10 @@ impl Engine {
     {
       transaction.deauthorized = true;
     }
-    // A local stop can already be waiting behind StartTransaction. Reuse its
-    // original time and meter sample instead of reporting the transaction twice.
-    if let Some(stop) = self.queue.iter_mut().find(|call| {
+    // Any queued stop can reach the wire if the preceding attempt fails.
+    // Keep each attempt's original timestamp and meter sample.
+    let mut stop_queued = false;
+    for stop in self.queue.iter_mut().filter(|call| {
       matches!(
         call.context,
         PendingContext::StopTxV1_6 {
@@ -327,6 +328,9 @@ impl Engine {
       )
     }) {
       stop.payload["reason"] = StopReason::DeAuthorized.as_str().into();
+      stop_queued = true;
+    }
+    if stop_queued {
       return Ok(());
     }
     self.connector_mut(connector)?.status = ConnectorStatus::SuspendedEvse;
