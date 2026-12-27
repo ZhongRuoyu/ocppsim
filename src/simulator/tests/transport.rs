@@ -103,6 +103,57 @@ async fn outgoing_events_publish_the_pending_request_and_applied_config() {
   );
 }
 
+#[tokio::test]
+async fn profile_switch_publishes_the_complete_target_at_the_first_event() {
+  use ConfigurationKey::{CpoName, NumberOfConnectors, SecurityProfile};
+
+  for (running, seconds) in [(false, 17), (true, 17), (true, 0), (true, 10)] {
+    let protocol = OcppVersion::V2_1;
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    if running {
+      station.start_heartbeat(10);
+    }
+    station
+      .set_local_configuration("OrganizationName", &"x".repeat(501))
+      .unwrap();
+    let (publisher, observations, _) = Publisher::new(protocol);
+    station.initialize_observations(publisher);
+    let target = crate::SimulatorSettings::builder()
+      .protocol(OcppVersion::V1_6)
+      .connection("ws://localhost", "CP")
+      .connectors(3)
+      .heartbeat_seconds(seconds)
+      .configuration(CpoName, "operator")
+      .build()
+      .unwrap()
+      .connection_config()
+      .unwrap();
+    station.validate_connection_target(&target).unwrap();
+
+    let (_, first) = snapshot_at_next_event(&observations, async {
+      station.apply_connection_config(target);
+    })
+    .await;
+    assert_eq!(first.protocol, OcppVersion::V1_6);
+    assert_eq!(first.connectors.len(), 3);
+    assert_eq!(
+      first.configuration[&NumberOfConnectors].value.as_deref(),
+      Some("3")
+    );
+    assert_eq!(
+      first.configuration[&CpoName].value.as_deref(),
+      Some("operator")
+    );
+    assert!(!first.configuration[&SecurityProfile].read_only);
+    assert_eq!(
+      first.heartbeat_interval,
+      (seconds != 0).then(|| Duration::from_secs(seconds))
+    );
+    assert_eq!(first, observations.snapshot());
+    station.stop_heartbeat();
+  }
+}
+
 struct StalledSink;
 
 impl Sink<Message> for StalledSink {

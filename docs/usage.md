@@ -147,6 +147,11 @@ Native connection settings continue to be reapplied on profile load.
 For other OCPP items, values owned by the previous profile return to defaults
 when omitted by the new profile; unrelated local or CSMS overrides remain
 intact.
+If a retained override is invalid for the destination protocol, the simulator
+rejects the switch before applying any settings.
+Set a compatible value locally or supply one in the destination profile.
+On a successful switch, the simulator publishes the new protocol, connectors,
+configuration, and heartbeat timer together.
 
 Below is a sample config file with all available options.
 

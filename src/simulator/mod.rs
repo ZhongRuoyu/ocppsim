@@ -669,11 +669,11 @@ impl Engine {
       Command::Connect(target) => {
         if let Some(target) = target {
           let target = SimulatorConnectionConfig::from(target);
-          if let Some(message) = self.transaction_conflict(&target) {
+          if let Err(error) = self.validate_connection_target(&target) {
             if let Some(operation) = operation {
-              operation.fail(ErrorKind::Unavailable, message);
+              operation.fail(error.kind(), error.message());
             }
-            self.log(LogLevel::Warn, message);
+            self.log(LogLevel::Warn, error.message());
             return Ok(OfflineOutcome::Continue);
           }
           self.apply_connection_config(target);
@@ -1168,6 +1168,44 @@ impl Engine {
       )
   }
 
+  /// Checks the state that would survive a switch before changing settings.
+  fn validate_connection_target(
+    &self,
+    target: &SimulatorConnectionConfig,
+  ) -> Result<(), OperationError> {
+    if let Some(message) = self.transaction_conflict(target) {
+      return Err(OperationError::new(ErrorKind::Unavailable, message));
+    }
+    for (&key, entry) in &self.configuration {
+      if key != key.canonical()
+        || Self::profile_replaces_entry(
+          key,
+          entry,
+          &target.ocpp_configs,
+          self.security.cpo_name_is_derived,
+        )
+      {
+        continue;
+      }
+      workflow::validate_configuration_value(
+        target.protocol,
+        key,
+        &entry.value,
+      )
+      .map_err(|error| {
+        OperationError::new(
+          ErrorKind::InvalidInput,
+          format!(
+            "Retained {} is invalid for OCPP {}. {error}",
+            key.as_str(),
+            target.protocol.label()
+          ),
+        )
+      })?;
+    }
+    Ok(())
+  }
+
   /// Applies a connection target before opening the WebSocket.
   fn apply_connection_config(&mut self, config: SimulatorConnectionConfig) {
     self.snapshot_changes.all = true;
@@ -1283,11 +1321,26 @@ impl Engine {
       return;
     }
     self.config.heartbeat_seconds = heartbeat_seconds;
-    if let Some(seconds) = heartbeat_seconds {
-      self.start_heartbeat(seconds);
-    } else {
-      self.stop_heartbeat();
-    }
+    self.replace_heartbeat_timer(heartbeat_seconds);
+  }
+
+  /// Determines which values a profile replaces, including aliases.
+  fn profile_replaces_entry(
+    key: ConfigurationKey,
+    entry: &ConfigurationEntry,
+    configs: &BTreeMap<ConfigurationKey, String>,
+    derived_name: bool,
+  ) -> bool {
+    let key = key.canonical();
+    matches!(
+      key,
+      ConfigurationKey::NumberOfConnectors
+        | ConfigurationKey::HeartbeatInterval
+        | ConfigurationKey::SecurityProfile
+        | ConfigurationKey::AuthorizationKey
+    ) || entry.origin == ConfigurationOrigin::Profile
+      || configs.contains_key(&key)
+      || (key == ConfigurationKey::CpoName && derived_name)
   }
 
   /// Reconciles profile settings with runtime values and their origins.
@@ -1296,47 +1349,25 @@ impl Engine {
       .snapshot_changes
       .configuration
       .extend(self.configuration.keys());
-    let mut local_entries = default_configuration_entries(&self.config);
-    let refresh_organization = self.security.cpo_name_is_derived
-      || self
-        .config
-        .ocpp_configs
-        .contains_key(&ConfigurationKey::CpoName)
-      || self.configuration[&ConfigurationKey::CpoName].origin
-        == ConfigurationOrigin::Profile;
-    if refresh_organization {
-      self
-        .security
-        .cpo_name
-        .clone_from(&local_entries[&ConfigurationKey::CpoName].value);
-      self.security.cpo_name_is_derived = !self
-        .config
-        .ocpp_configs
-        .contains_key(&ConfigurationKey::CpoName);
-    }
-    for (key, entry) in &mut self.configuration {
-      let connection_setting = matches!(
+    let derived_name = self.security.cpo_name_is_derived;
+    for (key, replacement) in default_configuration_entries(&self.config) {
+      let Some(entry) = self.configuration.get_mut(&key) else {
+        continue;
+      };
+      if !Self::profile_replaces_entry(
         key,
-        ConfigurationKey::NumberOfConnectors
-          | ConfigurationKey::HeartbeatInterval
-          | ConfigurationKey::SecurityProfile
-          | ConfigurationKey::AuthorizationKey
-          | ConfigurationKey::BasicAuthPassword
-      );
-      let organization = matches!(
-        key,
-        ConfigurationKey::CpoName | ConfigurationKey::OrganizationName
-      );
-      // A profile replaces declared values and clears its old values, but
-      // leaves unrelated explicit runtime overrides intact.
-      let refresh = connection_setting
-        || (organization && refresh_organization)
-        || (!organization
-          && (entry.origin == ConfigurationOrigin::Profile
-            || self.config.ocpp_configs.contains_key(&key.canonical())));
-      if refresh && let Some(local_entry) = local_entries.remove(key) {
-        *entry = local_entry;
+        entry,
+        &self.config.ocpp_configs,
+        derived_name,
+      ) {
+        continue;
       }
+      if key == ConfigurationKey::CpoName {
+        self.security.cpo_name.clone_from(&replacement.value);
+        self.security.cpo_name_is_derived =
+          replacement.origin != ConfigurationOrigin::Profile;
+      }
+      *entry = replacement;
     }
     self.security.supported_file_transfer_protocols =
       crate::ocpp::parse_file_transfer_protocols(

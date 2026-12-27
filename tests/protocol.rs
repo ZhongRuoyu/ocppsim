@@ -564,6 +564,96 @@ async fn connection_receipts_distinguish_local_tls_and_http_refusal() {
 }
 
 #[tokio::test]
+async fn protocol_changes_validate_retained_overrides_before_applying() {
+  use ConfigurationKey::{
+    CpoName, MeterValueSampleInterval, OrganizationName,
+    SupportedFileTransferProtocols,
+  };
+
+  for (protocol, limit) in
+    [(OcppVersion::V1_6, 500), (OcppVersion::V2_0_1, 1000)]
+  {
+    let mut peer = Csms::connect(OcppVersion::V2_1, 10).await;
+    let handle = peer.handle.clone();
+    // Keep the list HTTPS-only. Resetting it to defaults would enable HTTP.
+    let protocols = format!("{}HTTPS", "HTTPS,".repeat(limit / 6));
+    peer
+      .send(json!([2, "set", "SetVariables", {
+        "setVariableData": [{
+          "component": {"name": "SecurityCtrlr"},
+          "variable": {"name": "SupportedFileTransferProtocols"},
+          "attributeValue": protocols
+        }]
+      }]))
+      .await;
+    let result = peer.response("set").await;
+    assert_eq!(
+      result["setVariableResult"][0]["attributeStatus"],
+      "Accepted"
+    );
+    handle.disconnect().unwrap().wait().await.unwrap();
+    for (key, value) in [
+      (OrganizationName, "a".repeat(limit + 1)),
+      (MeterValueSampleInterval, "44".into()),
+    ] {
+      handle
+        .set_configuration(key, value)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    }
+    let before = handle.observations().snapshot();
+    let target = SimulatorSettings::builder()
+      .connection(
+        format!("ws://{}/ocpp", peer.listener.local_addr().unwrap()),
+        "NEW",
+      )
+      .protocol(protocol)
+      .strict(true);
+    for (key, other, value) in [
+      (CpoName, SupportedFileTransferProtocols, "HTTPS"),
+      (SupportedFileTransferProtocols, CpoName, "operator"),
+    ] {
+      let settings =
+        target.clone().configuration(other, value).build().unwrap();
+      let mut connect = handle.connect_with(settings).unwrap();
+      let error = wait_operation(&mut connect).await.unwrap_err();
+      assert_eq!(error.kind(), ErrorKind::InvalidInput);
+      assert!(error.message().contains(key.as_str()));
+      assert!(!error.was_applied());
+      assert_eq!(handle.observations().snapshot(), before);
+    }
+
+    let settings = target
+      .configuration(CpoName, "operator")
+      .configuration(SupportedFileTransferProtocols, "HTTPS")
+      .build()
+      .unwrap();
+    let mut connect = handle.connect_with(settings).unwrap();
+    peer.socket = Csms::accept(&peer.listener, protocol).await;
+    wait_operation(&mut connect).await.unwrap();
+    let after = handle.observations().snapshot();
+    for key in [CpoName, OrganizationName] {
+      let entry = &after.configuration[&key];
+      assert_eq!(entry.value.as_deref(), Some("operator"));
+      assert_eq!(entry.origin, ConfigurationOrigin::Profile);
+    }
+    assert_eq!(
+      after.configuration[&MeterValueSampleInterval],
+      before.configuration[&MeterValueSampleInterval]
+    );
+    assert_eq!(
+      after.configuration[&SupportedFileTransferProtocols]
+        .value
+        .as_deref(),
+      Some("HTTPS")
+    );
+    peer.finish().await;
+  }
+}
+
+#[tokio::test]
 async fn connect_with_keeps_remote_transactions_at_the_original_target() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_1] {
     let mut peer = Csms::connect(protocol, 100).await;

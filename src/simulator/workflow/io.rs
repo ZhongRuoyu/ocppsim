@@ -16,7 +16,30 @@ impl Engine {
       return;
     }
 
-    self.stop_heartbeat();
+    self.replace_heartbeat_timer(Some(seconds));
+    self.emit_snapshot();
+  }
+
+  /// Stops the periodic heartbeat task if one is active.
+  pub(in crate::simulator) fn stop_heartbeat(&mut self) {
+    if self.heartbeat.is_some() {
+      self.replace_heartbeat_timer(None);
+      self.emit_snapshot();
+    }
+  }
+
+  /// Applies a validated interval without publishing a partial profile change.
+  pub(in crate::simulator) fn replace_heartbeat_timer(
+    &mut self,
+    interval: Option<u64>,
+  ) {
+    if self.heartbeat.take().is_some() {
+      self.mark_operation_applied();
+      self.log(LogLevel::Info, "Periodic heartbeat stopped.");
+    }
+    let Some(seconds) = interval else {
+      return;
+    };
 
     let tx = self.self_cmd_tx.clone();
     let handle = tokio::spawn(async move {
@@ -34,16 +57,6 @@ impl Engine {
       LogLevel::Info,
       format!("Periodic heartbeat started: every {seconds}s"),
     );
-    self.emit_snapshot();
-  }
-
-  /// Stops the periodic heartbeat task if one is active.
-  pub(in crate::simulator) fn stop_heartbeat(&mut self) {
-    if self.heartbeat.take().is_some() {
-      self.mark_operation_applied();
-      self.log(LogLevel::Info, "Periodic heartbeat stopped.");
-      self.emit_snapshot();
-    }
   }
 
   /// Sends a CALLRESULT frame for an inbound CALL.

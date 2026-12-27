@@ -227,6 +227,9 @@ impl SimulatorHandle {
   /// the same effective URL, charge point ID, and protocol.
   /// A target change fails with [`ErrorKind::Unavailable`] before applying
   /// settings, including when a transaction request's delivery is uncertain.
+  /// If a retained local or CSMS override is invalid for the new protocol,
+  /// the operation fails with [`ErrorKind::InvalidInput`] before any change.
+  /// The new settings can explicitly replace the incompatible value.
   /// Completion has the same meaning as [`connect`](Self::connect).
   ///
   /// # Errors
