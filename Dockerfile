@@ -1,10 +1,31 @@
-ARG RUST_VERSION=1
-FROM rust:"$RUST_VERSION-alpine" AS build
+FROM alpine:latest AS toolchain
 
-RUN --mount=type=cache,target=/var/cache/apk \
-  apk add git
+RUN --mount=type=cache,target=/var/cache/apk <<RUN
+  apk add \
+    ca-certificates \
+    curl \
+    git \
+    musl-dev \
+    gcc
+RUN
+
+ENV \
+  RUSTUP_HOME=/usr/local/rustup \
+  CARGO_HOME=/usr/local/cargo \
+  PATH="/usr/local/cargo/bin:$PATH"
+
+RUN <<RUN
+  set -eux
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+    sh -s -- -y --no-modify-path --default-toolchain none
+RUN
 
 WORKDIR /app
+COPY rust-toolchain.toml .
+RUN rustup toolchain install --profile minimal --no-self-update
+
+FROM toolchain AS build
+
 RUN \
   --mount=type=bind,source=.git,target=.git \
   --mount=type=bind,source=src,target=src \

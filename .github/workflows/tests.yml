@@ -39,17 +39,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Determine Rust stable channel metadata
-        id: rust-stable-metadata
-        run: |
-          rust_stable_manifest="$(curl -fsSL https://static.rust-lang.org/dist/channel-rust-stable.toml)"
-          rust_stable_date="$(sed -En 's/^date = "(.+)"$/\1/p' <<< "$rust_stable_manifest")"
-          echo "rust_stable_date=$rust_stable_date" >> "$GITHUB_OUTPUT"
       - name: Set up Rust
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
-            sh -s -- -y --no-modify-path \
-              --default-toolchain stable
+        run: rustup toolchain install
       - name: Cache Cargo registry
         # zizmor: ignore[cache-poisoning] We never use the cache for releases.
         if: (github.event_name == 'push' && github.ref_type == 'branch') || github.event_name == 'pull_request'
@@ -70,9 +61,9 @@ jobs:
         with:
           path: |
             target
-          key: tests-target-${{ steps.rust-stable-metadata.outputs.rust_stable_date }}-${{ hashFiles('**/Cargo.lock') }}
+          key: tests-target-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            tests-target-${{ steps.rust-stable-metadata.outputs.rust_stable_date }}-
+            tests-target-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Run format check
         run: cargo fmt --all --check
       - name: Run build

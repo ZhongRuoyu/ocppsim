@@ -85,20 +85,11 @@ jobs:
             echo "skip_setup_rust=${skip_setup_rust:-false}"
             echo "rust_ci_image=${rust_ci_image:-false}"
           } >> "$GITHUB_OUTPUT"
-      - name: Determine Rust stable channel metadata
-        id: rust-stable-metadata
-        run: |
-          rust_stable_manifest="$(curl -fsSL https://static.rust-lang.org/dist/channel-rust-stable.toml)"
-          rust_stable_date="$(sed -En 's/^date = "(.+)"$/\1/p' <<< "$rust_stable_manifest")"
-          echo "rust_stable_date=$rust_stable_date" >> "$GITHUB_OUTPUT"
       - name: Set up Rust
         if: ${{ !fromJson(steps.setup-build.outputs.skip_setup_rust) }}
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
-            sh -s -- -y --no-modify-path \
-              --default-toolchain stable \
-              --target "$TARGET"
+        run: rustup toolchain install --target "$TARGET"
       - name: Cache Cargo registry
+        # zizmor: ignore[cache-poisoning] We never use the cache for releases.
         if: inputs.cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -110,51 +101,65 @@ jobs:
           restore-keys: |
             build-cargo-${{ matrix.target }}-
       - name: Cache build artifacts
+        # zizmor: ignore[cache-poisoning] We never use the cache for releases.
         id: cache-target
         if: inputs.cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             target
-          key: build-target-${{ matrix.target }}-${{ env.PROFILE }}-${{ steps.rust-stable-metadata.outputs.rust_stable_date }}-${{ hashFiles('**/Cargo.lock') }}
+          key: build-target-${{ matrix.target }}-${{ env.PROFILE }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            build-target-${{ matrix.target }}-${{ env.PROFILE }}-${{ steps.rust-stable-metadata.outputs.rust_stable_date }}-
-      - name: Determine version
-        id: version
-        run: |
-          if [[ "$STABLE" = "true" ]]; then
-            version="$(
-              cargo metadata --format-version=1 --no-deps |
-                jq --raw-output \
-                  --arg package ocppsim \
-                  '.packages[] | select(.name == $package) | .version'
-            )"
-          else
-            version="$GITHUB_SHA"
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-        env:
-          STABLE: ${{ inputs.stable }}
+            build-target-${{ matrix.target }}-${{ env.PROFILE }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: Prepare container
         if: fromJson(steps.setup-build.outputs.container)
         id: container
         run: |
-          rust_stable="$(gh api /repos/rust-lang/rust/releases/latest --jq '.tag_name')"
-          case "$TARGET" in
-          x86_64-unknown-linux-gnu) image="dist-x86_64-linux" ;;
-          aarch64-unknown-linux-gnu) image="dist-aarch64-linux" ;;
-          x86_64-unknown-linux-musl) image="rust:$rust_stable-alpine" ;;
-          aarch64-unknown-linux-musl) image="rust:$rust_stable-alpine" ;;
-          esac
           if [[ "$RUST_CI_IMAGE" = true ]]; then
-            rust_stable_commit="$(gh api "/repos/rust-lang/rust/commits/refs/tags/$rust_stable" --jq '.sha')"
+            case "$TARGET" in
+            x86_64-unknown-linux-gnu) image="dist-x86_64-linux" ;;
+            aarch64-unknown-linux-gnu) image="dist-aarch64-linux" ;;
+            esac
+            rust_commit="$(rustc -vV | sed -n 's/^commit-hash: //p')"
             artifacts_base_url="https://ci-artifacts.rust-lang.org/rustc-builds"
-            image="$(curl -fsSL "$artifacts_base_url/$rust_stable_commit/image-$image.txt")"
+            image="$(curl -fsSL "$artifacts_base_url/$rust_commit/image-$image.txt")"
+            docker pull "$image"
+          else
+            image=ocppsim-toolchain
+            case "$TARGET" in
+            x86_64-unknown-linux-musl) platform=linux/x86_64 ;;
+            aarch64-unknown-linux-musl) platform=linux/aarch64 ;;
+            esac
+            docker_target=toolchain
+            if [[ "$CACHE" = true ]]; then
+              cache_from="type=gha,scope=toolchain-$TARGET"
+              cache_to="type=gha,scope=toolchain-$TARGET,mode=max"
+            fi
           fi
-          echo "image=$image" >> "$GITHUB_OUTPUT"
+          {
+            echo "image=$image"
+            echo "platform=${platform:-}"
+            echo "docker_target=${docker_target:-}"
+            echo "cache_from=${cache_from:-}"
+            echo "cache_to=${cache_to:-}"
+          } >> "$GITHUB_OUTPUT"
         env:
-          GH_TOKEN: ${{ github.token }}
+          CACHE: ${{ inputs.cache }}
           RUST_CI_IMAGE: ${{ steps.setup-build.outputs.rust_ci_image }}
+      - name: Set up Docker Buildx
+        if: steps.container.outputs.docker_target != ''
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build toolchain image
+        if: steps.container.outputs.docker_target != ''
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          tags: ${{ steps.container.outputs.image }}
+          platforms: ${{ steps.container.outputs.platform }}
+          target: ${{ steps.container.outputs.docker_target }}
+          cache-from: ${{ steps.container.outputs.cache_from }}
+          cache-to: ${{ steps.container.outputs.cache_to }}
+          load: true
       - name: Start container
         if: fromJson(steps.setup-build.outputs.container)
         run: |
@@ -172,7 +177,6 @@ jobs:
               --mount "type=bind,source=$HOME/.cargo/git/db,target=/usr/local/cargo/git/db"
             )
           fi
-          docker pull "$IMAGE"
           docker run --detach --rm \
             --name build \
             --user "$(id -u):$(id -g)" \
@@ -191,6 +195,22 @@ jobs:
         env:
           IMAGE: ${{ steps.container.outputs.image }}
           RUST_CI_IMAGE: ${{ steps.setup-build.outputs.rust_ci_image }}
+      - name: Determine version
+        id: version
+        run: |
+          if [[ "$STABLE" = "true" ]]; then
+            version="$(
+              ${CARGO:-cargo} metadata --format-version=1 --no-deps |
+                jq --exit-status --raw-output \
+                  --arg package ocppsim \
+                  '.packages[] | select(.name == $package) | .version'
+            )"
+          else
+            version="$GITHUB_SHA"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+        env:
+          STABLE: ${{ inputs.stable }}
       - name: Run build
         run: |
           ${CARGO:-cargo} build --locked --all-targets --all-features \
