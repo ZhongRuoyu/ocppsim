@@ -109,11 +109,37 @@ impl RequestStopTransactionRequest_V2_X {
   }
 }
 
+/// Distinguishes station scope from an unmodeled EVSE or connector.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ConnectorTarget {
+  /// The request addresses the entire station.
+  All,
+  /// The local connector corresponding to one EVSE.
+  One(u16),
+  /// The specified EVSE or physical connector cannot be addressed.
+  Unsupported,
+}
+
+impl ConnectorTarget {
+  /// Only an omitted EVSE selects every connector in OCPP 2.x.
+  fn parse_evse(payload: &Value) -> Result<Self> {
+    let Some(evse) = payload.get("evse") else {
+      return Ok(Self::All);
+    };
+    let id = required_u16_field(evse, "id")?;
+    let connector = optional_u16_field(evse, "connectorId")?;
+    if id == 0 || connector.is_some_and(|id| id != 1) {
+      return Ok(Self::Unsupported);
+    }
+    Ok(Self::One(id))
+  }
+}
+
 /// Availability change normalized across protocol versions.
 #[derive(Debug, Clone, Copy)]
 pub(in crate::simulator) struct AvailabilityRequest {
-  /// Connector or EVSE selection, with station-wide scope when omitted.
-  pub connector: Option<u16>,
+  /// Scope of the requested change.
+  pub(super) target: ConnectorTarget,
   /// Requested local state, or `None` for an unrecognized status.
   pub target_status: Option<ConnectorStatus>,
 }
@@ -123,7 +149,10 @@ impl AvailabilityRequest {
   pub(in crate::simulator) fn parse_v1_6(payload: &Value) -> Result<Self> {
     let requested = required_string_field(payload, "type")?;
     Ok(Self {
-      connector: Some(required_u16_field(payload, "connectorId")?),
+      target: match required_u16_field(payload, "connectorId")? {
+        0 => ConnectorTarget::All,
+        id => ConnectorTarget::One(id),
+      },
       target_status: parse_operational_status(requested),
     })
   }
@@ -132,7 +161,7 @@ impl AvailabilityRequest {
   pub(in crate::simulator) fn parse_v2_x(payload: &Value) -> Result<Self> {
     let requested = required_string_field(payload, "operationalStatus")?;
     Ok(Self {
-      connector: optional_nested_u16_field(payload, "evse", "id")?,
+      target: ConnectorTarget::parse_evse(payload)?,
       target_status: parse_operational_status(requested),
     })
   }
@@ -501,8 +530,8 @@ impl TriggerMessageRequestV1_6 {
 pub(in crate::simulator) struct TriggerMessageRequest_V2_X {
   /// Wire name to check against the active protocol version.
   pub requested_message: String,
-  /// Local connector selected by the optional EVSE object.
-  pub connector: Option<u16>,
+  /// Scope of a connector-specific report.
+  pub(super) target: ConnectorTarget,
 }
 
 impl TriggerMessageRequest_V2_X {
@@ -511,7 +540,7 @@ impl TriggerMessageRequest_V2_X {
     Ok(Self {
       requested_message: required_string_field(payload, "requestedMessage")?
         .to_string(),
-      connector: optional_nested_u16_field(payload, "evse", "id")?,
+      target: ConnectorTarget::parse_evse(payload)?,
     })
   }
 }
@@ -615,28 +644,4 @@ fn optional_object_field(
     return Err(anyhow!("{field} must be an object."));
   }
   Ok(Some(value.clone()))
-}
-
-/// Checks the nested object and connector range when the fields are present.
-fn optional_nested_u16_field(
-  payload: &Value,
-  object_field: &str,
-  field: &str,
-) -> Result<Option<u16>> {
-  let Some(value) = payload.get(object_field) else {
-    return Ok(None);
-  };
-  let object = value
-    .as_object()
-    .ok_or_else(|| anyhow!("{object_field} must be an object."))?;
-  let Some(value) = object.get(field) else {
-    return Ok(None);
-  };
-  let raw = payload_integer::<u64>(value).ok_or_else(|| {
-    anyhow!("{object_field}.{field} must be an unsigned integer.")
-  })?;
-  let parsed = u16::try_from(raw).map_err(|_| {
-    anyhow!("{object_field}.{field} is outside the supported connector range.")
-  })?;
-  Ok(Some(parsed))
 }

@@ -10,8 +10,8 @@ use super::super::{
   TxEventType, Value, WsMessageSink, anyhow, json, validate_outbound_id_token,
 };
 use super::request::{
-  RequestStartTransactionRequest_V2_X, RequestStopTransactionRequest_V2_X,
-  TriggerMessageRequest_V2_X,
+  ConnectorTarget, RequestStartTransactionRequest_V2_X,
+  RequestStopTransactionRequest_V2_X, TriggerMessageRequest_V2_X,
 };
 
 impl Engine {
@@ -444,7 +444,28 @@ impl Engine {
         .send_status_response(write, message_id, ResponseStatus::NotImplemented)
         .await;
     };
-    match self.trigger_message_v2_x(message, request.connector) {
+    // F06.FR.03 ignores the EVSE for station-level messages.
+    let connector = if matches!(
+      message,
+      TriggerMessage_V2_X::StatusNotification
+        | TriggerMessage_V2_X::MeterValues
+        | TriggerMessage_V2_X::TransactionEvent
+    ) {
+      match request.target {
+        ConnectorTarget::All => None,
+        ConnectorTarget::One(id) if self.connectors.contains_key(&id) => {
+          Some(id)
+        }
+        _ => {
+          return self
+            .send_status_response(write, message_id, ResponseStatus::Rejected)
+            .await;
+        }
+      }
+    } else {
+      None
+    };
+    match self.trigger_message_v2_x(message, connector) {
       Ok(status) => self.send_status_response(write, message_id, status).await,
       Err(error) => {
         self

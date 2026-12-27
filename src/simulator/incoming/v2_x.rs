@@ -183,6 +183,10 @@ impl Engine {
     payload: &Value,
   ) -> Result<ResponseStatus> {
     let request = ReserveNowRequest_V2_X::parse(payload)?;
+    // Only an omitted EVSE requests automatic selection in OCPP 2.x.
+    if request.connector == Some(0) {
+      return Ok(ResponseStatus::Rejected);
+    }
     self
       .reserve_connector(request.connector.unwrap_or(0), request.reservation_id)
   }

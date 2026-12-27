@@ -4,7 +4,7 @@ use super::super::{
   ChargingRateUnit, ConnectorStatus, Engine, ResponseStatus, Result, Value,
   anyhow, required_i64_field,
 };
-use super::request::AvailabilityRequest;
+use super::request::{AvailabilityRequest, ConnectorTarget};
 
 impl Engine {
   /// Rejects a stop that cannot be queued without closing the connection.
@@ -30,14 +30,10 @@ impl Engine {
     let Some(target_status) = request.target_status else {
       return Ok(ResponseStatus::Rejected);
     };
-    let targets: Vec<u16> = if request.connector.unwrap_or(0) == 0 {
-      self.connectors.keys().copied().collect()
-    } else if let Some(connector) = request.connector
-      && self.connectors.contains_key(&connector)
-    {
-      vec![connector]
-    } else {
-      return Ok(ResponseStatus::Rejected);
+    let targets = match request.target {
+      ConnectorTarget::All => self.connectors.keys().copied().collect(),
+      ConnectorTarget::One(id) if self.connectors.contains_key(&id) => vec![id],
+      _ => return Ok(ResponseStatus::Rejected),
     };
 
     let mut scheduled = false;

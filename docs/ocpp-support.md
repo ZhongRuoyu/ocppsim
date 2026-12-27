@@ -624,6 +624,11 @@ constraints, sales tariff data, or time-based schedule precedence.
 For OCPP 2.0.1 and OCPP 2.1, each local connector is represented as one EVSE
 with `connectorId = 1`.
 Multiple physical connectors under one EVSE are not modeled.
+For availability changes and connector-specific triggers, omitting the EVSE
+selects all connectors.
+A supplied EVSE must have a positive ID and can only target connector 1.
+Station-level triggers ignore the EVSE selection.
+Omit the EVSE ID to let the station choose a connector for a reservation.
 OCPP 2.x `UnlockConnector` requests for other `connectorId` values return
 `UnknownConnector`.
 

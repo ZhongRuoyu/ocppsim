@@ -2782,6 +2782,104 @@ async fn trigger_message_v1_6_standard_and_extended_are_separate() {
 }
 
 #[tokio::test]
+async fn malformed_or_unsupported_evses_never_select_other_connectors() {
+  for protocol in v2_x_protocols() {
+    for strict in [false, true] {
+      for (action, request) in [
+        (
+          "ChangeAvailability",
+          json!({"operationalStatus":"Inoperative"}),
+        ),
+        (
+          "TriggerMessage",
+          json!({"requestedMessage":"StatusNotification"}),
+        ),
+        ("TriggerMessage", json!({"requestedMessage":"MeterValues"})),
+        (
+          "TriggerMessage",
+          json!({"requestedMessage":"TransactionEvent"}),
+        ),
+      ] {
+        for (evse, malformed) in [
+          (json!({}), true),
+          (json!({"connectorId":1}), true),
+          (json!({"id":1,"connectorId":"1"}), true),
+          (json!({"id":0}), false),
+          (json!({"id":3}), false),
+          (json!({"id":1,"connectorId":0}), false),
+          (json!({"id":1,"connectorId":2}), false),
+        ] {
+          let mut payload = request.clone();
+          payload["evse"] = evse;
+          let (reply, station) = capture_inbound_call_response_with_strict(
+            protocol, strict, action, payload,
+          )
+          .await;
+          match reply {
+            OcppFrame::CallError { code, .. } if malformed => {
+              assert_eq!(code, format_violation_code(protocol));
+            }
+            OcppFrame::CallResult { payload, .. } if !malformed => {
+              assert_eq!(payload["status"], "Rejected");
+            }
+            _ => panic!("unexpected {action} result: {reply:?}"),
+          }
+          assert!(station.queue.is_empty());
+          assert!(
+            station
+              .connectors
+              .values()
+              .all(|state| state.status == ConnectorStatus::Available)
+          );
+        }
+      }
+    }
+  }
+}
+
+#[tokio::test]
+async fn station_triggers_ignore_irrelevant_connector_numbers() {
+  for protocol in v2_x_protocols() {
+    let (reply, station) = capture_inbound_call_response(
+      protocol,
+      "TriggerMessage",
+      json!({
+        "requestedMessage":"Heartbeat", "evse":{"id":1,"connectorId":2}
+      }),
+    )
+    .await;
+    assert!(matches!(
+      reply,
+      OcppFrame::CallResult { payload, .. } if payload["status"] == "Accepted"
+    ));
+    assert_eq!(station.queue[0].action, "Heartbeat");
+  }
+}
+
+#[test]
+fn evse_selection_for_reservations_requires_omission_or_a_positive_id() {
+  for protocol in v2_x_protocols() {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    let mut request = json!({
+      "expiryDateTime":"2026-11-03T00:00:00Z","id":7,
+      "idToken":{"idToken":"driver","type":"Central"}
+    });
+    request["evseId"] = json!(0);
+    assert_eq!(
+      station.reserve_now_v2_x(&request).unwrap(),
+      ResponseStatus::Rejected
+    );
+    assert!(station.reservations.is_empty());
+    request.as_object_mut().unwrap().remove("evseId");
+    assert_eq!(
+      station.reserve_now_v2_x(&request).unwrap(),
+      ResponseStatus::Accepted
+    );
+    assert_eq!(station.reservations[&7], 1);
+  }
+}
+
+#[tokio::test]
 async fn trigger_message_v2_x_enqueues_requested_simulator_calls() {
   for protocol in v2_x_protocols() {
     let (frame, simulator) = capture_inbound_call_response(
