@@ -1,5 +1,6 @@
 //! Implements request behavior shared across OCPP dialects.
 
+use super::super::types::StoredChargingProfile;
 use super::super::{
   ChargingRateUnit, ConnectorStatus, Engine, ResponseStatus, Result, Value,
   anyhow, required_i64_field,
@@ -180,7 +181,13 @@ impl Engine {
 
     let limit = Self::validated_profile_limit(profile)?;
     for target in targets {
-      self.charging_profiles.insert(target, profile.clone());
+      self.charging_profiles.insert(
+        target,
+        StoredChargingProfile {
+          target: requested_connector,
+          payload: profile.clone(),
+        },
+      );
       self.set_offered_limit(target, Some(limit))?;
       self.apply_charging_profile_state(target)?;
     }
@@ -230,40 +237,25 @@ impl Engine {
     })
   }
 
-  /// Builds target connectors for a charging-profile clear request.
-  pub(in crate::simulator) fn clear_profile_targets(
-    &self,
-    connector: Option<u16>,
-  ) -> Option<Vec<u16>> {
-    match connector {
-      Some(0) | None => Some(self.connectors.keys().copied().collect()),
-      Some(connector) => self
-        .connectors
-        .contains_key(&connector)
-        .then_some(vec![connector]),
-    }
-  }
-
-  /// Clears stored charging profiles that match a predicate.
+  /// Clears profiles matching the original installation scope and filters.
   pub(in crate::simulator) fn clear_charging_profiles_matching<F>(
     &mut self,
-    targets: Vec<u16>,
+    target: Option<u16>,
     matches_profile: F,
   ) -> ResponseStatus
   where
     F: Fn(&Value) -> bool,
   {
-    let mut cleared = Vec::new();
-    for connector in targets {
-      let should_remove = self
-        .charging_profiles
-        .get(&connector)
-        .is_some_and(&matches_profile);
-      if should_remove {
-        self.charging_profiles.remove(&connector);
-        cleared.push(connector);
-      }
-    }
+    // Station profiles affect individual connectors, but only an omitted
+    // target matches both station and connector profiles.
+    let cleared: Vec<_> = self
+      .charging_profiles
+      .extract_if(.., |_, profile| {
+        target.is_none_or(|id| id == profile.target)
+          && matches_profile(&profile.payload)
+      })
+      .map(|(connector, _)| connector)
+      .collect();
 
     if cleared.is_empty() {
       return ResponseStatus::Unknown;
@@ -284,7 +276,7 @@ impl Engine {
   ) -> Option<(f64, ChargingRateUnit)> {
     let limit = self.connectors.get(&connector)?.offered_limit?;
     let profile = self.charging_profiles.get(&connector)?;
-    let unit = Self::profile_charging_rate_unit(profile).ok()?;
+    let unit = Self::profile_charging_rate_unit(&profile.payload).ok()?;
     if requested_unit.is_some_and(|requested| requested != unit) {
       return None;
     }

@@ -8,11 +8,12 @@ use super::super::payloads::{
 use super::super::support::payload_integer;
 use super::super::{
   ChargingRateUnit, ConfigurationKey, ConfigurationOrigin, Engine, LogLevel,
-  ResponseStatus, Result, Value, anyhow, now_timestamp, required_string_field,
+  ResponseStatus, Result, Value, anyhow, now_timestamp, required_i64_field,
+  required_string_field,
 };
 use super::request::{
   AvailabilityRequest, CancelReservationRequest,
-  ClearChargingProfileRequestV1_6, CompositeScheduleRequestV1_6,
+  ClearChargingProfileCriteriaV1_6, CompositeScheduleRequestV1_6,
   DataTransferRequestV1_6, ReserveNowRequestV1_6, SendLocalListRequestV1_6,
   SetChargingProfileRequestV1_6, UnlockConnectorRequestV1_6,
 };
@@ -191,27 +192,27 @@ impl Engine {
     &mut self,
     payload: &Value,
   ) -> Result<ResponseStatus> {
-    let request = ClearChargingProfileRequestV1_6::parse(payload)?;
-    let Some(targets) = self.clear_profile_targets(request.connector) else {
-      return Ok(ResponseStatus::Unknown);
-    };
-    let profile_id = request.profile_id;
-    let purpose = request.purpose.as_deref();
-    let stack_level = request.stack_level;
+    // OCPP 1.6 errata 3.26 gives an explicit ID precedence over all filters.
+    if payload.get("id").is_some() {
+      let id = required_i64_field(payload, "id")?;
+      return Ok(self.clear_charging_profiles_matching(None, |profile| {
+        profile.get("chargingProfileId").and_then(payload_integer) == Some(id)
+      }));
+    }
 
-    Ok(self.clear_charging_profiles_matching(targets, |profile| {
-      profile_id.is_none_or(|value| {
-        profile.get("chargingProfileId").and_then(payload_integer)
-          == Some(value)
-      }) && purpose.is_none_or(|value| {
-        profile
-          .get("chargingProfilePurpose")
-          .and_then(Value::as_str)
-          == Some(value)
-      }) && stack_level.is_none_or(|value| {
-        profile.get("stackLevel").and_then(payload_integer) == Some(value)
-      })
-    }))
+    let criteria = ClearChargingProfileCriteriaV1_6::parse(payload)?;
+    Ok(
+      self.clear_charging_profiles_matching(criteria.connector, |profile| {
+        criteria.purpose.as_deref().is_none_or(|purpose| {
+          profile
+            .get("chargingProfilePurpose")
+            .and_then(Value::as_str)
+            == Some(purpose)
+        }) && criteria.stack_level.is_none_or(|level| {
+          profile.get("stackLevel").and_then(payload_integer) == Some(level)
+        })
+      }),
+    )
   }
 
   /// Handles `GetCompositeSchedule.req` for OCPP 1.6.

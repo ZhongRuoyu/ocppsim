@@ -562,6 +562,15 @@ impl ConnectorStatus {
   }
 }
 
+/// Effective profile on a connector, including the scope used to install it.
+#[derive(Debug, Clone)]
+pub(in crate::simulator) struct StoredChargingProfile {
+  /// Zero for the whole station, otherwise the selected connector or EVSE.
+  pub(in crate::simulator) target: u16,
+  /// Original profile for schedule generation and matching clear filters.
+  pub(in crate::simulator) payload: Value,
+}
+
 /// Mutable state associated with one physical connector.
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct ConnectorState {
@@ -1069,8 +1078,9 @@ pub(in crate::simulator) struct Engine {
     BTreeMap<ConfigurationKey, ConfigurationEntry>,
   /// Reservation IDs mapped to their assigned connectors.
   pub(in crate::simulator) reservations: BTreeMap<i64, u16>,
-  /// Stored charging profile payloads by connector.
-  pub(in crate::simulator) charging_profiles: BTreeMap<u16, Value>,
+  /// Effective charging profiles by connector.
+  pub(in crate::simulator) charging_profiles:
+    BTreeMap<u16, StoredChargingProfile>,
   /// Current security policy, inventory, and event history.
   pub(in crate::simulator) security: SecurityState,
   /// Version reported for the simulated local authorization list.

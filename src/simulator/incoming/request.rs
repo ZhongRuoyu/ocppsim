@@ -349,23 +349,20 @@ impl SetChargingProfileRequest_V2_X {
 
 /// Optional top-level filters for removing OCPP 1.6 charging profiles.
 #[derive(Debug, Clone)]
-pub(in crate::simulator) struct ClearChargingProfileRequestV1_6 {
-  /// Restricts removal to a connector when specified and nonzero.
+pub(in crate::simulator) struct ClearChargingProfileCriteriaV1_6 {
+  /// Selects station profiles at zero or one connector at a positive ID.
   pub connector: Option<u16>,
-  /// Identifier of a specific profile to remove.
-  pub profile_id: Option<i64>,
   /// Required profile purpose, if supplied.
   pub purpose: Option<String>,
   /// Required profile priority, if supplied.
   pub stack_level: Option<i64>,
 }
 
-impl ClearChargingProfileRequestV1_6 {
+impl ClearChargingProfileCriteriaV1_6 {
   /// Checks the type of each supplied 1.6 profile filter.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     Ok(Self {
       connector: optional_u16_field(payload, "connectorId")?,
-      profile_id: optional_i64_field(payload, "id")?,
       purpose: optional_string_field(payload, "chargingProfilePurpose")?,
       stack_level: optional_i64_field(payload, "stackLevel")?,
     })
@@ -375,7 +372,7 @@ impl ClearChargingProfileRequestV1_6 {
 /// Nested filters for removing OCPP 2.x charging profiles.
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct ClearChargingProfileCriteria_V2_X {
-  /// Restricts removal to an EVSE when specified and nonzero.
+  /// Selects station profiles at zero or one EVSE at a positive ID.
   pub connector: Option<u16>,
   /// Required profile purpose, if supplied.
   pub purpose: Option<String>,
@@ -404,13 +401,19 @@ pub(in crate::simulator) struct ClearChargingProfileRequest_V2_X {
 }
 
 impl ClearChargingProfileRequest_V2_X {
-  /// Extracts the profile ID and validates any nested criteria object.
+  /// Selects by ID first, using nested criteria only when the ID is absent.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
-    let criteria = optional_object_field(payload, "chargingProfileCriteria")?
-      .map(|value| ClearChargingProfileCriteria_V2_X::parse(&value))
-      .transpose()?;
+    // K10.FR.03 takes precedence over criteria matching in K10.FR.04.
+    let profile_id = optional_i64_field(payload, "chargingProfileId")?;
+    let criteria = if profile_id.is_some() {
+      None
+    } else {
+      optional_object_field(payload, "chargingProfileCriteria")?
+        .map(|value| ClearChargingProfileCriteria_V2_X::parse(&value))
+        .transpose()?
+    };
     Ok(Self {
-      profile_id: optional_i64_field(payload, "chargingProfileId")?,
+      profile_id,
       criteria,
     })
   }

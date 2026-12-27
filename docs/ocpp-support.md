@@ -639,6 +639,13 @@ Changing a limit during a stop updates the phase to restore on failure.
 It leaves the visible stop, vehicle suspension, or service condition intact.
 `ClearChargingProfile` honors connector or EVSE, profile ID, purpose, and stack
 level filters against that simplified store.
+A zero connector or EVSE ID matches only profiles set for the whole station.
+A positive ID matches only profiles installed for that connector, including
+remote-start profiles.
+Omit the connector or EVSE ID to match both scopes.
+An explicit profile ID (`id` in 1.6 or `chargingProfileId` in 2.x) takes
+precedence over every filter.
+An unknown ID returns `Unknown` without clearing other profiles.
 It does not model profile stacking, recurrency, validity windows, phase
 constraints, sales tariff data, or time-based schedule precedence.
 

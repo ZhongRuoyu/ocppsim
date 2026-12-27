@@ -1315,7 +1315,8 @@ async fn remote_start_v1_6_applies_charging_profile_after_authorize() {
     )
     .expect("remote-start authorization should apply");
 
-  assert_eq!(simulator.charging_profiles.get(&1), Some(&profile));
+  assert_eq!(simulator.charging_profiles[&1].target, 1);
+  assert_eq!(simulator.charging_profiles[&1].payload, profile);
   assert_eq!(
     simulator
       .connectors
@@ -1501,7 +1502,8 @@ async fn request_start_v2_x_applies_charging_profile() {
       panic!("expected CALLRESULT frame");
     };
     assert_eq!(payload["status"], json!(ResponseStatus::Accepted.as_str()));
-    assert_eq!(simulator.charging_profiles.get(&1), Some(&profile));
+    assert_eq!(simulator.charging_profiles[&1].target, 1);
+    assert_eq!(simulator.charging_profiles[&1].payload, profile);
     assert_eq!(
       simulator
         .connectors

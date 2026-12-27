@@ -216,9 +216,6 @@ impl Engine {
   ) -> Result<ResponseStatus> {
     let request = ClearChargingProfileRequest_V2_X::parse(payload)?;
     let connector = request.criteria.as_ref().and_then(|item| item.connector);
-    let Some(targets) = self.clear_profile_targets(connector) else {
-      return Ok(ResponseStatus::Unknown);
-    };
     let profile_id = request.profile_id;
     let purpose = request
       .criteria
@@ -227,7 +224,7 @@ impl Engine {
     let stack_level =
       request.criteria.as_ref().and_then(|item| item.stack_level);
 
-    Ok(self.clear_charging_profiles_matching(targets, |profile| {
+    Ok(self.clear_charging_profiles_matching(connector, |profile| {
       profile_id.is_none_or(|value| {
         profile.get("id").and_then(payload_integer) == Some(value)
       }) && purpose.is_none_or(|value| {

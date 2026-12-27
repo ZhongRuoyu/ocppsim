@@ -165,6 +165,74 @@ fn get_composite_schedule_v1_6_rejects_invalid_unit() {
 }
 
 #[test]
+fn clear_profile_distinguishes_station_connector_and_omitted_targets() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    let clear = |station: &mut Engine, target: Option<u16>, level: i64| {
+      let mut criteria = json!({"stackLevel": level});
+      if protocol == OcppVersion::V1_6 {
+        if let Some(id) = target {
+          criteria["connectorId"] = json!(id);
+        }
+        station.clear_charging_profile_v1_6(&criteria).unwrap()
+      } else {
+        if let Some(id) = target {
+          criteria["evseId"] = json!(id);
+        }
+        station
+          .clear_charging_profile_v2_x(&json!({
+            "chargingProfileCriteria": criteria
+          }))
+          .unwrap()
+      }
+    };
+    let profile = zero_limit_profile(protocol);
+    for id in 1..=2 {
+      station
+        .start_transaction(id, "driver".into(), false, None, false)
+        .unwrap();
+    }
+    station.apply_set_charging_profile(1, &profile).unwrap();
+    assert_eq!(clear(&mut station, Some(0), 0), ResponseStatus::Unknown);
+    assert_eq!(
+      station.connectors[&1].status,
+      ConnectorStatus::SuspendedEvse
+    );
+
+    station.apply_set_charging_profile(0, &profile).unwrap();
+    assert_eq!(clear(&mut station, Some(1), 0), ResponseStatus::Unknown);
+    station
+      .apply_remote_start_charging_profile(1, Some(&profile))
+      .unwrap();
+    assert_eq!(clear(&mut station, Some(0), 1), ResponseStatus::Unknown);
+    assert_eq!(clear(&mut station, Some(0), 0), ResponseStatus::Accepted);
+    assert_eq!(station.connectors[&1].offered_limit, Some(0.0));
+    assert_eq!(
+      station.connectors[&1].status,
+      ConnectorStatus::SuspendedEvse
+    );
+    assert!(station.connectors[&2].offered_limit.is_none());
+    assert_eq!(
+      station.connectors[&2].status,
+      station.active_charging_status(2)
+    );
+    assert_eq!(clear(&mut station, Some(0), 0), ResponseStatus::Unknown);
+    assert_eq!(clear(&mut station, Some(1), 0), ResponseStatus::Accepted);
+
+    station.apply_set_charging_profile(0, &profile).unwrap();
+    station.apply_set_charging_profile(2, &profile).unwrap();
+    assert_eq!(clear(&mut station, None, 0), ResponseStatus::Accepted);
+    assert!(station.charging_profiles.is_empty());
+    assert!(
+      station
+        .connectors
+        .values()
+        .all(|state| state.offered_limit.is_none())
+    );
+  }
+}
+
+#[test]
 fn clear_charging_profile_v1_6_honors_connector_filter() {
   let mut simulator = simulator_for_tests();
   assert_eq!(
@@ -208,6 +276,28 @@ fn clear_charging_profile_v1_6_honors_connector_filter() {
   );
   assert!(!simulator.charging_profiles.contains_key(&1));
   assert!(simulator.charging_profiles.contains_key(&2));
+}
+
+#[test]
+fn clear_charging_profile_v1_6_selects_by_id_before_other_filters() {
+  let mut station = simulator_for_tests();
+  let mut profile = zero_limit_profile(OcppVersion::V1_6);
+  for id in 1..=2 {
+    profile["chargingProfileId"] = json!(id);
+    station.apply_set_charging_profile(id, &profile).unwrap();
+  }
+  let clear = |station: &mut Engine, id| {
+    station
+      .clear_charging_profile_v1_6(&json!({
+        "id": id, "connectorId": 0, "stackLevel": 42,
+        "chargingProfilePurpose": "ChargePointMaxProfile"
+      }))
+      .unwrap()
+  };
+  assert_eq!(clear(&mut station, 3), ResponseStatus::Unknown);
+  assert_eq!(clear(&mut station, 1), ResponseStatus::Accepted);
+  assert_eq!(clear(&mut station, 1), ResponseStatus::Unknown);
+  assert_eq!(clear(&mut station, 2), ResponseStatus::Accepted);
 }
 
 #[test]
@@ -334,6 +424,50 @@ fn clear_charging_profile_v2_x_honors_profile_filter() {
     );
     assert!(!simulator.charging_profiles.contains_key(&1));
   });
+}
+
+#[test]
+fn clear_charging_profile_v2_x_selects_by_id_before_criteria() {
+  for protocol in v2_x_protocols() {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    let mut profile = zero_limit_profile(protocol);
+    for id in 1..=2 {
+      profile["id"] = json!(id);
+      station.apply_set_charging_profile(id, &profile).unwrap();
+    }
+    let clear = |station: &mut Engine, id, criteria| {
+      let request = json!({
+        "chargingProfileId": id, "chargingProfileCriteria": criteria
+      });
+      assert_schema_valid(
+        &schema_path(
+          v2_x_schema_dir(protocol),
+          "ClearChargingProfileRequest.json",
+        ),
+        &request,
+      );
+      station.clear_charging_profile_v2_x(&request).unwrap()
+    };
+    // An unknown ID cannot fall back to criteria matching another profile.
+    assert_eq!(
+      clear(&mut station, 3, json!({"evseId": 2})),
+      ResponseStatus::Unknown
+    );
+    assert_eq!(
+      clear(&mut station, 1, json!({"evseId": 0})),
+      ResponseStatus::Accepted
+    );
+    assert!(station.composite_schedule_limit(1, None).is_none());
+    assert!(station.composite_schedule_limit(2, None).is_some());
+    let conflicting = json!({
+      "evseId": 1, "stackLevel": 42, "chargingProfilePurpose": "TxProfile"
+    });
+    assert_eq!(
+      clear(&mut station, 2, conflicting),
+      ResponseStatus::Accepted
+    );
+    assert!(station.composite_schedule_limit(2, None).is_none());
+  }
 }
 
 #[test]
@@ -498,7 +632,7 @@ fn stored_zero_profile_suspends_subsequent_transaction_start() {
       }
 
       assert_eq!(
-        simulator.clear_charging_profiles_matching(vec![1], |_| true),
+        simulator.clear_charging_profiles_matching(Some(1), |_| true),
         ResponseStatus::Accepted
       );
       let expected = if protocol == OcppVersion::V1_6 {
@@ -531,7 +665,7 @@ fn limits_preserve_non_charging_states() {
         .apply_set_charging_profile(1, &zero_limit_profile(protocol))
         .unwrap();
       assert_eq!(station.connectors[&1].status, status);
-      station.clear_charging_profiles_matching(vec![1], |_| true);
+      station.clear_charging_profiles_matching(Some(1), |_| true);
       assert_eq!(station.connectors[&1].status, status);
       assert_eq!(station.queue.len(), 1);
     }
@@ -556,7 +690,7 @@ fn profile_changes_during_stop_apply_only_on_rollback() {
       }
       station.stop_transaction(1, None, false, true).unwrap();
       if clear {
-        station.clear_charging_profiles_matching(vec![1], |_| true);
+        station.clear_charging_profiles_matching(Some(1), |_| true);
       } else {
         station.apply_set_charging_profile(1, &profile).unwrap();
       }
