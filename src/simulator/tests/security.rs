@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use serde_json::{Value, json};
 
+use crate::ocpp::CertificateType;
 use crate::simulator::SimulatorConnectionConfig;
 
 use super::*;
@@ -84,6 +85,168 @@ fn certificate_install_list_and_delete_v1_6() {
   assert_eq!(empty["status"], ResponseStatus::NotFound.as_str());
 }
 
+fn install_root(
+  station: &mut Engine,
+  role: &str,
+  text: &str,
+) -> ResponseStatus {
+  station
+    .install_certificate_from_payload(&json!({
+      "certificateType": role, "certificate": text
+    }))
+    .unwrap()
+}
+
+fn delete_certificate(station: &mut Engine, hash: &Value) -> ResponseStatus {
+  station
+    .delete_certificate_from_payload(&json!({"certificateHashData": hash}))
+    .unwrap()
+}
+
+fn delete_listed_certificate(station: &mut Engine, entry: &Value) {
+  assert_eq!(
+    delete_certificate(station, &entry["certificateHashData"]),
+    ResponseStatus::Accepted
+  );
+}
+
+#[test]
+fn certificate_inventory_maps_signed_chains_before_filtering() {
+  for_each_v2_x_simulator(|protocol, mut station| {
+    let all = json!({});
+    let chains = json!({"certificateType": ["V2GCertificateChain"]});
+    let empty = json!({"status": "NotFound"});
+    for purpose in [
+      "ChargingStationCertificate",
+      "V2GCertificate",
+      "V2G20Certificate",
+    ] {
+      if purpose == "V2G20Certificate" && protocol != OcppVersion::V2_1 {
+        continue;
+      }
+      station.enqueue_sign_certificate(Some(purpose));
+      let call = station.queue.pop_front().unwrap();
+      station
+        .apply_call_result_context(&call.context, &json!({"status":"Accepted"}))
+        .unwrap();
+      let mut signed = json!({"certificateChain": TEST_CERTIFICATE});
+      if protocol == OcppVersion::V2_1 {
+        signed["requestId"] = call.payload["requestId"].clone();
+      } else {
+        signed["certificateType"] = json!(purpose);
+      }
+      assert_eq!(
+        station.certificate_signed_v2_x(&signed).unwrap(),
+        ResponseStatus::Accepted
+      );
+      let listed = station.get_installed_certificate_ids_v2_x(&all).unwrap();
+      assert_schema_valid(
+        &schema_path(
+          v2_x_schema_dir(protocol),
+          "GetInstalledCertificateIdsResponse.json",
+        ),
+        &listed,
+      );
+      assert_eq!(
+        station.get_installed_certificate_ids_v2_x(&chains).unwrap(),
+        listed
+      );
+      if purpose == "ChargingStationCertificate" {
+        assert_eq!(listed, empty);
+        continue;
+      }
+      assert_eq!(listed["status"], "Accepted");
+      let entries = listed["certificateHashDataChain"].as_array().unwrap();
+      assert_eq!(entries.len(), 1);
+      assert_eq!(entries[0]["certificateType"], "V2GCertificateChain");
+      delete_listed_certificate(&mut station, &entries[0]);
+      assert_eq!(
+        station.get_installed_certificate_ids_v2_x(&all).unwrap(),
+        empty
+      );
+    }
+    assert_eq!(station.security.signed_certificates.len(), 1);
+    assert!(
+      station
+        .security
+        .signed_certificates
+        .contains_key(&CertificateType::ChargingStationCertificate)
+    );
+  });
+}
+
+#[tokio::test]
+async fn certificate_inventory_follows_the_active_protocol() {
+  let mut station = simulator_for_tests();
+  station.security.certificate_store_max_length = 2;
+  let central = json!({"certificateType": "CentralSystemRootCertificate"});
+  let csms = json!({"certificateType": ["CSMSRootCertificate"]});
+  let oem = json!({"certificateType": ["OEMRootCertificate"]});
+  let install = |station: &mut Engine, role: &str| {
+    assert_eq!(
+      install_root(station, role, ROOT_CERTIFICATE),
+      ResponseStatus::Accepted
+    );
+  };
+  install(&mut station, "CentralSystemRootCertificate");
+  let original = station
+    .get_installed_certificate_ids_v1_6(&central)
+    .unwrap();
+  station
+    .apply_connection_config(connection_config_for_protocol(OcppVersion::V2_1));
+  install(&mut station, "OEMRootCertificate");
+  // The alias is a duplicate even at capacity, but the OEM root is distinct.
+  install(&mut station, "CSMSRootCertificate");
+  let listed = station.get_installed_certificate_ids_v2_x(&csms).unwrap();
+  assert_eq!(
+    listed["certificateHashDataChain"].as_array().unwrap().len(),
+    1
+  );
+  let entry = &listed["certificateHashDataChain"][0];
+  assert_eq!(entry["certificateType"], "CSMSRootCertificate");
+  assert_eq!(
+    entry["certificateHashData"],
+    original["certificateHashData"][0]
+  );
+  let oem_roots = station.get_installed_certificate_ids_v2_x(&oem).unwrap();
+  assert_eq!(oem_roots["status"], "Accepted");
+  station.apply_connection_config(connection_config_for_protocol(
+    OcppVersion::V2_0_1,
+  ));
+  assert_eq!(
+    station
+      .get_installed_certificate_ids_v2_x(&json!({}))
+      .unwrap(),
+    listed
+  );
+  delete_listed_certificate(&mut station, entry);
+  assert_eq!(
+    station
+      .get_installed_certificate_ids_v2_x(&json!({}))
+      .unwrap(),
+    json!({"status": "NotFound"})
+  );
+  install(&mut station, "CSMSRootCertificate");
+  let listed = station.get_installed_certificate_ids_v2_x(&csms).unwrap();
+  station
+    .apply_connection_config(connection_config_for_protocol(OcppVersion::V1_6));
+  install(&mut station, "CentralSystemRootCertificate");
+  let roots = station
+    .get_installed_certificate_ids_v1_6(&central)
+    .unwrap();
+  assert_eq!(roots, original);
+  assert_eq!(
+    roots["certificateHashData"][0],
+    listed["certificateHashDataChain"][0]["certificateHashData"]
+  );
+  station
+    .apply_connection_config(connection_config_for_protocol(OcppVersion::V2_1));
+  assert_eq!(
+    station.get_installed_certificate_ids_v2_x(&oem).unwrap(),
+    oem_roots
+  );
+}
+
 #[test]
 fn certificate_install_list_and_delete_v2_x() {
   for_each_v2_x_simulator(|protocol, mut simulator| {
@@ -130,13 +293,10 @@ fn certificate_install_list_and_delete_v2_x() {
       &listed,
     );
 
-    let delete_status = simulator
-      .delete_certificate_from_payload(&json!({
-        "certificateHashData": listed["certificateHashDataChain"][0]
-          ["certificateHashData"].clone()
-      }))
-      .expect("delete certificate");
-    assert_eq!(delete_status, ResponseStatus::Accepted);
+    delete_listed_certificate(
+      &mut simulator,
+      &listed["certificateHashDataChain"][0],
+    );
 
     let empty = simulator
       .get_installed_certificate_ids_v2_x(&json!({}))
@@ -720,29 +880,206 @@ fn v2_x_security_ctrlr_read_only_variables_reject_writes() {
   });
 }
 
-#[test]
-fn certificate_store_full_rejects_install_certificate() {
-  let mut simulator = simulator_for_tests();
-  simulator.security.certificate_store_max_length = 1;
+fn station_certificate_hash(station: &Engine) -> Value {
+  let hash = &station.security.signed_certificates
+    [&CertificateType::ChargingStationCertificate];
+  json!({
+    "hashAlgorithm": hash.hash_algorithm,
+    "issuerNameHash": hash.issuer_name_hash,
+    "issuerKeyHash": hash.issuer_key_hash,
+    "serialNumber": hash.serial_number
+  })
+}
 
+#[tokio::test]
+async fn station_certificate_renewals_share_one_protected_slot() {
+  let mut station = simulator_for_tests();
+  let capacity = station.configuration
+    [&ConfigurationKey::CertificateStoreMaxLength]
+    .value
+    .parse::<usize>()
+    .unwrap();
+  let sign = |station: &mut Engine, chain: &str| {
+    match station.config.protocol {
+      OcppVersion::V1_6 => station.certificate_signed_v1_6(
+        &json!({"certificateChain": chain}),
+      ),
+      _ => station.certificate_signed_v2_x(&json!({
+        "certificateChain": chain, "certificateType": "ChargingStationCertificate"
+      })),
+    }
+    .unwrap()
+  };
+  for i in 0..=capacity {
+    assert_eq!(
+      sign(&mut station, &format!("station-{i}")),
+      ResponseStatus::Accepted
+    );
+  }
+  let role = "ManufacturerRootCertificate";
+  for i in 0..capacity {
+    assert_eq!(
+      install_root(&mut station, role, &format!("root-{i}")),
+      ResponseStatus::Accepted
+    );
+  }
+  let mut current = station_certificate_hash(&station);
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1, OcppVersion::V1_6] {
+    station.apply_connection_config(connection_config_for_protocol(protocol));
+    assert_eq!(
+      install_root(&mut station, role, "overflow"),
+      ResponseStatus::Rejected
+    );
+    assert_eq!(sign(&mut station, "invalid"), ResponseStatus::Rejected);
+    assert_eq!(
+      delete_certificate(&mut station, &current),
+      ResponseStatus::Failed
+    );
+    assert_eq!(station_certificate_hash(&station), current);
+    assert_eq!(
+      sign(&mut station, protocol.label()),
+      ResponseStatus::Accepted
+    );
+    assert_eq!(
+      delete_certificate(&mut station, &current),
+      ResponseStatus::NotFound
+    );
+    current = station_certificate_hash(&station);
+    assert_eq!(station.security.signed_certificates.len(), 1);
+  }
+  let listed = station
+    .get_installed_certificate_ids_v1_6(&json!({"certificateType": role}))
+    .unwrap();
+  let roots = listed["certificateHashData"].as_array().unwrap();
+  assert_eq!(roots.len(), capacity);
   assert_eq!(
-    simulator
-      .install_certificate_from_payload(&json!({
-        "certificateType": "CentralSystemRootCertificate",
-        "certificate": "-----BEGIN CERTIFICATE-----A-----END CERTIFICATE-----"
-      }))
-      .expect("install first"),
+    delete_certificate(&mut station, &roots[0]),
     ResponseStatus::Accepted
   );
   assert_eq!(
-    simulator
-      .install_certificate_from_payload(&json!({
-        "certificateType": "ManufacturerRootCertificate",
-        "certificate": "-----BEGIN CERTIFICATE-----B-----END CERTIFICATE-----"
-      }))
-      .expect("install second"),
-    ResponseStatus::Rejected
+    install_root(&mut station, role, "overflow"),
+    ResponseStatus::Accepted
   );
+}
+
+#[test]
+fn untyped_chains_share_station_deletion_protection_until_renewal() {
+  for_each_v2_x_simulator(|_, mut station| {
+    let combined = json!({"certificateChain": TEST_CERTIFICATE});
+    let filter = json!({"certificateType": ["V2GCertificateChain"]});
+    assert_eq!(
+      station.certificate_signed_v2_x(&combined).unwrap(),
+      ResponseStatus::Accepted
+    );
+    let listed = station.get_installed_certificate_ids_v2_x(&filter).unwrap();
+    let shared = &listed["certificateHashDataChain"][0]["certificateHashData"];
+    assert_eq!(*shared, station_certificate_hash(&station));
+    assert_eq!(
+      delete_certificate(&mut station, shared),
+      ResponseStatus::Failed
+    );
+
+    let renewal = json!({
+      "certificateType": "ChargingStationCertificate",
+      "certificateChain": "renewed-station"
+    });
+    assert_eq!(
+      station.certificate_signed_v2_x(&renewal).unwrap(),
+      ResponseStatus::Accepted
+    );
+    assert_eq!(
+      delete_certificate(&mut station, shared),
+      ResponseStatus::Accepted
+    );
+    assert_eq!(
+      station.get_installed_certificate_ids_v2_x(&filter).unwrap()["status"],
+      "NotFound"
+    );
+  });
+}
+
+#[test]
+fn v2g_certificate_renewals_are_independent_of_other_purposes() {
+  let mut station = simulator_for_tests_with_protocol(OcppVersion::V2_1);
+  station.security.certificate_store_max_length = 1;
+  assert_eq!(
+    install_root(&mut station, "V2GRootCertificate", ROOT_CERTIFICATE),
+    ResponseStatus::Accepted
+  );
+  let sign = |station: &mut Engine, purpose: &str, chain: &str| {
+    station
+      .certificate_signed_v2_x(&json!({
+        "certificateType": purpose, "certificateChain": chain
+      }))
+      .unwrap()
+  };
+  let chains = |station: &Engine| {
+    let listed = station
+      .get_installed_certificate_ids_v2_x(
+        &json!({"certificateType": ["V2GCertificateChain"]}),
+      )
+      .unwrap();
+    listed["certificateHashDataChain"]
+      .as_array()
+      .unwrap()
+      .clone()
+  };
+  let v2g = "V2GCertificate";
+  let v2g20 = "V2G20Certificate";
+  assert_eq!(sign(&mut station, v2g, "first"), ResponseStatus::Accepted);
+  let old = chains(&station).remove(0);
+  assert_eq!(sign(&mut station, v2g20, "first"), ResponseStatus::Accepted);
+  let both = chains(&station);
+  assert_eq!(both.len(), 2);
+  assert_eq!(sign(&mut station, v2g, "invalid"), ResponseStatus::Rejected);
+  assert_eq!(chains(&station), both);
+  assert_eq!(sign(&mut station, v2g, "second"), ResponseStatus::Accepted);
+  assert_eq!(
+    delete_certificate(&mut station, &old["certificateHashData"]),
+    ResponseStatus::NotFound
+  );
+  let renewed = chains(&station);
+  assert_eq!(renewed.len(), 2);
+  assert!(renewed.contains(both.iter().find(|entry| **entry != old).unwrap()));
+  for entry in renewed {
+    delete_listed_certificate(&mut station, &entry);
+  }
+  assert_eq!(station.security.roots.len(), 1);
+}
+
+#[test]
+fn certificate_roles_are_checked_without_strict_mode() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    for action in ["InstallCertificate", "CertificateSigned"] {
+      let schema =
+        crate::embedded_schemas::incoming_request_schema_text(protocol, action)
+          .unwrap();
+      let schema: Value = serde_json::from_str(schema).unwrap();
+      let validator = jsonschema::validator_for(&schema).unwrap();
+      let roles = CertificateType::ALL.iter().map(|role| role.as_str());
+      for role in roles.chain(["Unknown"]) {
+        let mut payload = json!({"certificateType": role});
+        let status = if action == "InstallCertificate" {
+          payload["certificate"] = json!(TEST_CERTIFICATE);
+          station.install_certificate_from_payload(&payload)
+        } else {
+          payload["certificateChain"] = json!(TEST_CERTIFICATE);
+          match protocol {
+            OcppVersion::V1_6 => station.certificate_signed_v1_6(&payload),
+            _ => station.certificate_signed_v2_x(&payload),
+          }
+        }
+        .unwrap();
+        let expected = if validator.is_valid(&payload) {
+          ResponseStatus::Accepted
+        } else {
+          ResponseStatus::Rejected
+        };
+        assert_eq!(status, expected, "{protocol:?} {action} {role}");
+      }
+    }
+  }
 }
 
 #[test]
@@ -766,50 +1103,91 @@ fn additional_root_check_keeps_central_root_fallback_only() {
   let mut simulator = simulator_for_tests();
   simulator.security.additional_root_certificate_check = true;
 
+  let role = "CentralSystemRootCertificate";
   for certificate in ["CENTRAL-A", "CENTRAL-B", "CENTRAL-C"] {
     assert_eq!(
-      simulator
-        .install_certificate_from_payload(&json!({
-          "certificateType": "CentralSystemRootCertificate",
-          "certificate": certificate
-        }))
-        .expect("install central root"),
+      install_root(&mut simulator, role, certificate),
       ResponseStatus::Accepted
     );
   }
-  let central_roots = simulator
-    .get_installed_certificate_ids_v1_6(&json!({
-      "certificateType": "CentralSystemRootCertificate"
-    }))
-    .expect("central roots");
-  assert_eq!(
-    central_roots["certificateHashData"]
-      .as_array()
-      .map(Vec::len),
-    Some(2)
-  );
-
+  let manufacturer = "ManufacturerRootCertificate";
   for certificate in ["MANUFACTURER-A", "MANUFACTURER-B"] {
     assert_eq!(
-      simulator
-        .install_certificate_from_payload(&json!({
-          "certificateType": "ManufacturerRootCertificate",
-          "certificate": certificate
-        }))
-        .expect("install manufacturer root"),
+      install_root(&mut simulator, manufacturer, certificate),
       ResponseStatus::Accepted
     );
   }
-  let manufacturer_roots = simulator
-    .get_installed_certificate_ids_v1_6(&json!({
-      "certificateType": "ManufacturerRootCertificate"
-    }))
-    .expect("manufacturer roots");
+  for role in [role, manufacturer] {
+    let listed = simulator
+      .get_installed_certificate_ids_v1_6(&json!({"certificateType": role}))
+      .unwrap();
+    assert_eq!(listed["certificateHashData"].as_array().unwrap().len(), 2);
+  }
+}
+
+#[test]
+fn root_rotation_protects_the_connection_until_the_next_handshake() {
+  let mut station = simulator_for_tests();
+  station.security.additional_root_certificate_check = true;
+  station.security.security_profile = Some(2);
+  station.security.certificate_store_max_length = 2;
+  let role = "CentralSystemRootCertificate";
+  let roots = |station: &Engine| {
+    station
+      .get_installed_certificate_ids_v1_6(&json!({"certificateType": role}))
+      .unwrap()["certificateHashData"]
+      .clone()
+  };
   assert_eq!(
-    manufacturer_roots["certificateHashData"]
-      .as_array()
-      .map(Vec::len),
-    Some(2)
+    install_root(&mut station, role, "A"),
+    ResponseStatus::Accepted
+  );
+  station.activate_csms_root();
+  let active = roots(&station)[0].clone();
+  let other = "ManufacturerRootCertificate";
+  assert_eq!(
+    install_root(&mut station, other, "other"),
+    ResponseStatus::Accepted
+  );
+  assert_eq!(
+    install_root(&mut station, role, "B"),
+    ResponseStatus::Rejected
+  );
+  assert_eq!(roots(&station), json!([active]));
+  let listed = station
+    .get_installed_certificate_ids_v1_6(&json!({"certificateType": other}))
+    .unwrap();
+  assert_eq!(
+    delete_certificate(&mut station, &listed["certificateHashData"][0]),
+    ResponseStatus::Accepted
+  );
+  for certificate in ["B", "C", "A"] {
+    assert_eq!(
+      install_root(&mut station, role, certificate),
+      ResponseStatus::Accepted
+    );
+    assert_eq!(
+      delete_certificate(&mut station, &active),
+      ResponseStatus::Failed
+    );
+    let installed = roots(&station);
+    assert_eq!(installed.as_array().unwrap().len(), 2);
+    assert_eq!(installed[0], active);
+  }
+  let newest = roots(&station)[1].clone();
+  station.handle_disconnect("reconnecting");
+  station.activate_csms_root();
+  assert_eq!(roots(&station), json!([newest]));
+  assert_eq!(
+    delete_certificate(&mut station, &newest),
+    ResponseStatus::Failed
+  );
+  station.handle_disconnect("using configured CA");
+  station.config.ca_cert_path = Some("ca.pem".into());
+  station.activate_csms_root();
+  assert_eq!(
+    delete_certificate(&mut station, &newest),
+    ResponseStatus::Accepted
   );
 }
 
@@ -1154,9 +1532,11 @@ async fn signing_requests_remain_bound_to_their_purpose_and_station() {
     station.certificate_signed_v2_x(&cert).unwrap(),
     ResponseStatus::Accepted
   );
-  assert_eq!(
-    station.security.certificates[0].certificate_type,
-    "V2GCertificate"
+  assert!(
+    station
+      .security
+      .signed_certificates
+      .contains_key(&CertificateType::V2GCertificate)
   );
   assert_eq!(
     station.certificate_signed_v2_x(&cert).unwrap(),

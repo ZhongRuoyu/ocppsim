@@ -519,7 +519,7 @@ pub enum ConfigurationKey {
   BlinkRepeat,
   /// Compatibility alias for [`Self::MaxCertificateChainSize`].
   CertificateSignedMaxChainSize,
-  /// Maximum number of certificate entries retained in the simulated store.
+  /// Maximum number of root CA certificates in the simulated store.
   CertificateStoreMaxLength,
   /// Clock-aligned metering interval, in seconds.
   /// The standard uses zero to disable clock-aligned sampling.
@@ -1921,8 +1921,12 @@ wire_enum! {
     ManufacturerRootCertificate => "ManufacturerRootCertificate",
     /// Mobility operator root for verifying vehicle contract certificates.
     MORootCertificate => "MORootCertificate",
+    /// Vehicle manufacturer's root certificate (OCPP 2.1).
+    OEMRootCertificate => "OEMRootCertificate",
     /// Station certificate for ISO 15118 communication with a vehicle.
     V2GCertificate => "V2GCertificate",
+    /// Station certificate for ISO 15118-20 communication (OCPP 2.1).
+    V2G20Certificate => "V2G20Certificate",
     /// Station and intermediate certificates, excluding the V2G root.
     V2GCertificateChain => "V2GCertificateChain",
     /// Trust anchor for the ISO 15118 vehicle-to-grid certificate chain.
@@ -1931,12 +1935,65 @@ wire_enum! {
 }
 
 impl CertificateType {
-  /// Recognizes both protocol spellings for the CSMS root certificate.
-  pub const fn is_central_system_root(self) -> bool {
-    matches!(
-      self,
-      Self::CentralSystemRootCertificate | Self::CSMSRootCertificate
-    )
+  /// Checks the wire role for `InstallCertificate` and normalizes CSMS roots.
+  pub fn parse_root(value: &str, protocol: OcppVersion) -> Option<Self> {
+    let role = Self::parse(value)?;
+    let root = match role {
+      Self::CentralSystemRootCertificate => Self::CSMSRootCertificate,
+      Self::CSMSRootCertificate
+      | Self::ManufacturerRootCertificate
+      | Self::MORootCertificate
+      | Self::OEMRootCertificate
+      | Self::V2GRootCertificate => role,
+      _ => return None,
+    };
+    (root.inventory_type(protocol) == Some(role)).then_some(root)
+  }
+
+  /// Returns the signed purpose shared by renewals across protocol changes.
+  pub fn parse_signing_purpose(
+    value: &str,
+    protocol: OcppVersion,
+  ) -> Option<Self> {
+    let role = Self::parse(value)?;
+    match (protocol, role) {
+      (OcppVersion::V1_6, Self::ChargePointCertificate) => {
+        Some(Self::ChargingStationCertificate)
+      }
+      (
+        OcppVersion::V2_0_1 | OcppVersion::V2_1,
+        Self::ChargingStationCertificate | Self::V2GCertificate,
+      )
+      | (OcppVersion::V2_1, Self::V2G20Certificate) => Some(role),
+      _ => None,
+    }
+  }
+
+  /// Returns the inventory category for a stored role, if representable.
+  pub fn inventory_type(self, protocol: OcppVersion) -> Option<Self> {
+    let v1_6 = protocol == OcppVersion::V1_6;
+    match self {
+      Self::CentralSystemRootCertificate | Self::CSMSRootCertificate => {
+        Some(if v1_6 {
+          Self::CentralSystemRootCertificate
+        } else {
+          Self::CSMSRootCertificate
+        })
+      }
+      Self::ManufacturerRootCertificate => Some(self),
+      Self::OEMRootCertificate => {
+        (protocol == OcppVersion::V2_1).then_some(self)
+      }
+      Self::MORootCertificate | Self::V2GRootCertificate => {
+        (!v1_6).then_some(self)
+      }
+      Self::V2GCertificate
+      | Self::V2G20Certificate
+      | Self::V2GCertificateChain => {
+        (!v1_6).then_some(Self::V2GCertificateChain)
+      }
+      Self::ChargePointCertificate | Self::ChargingStationCertificate => None,
+    }
   }
 }
 

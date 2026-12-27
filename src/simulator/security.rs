@@ -15,8 +15,8 @@ use super::payloads::{
   to_value,
 };
 use super::types::{
-  CertificateHashData, InstalledCertificate, SecurityEvent,
-  SecurityEventNotificationState,
+  CertificateHashData, InstalledRoot, SecurityEvent,
+  SecurityEventNotificationState, SecurityState,
 };
 use super::{
   CertificateType, Engine, LogLevel, OcppVersion, OutgoingAction,
@@ -183,6 +183,52 @@ fn validate_basic_auth_url_identity(
     "Security profile {profile} requires the Basic Auth username to match \
     the final OCPP-J URL path identity."
   ))
+}
+
+impl SecurityState {
+  /// Finds the most recently installed CSMS root in either protocol.
+  pub(super) fn latest_csms_root(&self) -> Option<&CertificateHashData> {
+    self
+      .roots
+      .iter()
+      .rev()
+      .find(|root| {
+        root.certificate_type == CertificateType::CSMSRootCertificate
+      })
+      .map(|root| &root.hash)
+  }
+
+  /// Checks capacity before rotating roots so a rejection leaves them intact.
+  fn install_root(&mut self, root: InstalledRoot) -> ResponseStatus {
+    if self.roots.iter().any(|item| item.hash == root.hash) {
+      return ResponseStatus::Accepted;
+    }
+
+    if self.additional_root_certificate_check
+      && root.certificate_type == CertificateType::CSMSRootCertificate
+    {
+      // Repeated replacements must not evict a live connection's root.
+      let fallback = self
+        .active_csms_root
+        .as_ref()
+        .or_else(|| self.latest_csms_root())
+        .cloned();
+      let keep = |item: &InstalledRoot| {
+        item.certificate_type != CertificateType::CSMSRootCertificate
+          || Some(&item.hash) == fallback.as_ref()
+      };
+      if self.roots.iter().filter(|item| keep(item)).count()
+        >= self.certificate_store_max_length
+      {
+        return ResponseStatus::Rejected;
+      }
+      self.roots.retain(keep);
+    } else if self.roots.len() >= self.certificate_store_max_length {
+      return ResponseStatus::Rejected;
+    }
+    self.roots.push(root);
+    ResponseStatus::Accepted
+  }
 }
 
 impl Engine {
@@ -629,20 +675,49 @@ impl Engine {
     }
   }
 
-  /// Checks the certificate field size before updating the simulated store.
+  /// Models the active root after a successful security profile handshake.
+  ///
+  /// Real TLS uses the configured file or bundled trust anchors. Only the
+  /// simulated profile prerequisite depends on an installed CSMS root.
+  pub(super) fn activate_csms_root(&mut self) {
+    if self.config.ca_cert_path.is_some()
+      || !matches!(self.security.security_profile, Some(2 | 3))
+    {
+      return;
+    }
+    self.security.active_csms_root = self.security.latest_csms_root().cloned();
+    if self.security.additional_root_certificate_check {
+      self.security.roots.retain(|root| {
+        root.certificate_type != CertificateType::CSMSRootCertificate
+          || Some(&root.hash) == self.security.active_csms_root.as_ref()
+      });
+    }
+  }
+
+  /// Installs only root roles supported by the active protocol.
   pub(in crate::simulator) fn install_certificate_from_payload(
     &mut self,
     payload: &Value,
   ) -> Result<ResponseStatus> {
     let certificate_type = required_string_field(payload, "certificateType")?;
     let certificate = required_string_field(payload, "certificate")?;
-    if certificate.len() > MAX_INSTALL_CERTIFICATE_LENGTH {
+    let Some(certificate_type) =
+      CertificateType::parse_root(certificate_type, self.config.protocol)
+    else {
+      return Ok(ResponseStatus::Rejected);
+    };
+    if certificate.len() > MAX_INSTALL_CERTIFICATE_LENGTH
+      || is_simulated_invalid(certificate)
+    {
       return Ok(ResponseStatus::Rejected);
     }
-    Ok(self.install_certificate(certificate_type, certificate))
+    Ok(self.security.install_root(InstalledRoot {
+      certificate_type,
+      hash: synthetic_certificate_hash(certificate_type, certificate),
+    }))
   }
 
-  /// Removes matching certificate records or reports an unknown hash.
+  /// Protects the station certificate and the root used by the connection.
   pub(in crate::simulator) fn delete_certificate_from_payload(
     &mut self,
     payload: &Value,
@@ -652,13 +727,29 @@ impl Engine {
         .get("certificateHashData")
         .ok_or_else(|| anyhow!("certificateHashData is required."))?,
     )?;
-    let before = self.security.certificates.len();
-    self.security.certificates.retain(|item| item.hash != hash);
-    if self.security.certificates.len() == before {
-      Ok(ResponseStatus::NotFound)
-    } else {
-      Ok(ResponseStatus::Accepted)
+    let signed = &mut self.security.signed_certificates;
+    let client = signed.get(&CertificateType::ChargingStationCertificate);
+    if client == Some(&hash)
+      || self.security.active_csms_root.as_ref() == Some(&hash)
+    {
+      return Ok(ResponseStatus::Failed);
     }
+    if let Some(index) = self
+      .security
+      .roots
+      .iter()
+      .position(|root| root.hash == hash)
+    {
+      self.security.roots.remove(index);
+      return Ok(ResponseStatus::Accepted);
+    }
+    let before = signed.len();
+    signed.retain(|_, value| *value != hash);
+    Ok(if signed.len() == before {
+      ResponseStatus::NotFound
+    } else {
+      ResponseStatus::Accepted
+    })
   }
 
   /// Lists hashes for the single certificate type requested in OCPP 1.6.
@@ -667,16 +758,16 @@ impl Engine {
     payload: &Value,
   ) -> Result<Value> {
     let certificate_type = required_string_field(payload, "certificateType")?;
-    let certificates = self.certificates_of_type(certificate_type);
-    let status = if certificates.is_empty() {
+    let certificate_hash_data = self
+      .certificate_inventory()
+      .filter(|(kind, _)| *kind == certificate_type)
+      .map(|(_, hash)| certificate_hash_payload(hash))
+      .collect::<Vec<_>>();
+    let status = if certificate_hash_data.is_empty() {
       ResponseStatus::NotFound
     } else {
       ResponseStatus::Accepted
     };
-    let certificate_hash_data = certificates
-      .iter()
-      .map(|item| certificate_hash_payload(&item.hash))
-      .collect::<Vec<_>>();
     Ok(to_value(&GetInstalledCertificateIdsV1_6Response {
       status: status.as_str(),
       certificate_hash_data,
@@ -689,20 +780,23 @@ impl Engine {
     payload: &Value,
   ) -> Result<Value> {
     let certificate_types = certificate_types_v2_x(payload)?;
-    let certificates =
-      self.certificates_matching_types(certificate_types.as_deref());
-    let status = if certificates.is_empty() {
+    let certificate_hash_data_chain = self
+      .certificate_inventory()
+      .filter(|(kind, _)| {
+        certificate_types
+          .as_ref()
+          .is_none_or(|types| types.contains(kind))
+      })
+      .map(|(certificate_type, hash)| CertificateHashDataChainPayload {
+        certificate_type,
+        certificate_hash_data: certificate_hash_payload(hash),
+      })
+      .collect::<Vec<_>>();
+    let status = if certificate_hash_data_chain.is_empty() {
       ResponseStatus::NotFound
     } else {
       ResponseStatus::Accepted
     };
-    let certificate_hash_data_chain = certificates
-      .iter()
-      .map(|item| CertificateHashDataChainPayload {
-        certificate_type: &item.certificate_type,
-        certificate_hash_data: certificate_hash_payload(&item.hash),
-      })
-      .collect::<Vec<_>>();
     Ok(to_value(&GetInstalledCertificateIds_V2_X_Response {
       status: status.as_str(),
       certificate_hash_data_chain,
@@ -714,9 +808,14 @@ impl Engine {
     &mut self,
     payload: &Value,
   ) -> Result<ResponseStatus> {
+    // OCPP 1.6 has no purpose selector. Do not silently replace the client
+    // certificate when a sender supplies a different protocol's role.
+    if payload.get("certificateType").is_some() {
+      return Ok(ResponseStatus::Rejected);
+    }
     self.certificate_signed(
       payload,
-      CertificateType::ChargePointCertificate.as_str(),
+      Some(CertificateType::ChargePointCertificate.as_str()),
       SecurityEventType::InvalidChargePointCertificate,
     )
   }
@@ -730,8 +829,7 @@ impl Engine {
       .get("certificateType")
       .map(|_| required_string_field(payload, "certificateType"))
       .transpose()?;
-    let mut certificate_type = supplied_type
-      .unwrap_or(CertificateType::ChargingStationCertificate.as_str());
+    let mut certificate_type = supplied_type;
     let mut matching_id = None;
     if self.config.protocol == OcppVersion::V2_1
       && payload.get("requestId").is_some()
@@ -743,7 +841,7 @@ impl Engine {
       if supplied_type.is_some_and(|value| value != purpose) {
         return Ok(ResponseStatus::Rejected);
       }
-      certificate_type = purpose;
+      certificate_type = Some(purpose);
       matching_id = Some(id);
     }
     let status = self.certificate_signed(
@@ -945,14 +1043,24 @@ impl Engine {
     })
   }
 
-  /// Records a security event for an oversized or simulated invalid chain.
+  /// Replaces the current chain for a signing purpose only after validation.
   fn certificate_signed(
     &mut self,
     payload: &Value,
-    certificate_type: &str,
+    certificate_type: Option<&str>,
     invalid_event_type: SecurityEventType,
   ) -> Result<ResponseStatus> {
     let certificate_chain = required_string_field(payload, "certificateChain")?;
+    let purpose = if let Some(role) = certificate_type {
+      let Some(purpose) =
+        CertificateType::parse_signing_purpose(role, self.config.protocol)
+      else {
+        return Ok(ResponseStatus::Rejected);
+      };
+      purpose
+    } else {
+      CertificateType::ChargingStationCertificate
+    };
     if certificate_chain.len() > self.security.certificate_signed_max_chain_size
       || is_simulated_invalid(certificate_chain)
     {
@@ -962,113 +1070,32 @@ impl Engine {
       );
       return Ok(ResponseStatus::Rejected);
     }
-    Ok(self.install_certificate(certificate_type, certificate_chain))
+    let hash = synthetic_certificate_hash(purpose, certificate_chain);
+    if certificate_type.is_none() {
+      // An untyped 2.x chain serves both connections under one identity.
+      self
+        .security
+        .signed_certificates
+        .insert(CertificateType::V2GCertificate, hash.clone());
+    }
+    self.security.signed_certificates.insert(purpose, hash);
+    Ok(ResponseStatus::Accepted)
   }
 
-  /// Adds a simulated certificate subject to duplicate and capacity checks.
-  fn install_certificate(
-    &mut self,
-    certificate_type: &str,
-    certificate: &str,
-  ) -> ResponseStatus {
-    if certificate.trim().is_empty() || is_simulated_invalid(certificate) {
-      return ResponseStatus::Rejected;
-    }
-    let hash = synthetic_certificate_hash(certificate_type, certificate);
-    if self
-      .security
-      .certificates
-      .iter()
-      .any(|item| item.hash == hash)
-    {
-      return ResponseStatus::Accepted;
-    }
-    if self.security.additional_root_certificate_check
-      && is_central_system_root_certificate_type(certificate_type)
-    {
-      return self.install_central_system_root_with_fallback(
-        certificate_type,
-        certificate,
-        hash,
-      );
-    }
-    if self.security.certificates.len()
-      >= self.security.certificate_store_max_length
-    {
-      return ResponseStatus::Rejected;
-    }
-    self.security.certificates.push(InstalledCertificate {
-      certificate_type: certificate_type.to_string(),
-      hash,
-    });
-    ResponseStatus::Accepted
-  }
-
-  /// Retains the most recent CSMS root as a fallback during replacement.
-  fn install_central_system_root_with_fallback(
-    &mut self,
-    certificate_type: &str,
-    certificate: &str,
-    hash: CertificateHashData,
-  ) -> ResponseStatus {
-    if is_simulated_invalid(certificate) {
-      return ResponseStatus::Rejected;
-    }
-    let fallback = self
-      .security
-      .certificates
-      .iter()
-      .rev()
-      .find(|item| {
-        is_central_system_root_certificate_type(&item.certificate_type)
-      })
-      .cloned();
-    self.security.certificates.retain(|item| {
-      !is_central_system_root_certificate_type(&item.certificate_type)
-    });
-    if let Some(fallback) = fallback {
-      self.security.certificates.push(fallback);
-    }
-    if self.security.certificates.len()
-      >= self.security.certificate_store_max_length
-    {
-      return ResponseStatus::Rejected;
-    }
-    self.security.certificates.push(InstalledCertificate {
-      certificate_type: certificate_type.to_string(),
-      hash,
-    });
-    ResponseStatus::Accepted
-  }
-
-  /// Selects installed certificates of one exact type.
-  fn certificates_of_type(
+  /// Lists reportable roles without changing the hashes used for deletion.
+  fn certificate_inventory(
     &self,
-    certificate_type: &str,
-  ) -> Vec<&InstalledCertificate> {
+  ) -> impl Iterator<Item = (&'static str, &CertificateHashData)> {
     self
       .security
-      .certificates
+      .roots
       .iter()
-      .filter(|item| item.certificate_type == certificate_type)
-      .collect()
-  }
-
-  /// Applies an optional list of certificate types to the simulated store.
-  fn certificates_matching_types(
-    &self,
-    certificate_types: Option<&[&str]>,
-  ) -> Vec<&InstalledCertificate> {
-    self
-      .security
-      .certificates
-      .iter()
-      .filter(|item| {
-        certificate_types.is_none_or(|types| {
-          types.iter().any(|value| *value == item.certificate_type)
-        })
+      .map(|root| (&root.certificate_type, &root.hash))
+      .chain(&self.security.signed_certificates)
+      .filter_map(|(role, hash)| {
+        let kind = role.inventory_type(self.config.protocol)?;
+        Some((kind.as_str(), hash))
       })
-      .collect()
   }
 
   /// Checks the location's scheme against the configured transfer protocols.
@@ -1139,10 +1166,10 @@ fn certificate_types_v2_x(payload: &Value) -> Result<Option<Vec<&str>>> {
 
 /// Derives reproducible simulated IDs from certificate text and type.
 fn synthetic_certificate_hash(
-  certificate_type: &str,
+  certificate_type: CertificateType,
   certificate: &str,
 ) -> CertificateHashData {
-  let seed = format!("{certificate_type}:{certificate}");
+  let seed = format!("{}:{certificate}", certificate_type.as_str());
   let issuer_name_hash = synthetic_hex(&seed, 0x9e37_79b9_7f4a_7c15);
   let issuer_key_hash = synthetic_hex(&seed, 0xc2b2_ae3d_27d4_eb4f);
   let serial_number = synthetic_hex(&seed, 0x1656_67b1_9e37_79f9)
@@ -1231,12 +1258,6 @@ fn hex_value(value: u8) -> Option<u8> {
     b'A'..=b'F' => Some(value - b'A' + 10),
     _ => None,
   }
-}
-
-/// Recognizes CSMS root certificate names across protocol versions.
-fn is_central_system_root_certificate_type(certificate_type: &str) -> bool {
-  CertificateType::parse(certificate_type)
-    .is_some_and(CertificateType::is_central_system_root)
 }
 
 /// Simulates failure for blank input or a normalized `invalid` marker.

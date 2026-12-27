@@ -4,8 +4,8 @@ use super::super::types::{
   SecurityProfileFallback, SecurityReconnectPlan, StopState,
 };
 use super::super::{
-  CertificateType, ConfigurationKey, ConfigurationOrigin, ConnectorState,
-  ConnectorStatus, Engine, OcppVersion, PendingContext, ResponseStatus, Result,
+  ConfigurationKey, ConfigurationOrigin, ConnectorState, ConnectorStatus,
+  Engine, OcppVersion, PendingContext, ResponseStatus, Result,
   TransactionState, TxEventType, anyhow,
 };
 use super::configuration::validate_configuration_value;
@@ -214,10 +214,7 @@ impl Engine {
   /// Checks for a configured CA file or a simulated CSMS root certificate.
   fn has_central_system_root_certificate(&self) -> bool {
     self.config.ca_cert_path.is_some()
-      || self.security.certificates.iter().any(|item| {
-        CertificateType::parse(&item.certificate_type)
-          .is_some_and(CertificateType::is_central_system_root)
-      })
+      || self.security.latest_csms_root().is_some()
   }
 
   /// Checks that both client certificate and private key paths are configured.

@@ -144,7 +144,9 @@ impl Engine {
         ));
       }
       TriggerMessage_V2_X::SignV2G20Certificate => {
-        self.enqueue_sign_certificate(Some("V2G20Certificate"));
+        self.enqueue_sign_certificate(Some(
+          CertificateType::V2G20Certificate.as_str(),
+        ));
       }
       TriggerMessage_V2_X::SignV2GCertificate => {
         self.enqueue_sign_certificate(Some(

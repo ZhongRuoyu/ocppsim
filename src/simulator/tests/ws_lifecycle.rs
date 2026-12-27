@@ -2281,7 +2281,7 @@ async fn strict_mode_rejects_oversized_install_certificate_v1_6() {
     panic!("expected CALLERROR frame");
   };
   assert_eq!(code, "FormationViolation");
-  assert!(simulator.security.certificates.is_empty());
+  assert!(simulator.security.roots.is_empty());
 }
 
 #[tokio::test]

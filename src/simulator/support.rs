@@ -11,7 +11,7 @@ use crate::sensitive::REDACTED_VALUE;
 
 use super::{
   ConfigurationEntry, ConfigurationOrigin, ErrorKind, OperationError,
-  SimulatorConfig,
+  SecurityState, SimulatorConfig,
 };
 
 /// Display value substituted for sensitive configuration entries.
@@ -165,7 +165,7 @@ fn security_configuration_entries(
     (
       ConfigurationKey::CertificateStoreMaxLength,
       ConfigurationEntry {
-        value: "10".to_string(),
+        value: SecurityState::DEFAULT_ROOT_CAPACITY.to_string(),
         read_only: true,
         origin: ConfigurationOrigin::Default,
       },

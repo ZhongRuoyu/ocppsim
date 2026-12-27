@@ -66,6 +66,14 @@ synthetic.
   Only an accepted signing request for the same station and CSMS can supply
   a matching ID.
   A successful installation consumes it, while an invalid chain can be retried.
+  A renewal replaces the current chain only after it passes the simulated
+  checks.
+  OCPP 1.6 and 2.x share one station certificate.
+  In OCPP 2.x, a chain without a type or a correlated signing purpose serves
+  both the station and V2G connections.
+  Its listed V2G hash is protected from deletion while the station uses it.
+  The simulator keeps one chain per V2G signing purpose, without modeling
+  separate issuers or EVSEs.
   Real key generation, CSR creation, and certificate-chain validation are not
   implemented.
 - A05 security profile upgrade: implemented at simulator level.
@@ -73,12 +81,28 @@ synthetic.
   and configured mTLS prerequisites for higher profiles, reconnects after
   accepted upgrades, and falls back to the previous profile when reconnect
   fails.
-- M05 install CA certificate: partially implemented.
-  `InstallCertificate` enforces the 5500-character request limit, rejects full
-  stores, and keeps deterministic synthetic hashes for list/delete flows.
-  `AdditionalRootCertificateCheck` keeps a Central System root plus one
-  fallback root, but does not cryptographically verify that the new root was
-  signed by the old root.
+- M03/M04 certificate inventory and deletion are simulated.
+  `GetInstalledCertificateIds` filters by the active protocol's inventory
+  types, including its spelling of the Central System root.
+  OCPP 2.x reports each signed V2G chain as one `V2GCertificateChain` hash.
+  Station client certificates and roles unavailable in the active protocol
+  stay in the store but are omitted from the response.
+  `DeleteCertificate` returns `Failed` for the station certificate and the
+  simulated CSMS root in use, and `NotFound` for an unknown hash.
+  A successful profile 2 or 3 connection without a configured CA file selects
+  the newest installed CSMS root for this simulation.
+  Actual TLS verification still uses the bundled roots and configured CA file.
+- M05 CA certificate installation is partially implemented.
+  `InstallCertificate` accepts only the current protocol's root types and
+  enforces a 5500-byte limit.
+  Only roots count toward `CertificateStoreMaxLength`, including roots hidden
+  by a protocol change.
+  Reinstalling the same text for the same role preserves its hash and takes
+  no additional space, even across the two spellings of the CSMS root.
+  `AdditionalRootCertificateCheck` is fixed at `false` in both the Rust API
+  and the terminal.
+  Installing a new CSMS root leaves earlier roots in the store until deletion.
+  The fallback-root rotation path is available only to internal tests.
 - N01 log upload: simulated.
   `GetLog` validates supported URI schemes, returns a synthetic filename, and
   enqueues log status notifications.
@@ -327,14 +351,14 @@ Variable monitoring remains unsupported.
 
 | Key                              | Writable | Notes                                              |
 | -------------------------------- | -------- | -------------------------------------------------- |
-| `AdditionalRootCertificateCheck` | No       | Read-only SecurityCtrlr capability flag.           |
+| `AdditionalRootCertificateCheck` | No       | Read-only capability fixed at `false`.             |
 | `AllowOfflineTxForUnknownId`     | Yes      | Stored as configuration only.                      |
 | `AllowSecurityProfileDowngrade`  | Yes      | OCPP 1.6 still rejects profile downgrades.         |
 | `AuthorizeRemoteTxRequests`      | Yes      | Controls OCPP 1.6 remote-start authorization.      |
 | `AuthorizationKey`               | Yes      | Write-only 1.6 Basic Auth password.                |
 | `BasicAuthPassword`              | Yes      | Write-only 2.x Basic Auth password.                |
 | `CertificateSignedMaxChainSize`  | No       | Read-only compatibility alias.                     |
-| `CertificateStoreMaxLength`      | No       | Maximum in-memory certificate entries.             |
+| `CertificateStoreMaxLength`      | No       | Maximum number of installed root CA certificates.  |
 | `CertSigningRepeatTimes`         | Yes      | Stored as configuration only.                      |
 | `CertSigningWaitMinimum`         | Yes      | Stored as configuration only.                      |
 | `CpoName`                        | Yes      | Stored security organization name.                 |

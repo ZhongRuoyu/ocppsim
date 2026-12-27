@@ -1552,6 +1552,7 @@ impl Engine {
       validate_negotiated_subprotocol(expected_subprotocol, negotiated)?;
 
     self.connected = true;
+    self.activate_csms_root();
     self.pending = None;
     self.queue.clear();
     self.deferred_statuses.clear();
@@ -1659,6 +1660,7 @@ impl Engine {
   /// Marks simulator as disconnected, clears pending queue, and logs reason.
   fn handle_disconnect(&mut self, message: &str) {
     self.connected = false;
+    self.security.active_csms_root = None;
     self.reset_inflight_security_event_notifications();
     let interrupted = self.take_interrupted_calls();
     self.log(LogLevel::Warn, message);

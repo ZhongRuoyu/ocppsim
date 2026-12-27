@@ -15,9 +15,9 @@ use tokio::time::Instant;
 use crate::config::ResolvedConfig;
 use crate::metering::{MeterReadings, MeterUpdate};
 use crate::ocpp::{
-  ConfigurationKey, ConnectorStatus as OcppConnectorStatus, Measurand,
-  OcppVersion, SecurityEventType, StopReason, TransactionTriggerReason,
-  parse_file_transfer_protocols,
+  CertificateType, ConfigurationKey, ConnectorStatus as OcppConnectorStatus,
+  Measurand, OcppVersion, SecurityEventType, StopReason,
+  TransactionTriggerReason, parse_file_transfer_protocols,
 };
 
 /// Engine settings for a charge point that may start without a target.
@@ -813,7 +813,7 @@ pub(in crate::simulator) struct SecurityState {
   pub(in crate::simulator) basic_auth_password: Option<String>,
   /// Whether root replacement retains the previous CSMS certificate.
   pub(in crate::simulator) additional_root_certificate_check: bool,
-  /// Maximum number of simulated certificates in the store.
+  /// Maximum number of root CA certificates, including any fallback.
   pub(in crate::simulator) certificate_store_max_length: usize,
   /// Maximum accepted signed certificate chain size in bytes.
   pub(in crate::simulator) certificate_signed_max_chain_size: usize,
@@ -823,8 +823,13 @@ pub(in crate::simulator) struct SecurityState {
   pub(in crate::simulator) cpo_name_is_derived: bool,
   /// Allowed URL schemes for log and firmware transfers.
   pub(in crate::simulator) supported_file_transfer_protocols: Vec<String>,
-  /// Simulated certificate inventory queried by the CSMS.
-  pub(in crate::simulator) certificates: Vec<InstalledCertificate>,
+  /// Simulated trust anchors in installation order.
+  pub(in crate::simulator) roots: Vec<InstalledRoot>,
+  /// Root associated with the current simulated TLS connection.
+  pub(in crate::simulator) active_csms_root: Option<CertificateHashData>,
+  /// Current client and V2G chains, keyed by canonical signing purpose.
+  pub(in crate::simulator) signed_certificates:
+    BTreeMap<CertificateType, CertificateHashData>,
   /// Retained events in recording order.
   pub(in crate::simulator) events: Vec<SecurityEvent>,
   /// Whether a notification had to wait for outbound queue capacity.
@@ -840,6 +845,9 @@ pub(in crate::simulator) struct SecurityState {
 }
 
 impl SecurityState {
+  /// Advertises the same root capacity that the simulator enforces.
+  pub(in crate::simulator) const DEFAULT_ROOT_CAPACITY: usize = 10;
+
   /// Seeds live security settings from the profile and resolved OCPP keys.
   pub(in crate::simulator) fn new(
     config: &SimulatorConfig,
@@ -849,7 +857,7 @@ impl SecurityState {
       security_profile: config.security_profile,
       basic_auth_password: config.basic_auth_password.clone(),
       additional_root_certificate_check: false,
-      certificate_store_max_length: 10,
+      certificate_store_max_length: Self::DEFAULT_ROOT_CAPACITY,
       certificate_signed_max_chain_size: 10_000,
       cpo_name: configuration[&ConfigurationKey::CpoName].value.clone(),
       cpo_name_is_derived: !config
@@ -858,7 +866,9 @@ impl SecurityState {
       supported_file_transfer_protocols: parse_file_transfer_protocols(
         &configuration[&ConfigurationKey::SupportedFileTransferProtocols].value,
       ),
-      certificates: Vec::new(),
+      roots: Vec::new(),
+      active_csms_root: None,
+      signed_certificates: BTreeMap::new(),
       events: Vec::new(),
       notifications_deferred: false,
       next_event_id: 1,
@@ -890,11 +900,11 @@ pub(in crate::simulator) enum SecurityProfileFallback {
   },
 }
 
-/// Simulated certificate represented by its type and lookup identifiers.
+/// Simulated root certificate and its lookup identifiers.
 #[derive(Debug, Clone)]
-pub(in crate::simulator) struct InstalledCertificate {
-  /// OCPP certificate category used to filter inventory requests.
-  pub(in crate::simulator) certificate_type: String,
+pub(in crate::simulator) struct InstalledRoot {
+  /// Canonical root category, independent of the current protocol.
+  pub(in crate::simulator) certificate_type: CertificateType,
   /// Synthetic identifiers used for listing and deletion.
   pub(in crate::simulator) hash: CertificateHashData,
 }
