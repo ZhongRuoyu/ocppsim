@@ -65,7 +65,9 @@ uuid = { version = "1.29.3", features = ["v4"] }
 webpki-roots = "1.0.7"
 
 [build-dependencies]
-chrono = { version = "0.4.44", optional = true }
+chrono = { version = "0.4.44", optional = true, default-features = false, features = [
+  "now",
+] }
 
 [dev-dependencies]
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "test-util"] }
