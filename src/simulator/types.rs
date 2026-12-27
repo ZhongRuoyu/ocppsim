@@ -471,6 +471,11 @@ pub(in crate::simulator) enum ConnectorStatus {
 }
 
 impl ConnectorStatus {
+  /// Identifies service conditions that transaction changes cannot clear.
+  pub(in crate::simulator) fn out_of_service(self) -> bool {
+    matches!(self, Self::Faulted | Self::Unavailable)
+  }
+
   /// Returns the canonical internal display name for the connector status.
   pub(in crate::simulator) fn display(self) -> &'static str {
     self.as_status().as_str()
@@ -582,6 +587,9 @@ pub(in crate::simulator) struct TransactionState {
   pub(in crate::simulator) start_protocol: OcppVersion,
   /// Status before the start or the latest explicit override during it.
   pub(in crate::simulator) start_rollback_status: ConnectorStatus,
+  /// Underlying phase while a stop owns the Finishing transition.
+  /// Explicit status changes supersede it, even a new Finishing status.
+  pub(in crate::simulator) stop_rollback_status: Option<ConnectorStatus>,
   /// Transaction number allocated within this simulator instance.
   pub(in crate::simulator) local_id: u64,
   /// Station-generated UUID used on OCPP 2.x requests.
@@ -699,8 +707,6 @@ pub(in crate::simulator) enum PendingContext {
     connector: u16,
     /// Session to finish if it is still current.
     local_tx_id: u64,
-    /// Status to restore if the stop is rolled back.
-    previous_status: ConnectorStatus,
   },
   /// Meter samples that may depend on an earlier transaction start.
   MeterValues {
@@ -719,8 +725,6 @@ pub(in crate::simulator) enum PendingContext {
     event_type: TxEventType,
     /// Sequence reserved for this event.
     seq_no: u64,
-    /// Status to restore if a disconnect discards an unsent end event.
-    previous_status: ConnectorStatus,
   },
 }
 

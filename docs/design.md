@@ -127,6 +127,8 @@ When a disconnect discards a queued stop, the continuing transaction
 recovers its previous connector status unless a later change superseded it.
 A stop whose write began can leave the connector finishing while its remote
 outcome is unknown.
+Acknowledging the stop clears the transaction and preserves a fault or
+unavailability reported while the stop was pending.
 
 An outstanding OCPP 2.x end prevents subsequent transaction events on that
 transaction until its response or failure is processed.

@@ -66,6 +66,7 @@ impl Engine {
       started_online: is_connected,
       start_protocol,
       start_rollback_status: connector_state.status,
+      stop_rollback_status: None,
       local_id: local_tx_id,
       transaction_uid: uuid::Uuid::new_v4().to_string(),
       id_token: id_token.clone(),
@@ -98,10 +99,8 @@ impl Engine {
 
     match start_protocol {
       OcppVersion::V1_6 => {
-        let meter_start = self
-          .connectors
-          .get(&connector)
-          .map_or(0, |state| state.meter_values.energy_wh());
+        let meter_start =
+          self.connector_ref(connector)?.meter_values.energy_wh();
         let timestamp = now_timestamp();
         let payload = to_value(&StartTransactionV1_6Request {
           connector_id: connector,
@@ -193,6 +192,16 @@ impl Engine {
         remote_stop,
       )?,
     }
+    let state = self.connector_mut(connector)?;
+    if !state.status.out_of_service()
+      && state.status != ConnectorStatus::Finishing
+      && let Some(tx) = &mut state.transaction
+    {
+      tx.stop_rollback_status = Some(state.status);
+      state.status = ConnectorStatus::Finishing;
+    }
+    self.log_transaction_stopped(connector);
+    self.emit_runtime_state();
     Ok(())
   }
 
@@ -259,7 +268,6 @@ impl Engine {
       PendingContext::StopTxV1_6 {
         connector,
         local_tx_id,
-        previous_status: connector_state.status,
       },
     ) {
       return Err(anyhow!(
@@ -268,9 +276,6 @@ impl Engine {
         self.config.outbound_queue_limit
       ));
     }
-    self.connector_mut(connector)?.status = ConnectorStatus::Finishing;
-    self.log_transaction_stopped(connector);
-    self.emit_runtime_state();
     Ok(())
   }
 
@@ -309,7 +314,11 @@ impl Engine {
     self.outstanding_calls().any(|call| {
       matches!(
         call.context,
-        PendingContext::TxEvent {
+        PendingContext::StopTxV1_6 {
+          connector: target,
+          local_tx_id: transaction,
+        }
+        | PendingContext::TxEvent {
           connector: target,
           local_tx_id: transaction,
           event_type: TxEventType::Ended,
@@ -352,7 +361,7 @@ impl Engine {
     Ok(())
   }
 
-  /// Queues the final event and moves the connector to `Finishing`.
+  /// Queues the final event with the effective trigger and stop reason.
   fn stop_transaction_v2_x(
     &mut self,
     connector: u16,
@@ -390,12 +399,7 @@ impl Engine {
       id_token: None,
       remote_start_id,
       stopped_reason: Some(stopped_reason),
-    })?;
-
-    self.connector_mut(connector)?.status = ConnectorStatus::Finishing;
-    self.log_transaction_stopped(connector);
-    self.emit_runtime_state();
-    Ok(())
+    })
   }
 
   /// Identifies the connector whose transaction stopped locally.
@@ -430,6 +434,7 @@ impl Engine {
     if let Some(tx) = &mut connector_state.transaction {
       // A failed start must undo only the transaction's own transitions.
       tx.start_rollback_status = status;
+      tx.stop_rollback_status = None;
     }
     self.mark_operation_applied();
     self.log(

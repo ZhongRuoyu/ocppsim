@@ -1106,6 +1106,40 @@ fn reserve_now_reports_faulted_connector_status() {
 }
 
 #[test]
+fn availability_changes_cannot_repair_a_fault() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    station.set_connector_status(1, "Faulted", false).unwrap();
+    for state in ["Inoperative", "Operative"] {
+      if protocol == OcppVersion::V1_6 {
+        station
+          .change_availability_v1_6(&json!({
+            "connectorId":0, "type":state
+          }))
+          .unwrap();
+      } else {
+        station
+          .change_availability_v2_x(&json!({
+            "operationalStatus":state
+          }))
+          .unwrap();
+      }
+      assert_eq!(station.connectors[&1].status, ConnectorStatus::Faulted);
+      assert!(station.validate_start_connector(1).is_err());
+    }
+    station
+      .start_transaction(2, "driver".into(), false, None, false)
+      .unwrap();
+    station
+      .schedule_availability_status(2, ConnectorStatus::Unavailable)
+      .unwrap();
+    station.set_connector_status(2, "Faulted", false).unwrap();
+    station.stop_transaction(2, None, false, false).unwrap();
+    assert_eq!(station.connectors[&2].status, ConnectorStatus::Faulted);
+  }
+}
+
+#[test]
 fn scheduled_availability_applies_after_stop() {
   let mut simulator = simulator_for_tests();
   simulator

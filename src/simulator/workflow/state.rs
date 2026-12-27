@@ -428,6 +428,9 @@ impl Engine {
     let has_reservation = self.connector_has_reservation(connector);
     let connector_state = self.connector_mut(connector)?;
     connector_state.scheduled_availability = None;
+    if connector_state.status == ConnectorStatus::Faulted {
+      return Ok(());
+    }
     connector_state.status =
       if target_status == ConnectorStatus::Available && has_reservation {
         ConnectorStatus::Reserved
@@ -455,7 +458,11 @@ impl Engine {
   ) -> Result<ConnectorStatus> {
     let has_reservation = self.connector_has_reservation(connector);
     let connector_state = self.connector_mut(connector)?;
-    if let Some(status) = connector_state.scheduled_availability.take() {
+    let scheduled = connector_state.scheduled_availability.take();
+    if default_status.out_of_service() {
+      return Ok(default_status);
+    }
+    if let Some(status) = scheduled {
       return Ok(status);
     }
     if has_reservation {
@@ -587,24 +594,31 @@ impl Engine {
     Ok(())
   }
 
-  /// Completes a stop/end flow once the CSMS acknowledges the terminal event.
+  /// Clears a stopped transaction while preserving newer connector changes.
   pub(in crate::simulator) fn complete_transaction_stop(
     &mut self,
     connector: u16,
     local_tx_id: u64,
   ) -> Result<()> {
-    let should_complete = self
-      .connectors
-      .get(&connector)
-      .ok_or_else(|| anyhow!("Connector {connector} does not exist."))?
+    let state = self.connector_ref(connector)?;
+    if state
       .transaction
       .as_ref()
-      .is_some_and(|tx| tx.local_id == local_tx_id);
-    if !should_complete {
+      .is_none_or(|tx| tx.local_id != local_tx_id)
+    {
       return Ok(());
     }
+    // An online stop already set Finishing when queued. Only active charging
+    // phases (including an offline stop) still need that transition.
+    let default_status = match state.status {
+      ConnectorStatus::Charging
+      | ConnectorStatus::SuspendedEvse
+      | ConnectorStatus::SuspendedEv
+      | ConnectorStatus::Occupied => ConnectorStatus::Finishing,
+      status => status,
+    };
     let target_status =
-      self.inactive_connector_status(connector, ConnectorStatus::Finishing)?;
+      self.inactive_connector_status(connector, default_status)?;
     let connector_state = self.connector_mut(connector)?;
     connector_state.transaction = None;
     connector_state.meter_values.clear_transaction_readings();
@@ -620,29 +634,28 @@ impl Engine {
     let (PendingContext::StopTxV1_6 {
       connector,
       local_tx_id,
-      previous_status,
     }
     | PendingContext::TxEvent {
       connector,
       local_tx_id,
-      previous_status,
       event_type: TxEventType::Ended,
       ..
     }) = *context
     else {
       return;
     };
-    if previous_status != ConnectorStatus::Finishing
+    // Multiple 1.6 stops can share the same transition. Only unwind the
+    // last attempt, never a stop whose delivery is still uncertain.
+    if !self.transaction_end_pending(connector, local_tx_id)
       && let Ok(state) = self.connector_mut(connector)
-      && state.status == ConnectorStatus::Finishing
-      && let Some(tx) = &state.transaction
+      && let Some(tx) = &mut state.transaction
       && tx.local_id == local_tx_id
+      && let Some(previous) = tx.stop_rollback_status.take()
     {
-      // A CSMS deauthorization can reuse an already queued stop.
       state.status = if tx.deauthorized {
         ConnectorStatus::SuspendedEvse
       } else {
-        previous_status
+        previous
       };
     }
   }
@@ -785,32 +798,30 @@ impl Engine {
     &mut self,
     connector: u16,
   ) -> Result<()> {
-    let Some(current) = self.connectors.get(&connector).map(|item| item.status)
-    else {
+    let target = self.active_charging_status(connector);
+    let state = self.connector_mut(connector)?;
+    let Some(tx) = &mut state.transaction else {
       return Ok(());
     };
-    let has_active_tx = self
-      .connectors
-      .get(&connector)
-      .and_then(|item| item.transaction.as_ref())
-      .is_some();
-    let target = if has_active_tx {
-      self.active_charging_status(connector)
-    } else {
-      match current {
-        ConnectorStatus::Reserved
-        | ConnectorStatus::Unavailable
-        | ConnectorStatus::Faulted => current,
-        _ => ConnectorStatus::Available,
-      }
-    };
-
-    if target == current {
+    // Limits only affect charging and station-imposed suspension. During a
+    // stop, update the phase to restore without changing the visible state.
+    let phase = tx
+      .stop_rollback_status
+      .as_mut()
+      .unwrap_or(&mut state.status);
+    if !matches!(
+      phase,
+      ConnectorStatus::Charging
+        | ConnectorStatus::Occupied
+        | ConnectorStatus::SuspendedEvse
+    ) || *phase == target
+    {
       return Ok(());
     }
-
-    let state = self.connector_mut(connector)?;
-    state.status = target;
+    *phase = target;
+    if tx.stop_rollback_status.is_some() {
+      return Ok(());
+    }
     self.enqueue_status_notification(connector)?;
     self.emit_snapshot();
     Ok(())

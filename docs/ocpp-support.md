@@ -550,6 +550,10 @@ Availability changes to `Inoperative` are scheduled when the target connector
 has an active transaction.
 The scheduled `Unavailable` state is applied after the stop or transaction-end
 event is acknowledged.
+An explicit fault takes priority over scheduled or immediate availability
+changes until the operator changes the connector status.
+Stopping a transaction or denying its authorization preserves `Faulted` and
+`Unavailable`.
 
 Reservations are keyed by reservation ID and duplicate IDs are rejected.
 Reservation support is partial in every version: token ownership and expiry
@@ -585,6 +589,8 @@ A stored limit of `0` is different from no profile: it is accepted and drives
 the connector into a suspended state while the transaction remains active.
 Stored limits apply when a later transaction starts and when a failed stop
 restores the active state.
+Changing a limit during a stop updates the phase to restore on failure.
+It leaves the visible stop, vehicle suspension, or service condition intact.
 `ClearChargingProfile` honors connector or EVSE, profile ID, purpose, and stack
 level filters against that simplified store.
 It does not model profile stacking, recurrency, validity windows, phase

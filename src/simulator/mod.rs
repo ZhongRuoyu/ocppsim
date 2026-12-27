@@ -1563,8 +1563,8 @@ impl Engine {
   /// Unwinds queued transaction changes before interrupting their receipts.
   fn take_interrupted_calls(&mut self) -> VecDeque<QueuedCall> {
     let mut queue = std::mem::take(&mut self.queue);
-    // Later stops may have observed an earlier stop's Finishing status.
-    // A pending call already reached the transport and is excluded here.
+    // Keep the pending call visible during rollback. A queued duplicate
+    // cannot undo an earlier stop that may already have reached the CSMS.
     for call in queue.iter().rev() {
       self.roll_back_stop(&call.context);
       match call.context {

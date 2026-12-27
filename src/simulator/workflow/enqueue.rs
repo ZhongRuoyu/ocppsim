@@ -448,14 +448,14 @@ impl Engine {
     let action = OutgoingAction::TransactionEvent.as_str();
     self.ensure_outbound_queue_capacity(action)?;
     let protocol = self.config.protocol;
-    let previous_status = self.connector_ref(request.connector)?.status;
+    let status = self.connector_ref(request.connector)?.status;
     let transaction =
       self.transaction_mut(request.connector, request.local_tx_id)?;
     transaction.seq_no = transaction.seq_no.saturating_add(1);
     let payload = Self::transaction_event_v2_x_payload(
       request,
       transaction,
-      previous_status,
+      status,
       readings,
       protocol,
     );
@@ -464,7 +464,6 @@ impl Engine {
       local_tx_id: request.local_tx_id,
       event_type: request.event_type,
       seq_no: transaction.seq_no,
-      previous_status,
     };
     self.try_enqueue_call(action, payload, context)
   }

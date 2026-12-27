@@ -93,11 +93,10 @@ fn start_rollback_preserves_explicit_connector_status() {
       call: station.queue.pop_front().unwrap(),
     });
     station.set_connector_status(1, "Faulted", true).unwrap();
-    // A dependent stop temporarily replaces the fault with Finishing.
     station.stop_transaction(1, None, false, true).unwrap();
     station.reject_call_result("start");
     assert!(station.connectors[&1].transaction.is_none());
-    assert_fault_preserved(&station);
+    assert_status_preserved(&station, ConnectorStatus::Faulted);
     assert!(station.validate_start_connector(1).is_err());
   }
 }
@@ -105,38 +104,131 @@ fn start_rollback_preserves_explicit_connector_status() {
 #[test]
 fn stop_rollback_preserves_explicit_connector_status() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
-    for fault_during_stop in [false, true] {
-      let mut station = simulator_for_tests_with_protocol(protocol);
-      station
-        .start_transaction(1, "driver".into(), false, None, true)
-        .unwrap();
-      station.queue.clear();
-      if protocol == OcppVersion::V1_6 {
-        station.set_v1_6_transaction_id(1, 1, 42).unwrap();
-      }
-      if !fault_during_stop {
-        station.set_connector_status(1, "Faulted", false).unwrap();
-      }
-      station.stop_transaction(1, None, false, true).unwrap();
-      station.pending = Some(PendingCall {
-        message_id: "stop".into(),
-        sent_at: Instant::now(),
-        call: station.queue.pop_front().unwrap(),
-      });
-      if fault_during_stop {
+    for prior_status in [Some(ConnectorStatus::Faulted), None] {
+      let mut station = pending_stop(protocol, prior_status);
+      if prior_status.is_none() {
         station.set_connector_status(1, "Faulted", true).unwrap();
       }
       station.reject_call_result("stop");
 
       assert!(station.connectors[&1].transaction.is_some());
-      assert_fault_preserved(&station);
+      assert_status_preserved(&station, ConnectorStatus::Faulted);
     }
   }
 }
 
-/// Checks the local status and every report queued during rollback.
-fn assert_fault_preserved(station: &Engine) {
-  assert_eq!(station.connectors[&1].status, ConnectorStatus::Faulted);
+#[test]
+fn out_of_service_status_survives_stops_and_denied_starts() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for status in [ConnectorStatus::Faulted, ConnectorStatus::Unavailable] {
+      let mut station = pending_stop(protocol, Some(status));
+      station.handle_call_result("stop", &json!({})).unwrap();
+      assert_status_preserved(&station, status);
+      assert!(station.connectors[&1].transaction.is_none());
+
+      for queued in [false, true] {
+        let mut station = simulator_for_tests_with_protocol(protocol);
+        station
+          .start_transaction(1, "driver".into(), false, None, true)
+          .unwrap();
+        station.pending = Some(PendingCall {
+          message_id: "start".into(),
+          sent_at: Instant::now(),
+          call: station.queue.pop_front().unwrap(),
+        });
+        if queued {
+          station.stop_transaction(1, None, false, true).unwrap();
+        }
+        station
+          .set_connector_status(1, status.display(), true)
+          .unwrap();
+        let denied = if protocol == OcppVersion::V1_6 {
+          json!({"transactionId":42, "idTagInfo":{"status":"Invalid"}})
+        } else {
+          json!({"idTokenInfo":{"status":"Invalid"}})
+        };
+        station.handle_call_result("start", &denied).unwrap();
+        assert_eq!(station.connectors[&1].status, status);
+        while let Some(call) = station.queue.pop_front() {
+          if call.action == "StatusNotification" {
+            let field = if protocol == OcppVersion::V1_6 {
+              "status"
+            } else {
+              "connectorStatus"
+            };
+            assert_eq!(call.payload[field], status.display());
+          }
+          station
+            .apply_call_result_context(&call.context, &json!({}))
+            .unwrap();
+        }
+        assert_eq!(station.connectors[&1].status, status);
+        assert!(station.connectors[&1].transaction.is_none());
+      }
+    }
+  }
+}
+
+#[test]
+fn explicit_finishing_supersedes_stop_rollback() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut station = pending_stop(protocol, None);
+    station.set_connector_status(1, "Finishing", false).unwrap();
+    station.reject_call_result("stop");
+    assert_eq!(station.connectors[&1].status, ConnectorStatus::Finishing);
+  }
+}
+
+#[test]
+fn stop_acknowledgment_preserves_newer_connector_status() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for status in [
+      ConnectorStatus::Faulted,
+      ConnectorStatus::Unavailable,
+      ConnectorStatus::Available,
+    ] {
+      let mut station = pending_stop(protocol, None);
+      station
+        .set_connector_status(1, status.display(), true)
+        .unwrap();
+      station.handle_call_result("stop", &json!({})).unwrap();
+
+      assert!(station.connectors[&1].transaction.is_none());
+      assert_status_preserved(&station, status);
+    }
+  }
+}
+
+/// Prepares a stop awaiting its CSMS response on connector 1.
+fn pending_stop(
+  protocol: OcppVersion,
+  prior_status: Option<ConnectorStatus>,
+) -> Engine {
+  let mut station = simulator_for_tests_with_protocol(protocol);
+  station
+    .start_transaction(1, "driver".into(), false, None, true)
+    .unwrap();
+  station.queue.clear();
+  if protocol == OcppVersion::V1_6 {
+    station.set_v1_6_transaction_id(1, 1, 42).unwrap();
+  }
+  if let Some(status) = prior_status {
+    station
+      .set_connector_status(1, status.display(), false)
+      .unwrap();
+  }
+  station.stop_transaction(1, None, false, true).unwrap();
+  station.pending = Some(PendingCall {
+    message_id: "stop".into(),
+    sent_at: Instant::now(),
+    call: station.queue.pop_front().unwrap(),
+  });
+  station
+}
+
+/// Checks the local status and every queued status report.
+fn assert_status_preserved(station: &Engine, status: ConnectorStatus) {
+  assert_eq!(station.connectors[&1].status, status);
   let field = if station.config.protocol == OcppVersion::V1_6 {
     "status"
   } else {
@@ -144,7 +236,7 @@ fn assert_fault_preserved(station: &Engine) {
   };
   assert!(!station.queue.is_empty());
   for call in &station.queue {
-    assert_eq!(call.payload[field], "Faulted");
+    assert_eq!(call.payload[field], status.display());
   }
 }
 
@@ -226,12 +318,8 @@ fn stop_transaction_timeout_restores_v1_6_status() {
   simulator
     .stop_transaction(1, Some("Local"), false, true)
     .expect("stop should enqueue");
-  let stop_call = simulator
-    .queue
-    .iter()
-    .find(|call| call.action == "StopTransaction")
-    .expect("queued stop")
-    .clone();
+  let stop_call = simulator.queue.pop_front().unwrap();
+  assert_eq!(stop_call.action, "StopTransaction");
   simulator.pending = Some(PendingCall {
     message_id: "stop-timeout".to_string(),
     sent_at: Instant::now()
@@ -279,20 +367,8 @@ fn transaction_event_end_timeout_restores_v2_x_status() {
     simulator
       .stop_transaction(1, Some("Local"), false, true)
       .expect("stop should enqueue");
-    let end_call = simulator
-      .queue
-      .iter()
-      .find(|call| {
-        matches!(
-          &call.context,
-          PendingContext::TxEvent {
-            event_type: TxEventType::Ended,
-            ..
-          }
-        )
-      })
-      .expect("queued end event")
-      .clone();
+    let end_call = simulator.queue.pop_front().unwrap();
+    assert_eq!(end_call.payload["eventType"], "Ended");
     simulator.pending = Some(PendingCall {
       message_id: "end-timeout".to_string(),
       sent_at: Instant::now()

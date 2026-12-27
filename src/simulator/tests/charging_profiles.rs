@@ -513,6 +513,69 @@ fn stored_zero_profile_suspends_subsequent_transaction_start() {
 }
 
 #[test]
+fn limits_preserve_non_charging_states() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for status in [
+      ConnectorStatus::Faulted,
+      ConnectorStatus::Unavailable,
+      ConnectorStatus::SuspendedEv,
+    ] {
+      let mut station = simulator_for_tests_with_protocol(protocol);
+      station
+        .start_transaction(1, "driver".into(), false, None, true)
+        .unwrap();
+      station
+        .set_connector_status(1, status.display(), false)
+        .unwrap();
+      station
+        .apply_set_charging_profile(1, &zero_limit_profile(protocol))
+        .unwrap();
+      assert_eq!(station.connectors[&1].status, status);
+      station.clear_charging_profiles_matching(vec![1], |_| true);
+      assert_eq!(station.connectors[&1].status, status);
+      assert_eq!(station.queue.len(), 1);
+    }
+  }
+}
+
+#[test]
+fn profile_changes_during_stop_apply_only_on_rollback() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for clear in [false, true] {
+      let mut station = simulator_for_tests_with_protocol(protocol);
+      let profile = zero_limit_profile(protocol);
+      if clear {
+        station.apply_set_charging_profile(1, &profile).unwrap();
+      }
+      station
+        .start_transaction(1, "driver".into(), false, None, true)
+        .unwrap();
+      station.queue.clear();
+      if protocol == OcppVersion::V1_6 {
+        station.set_v1_6_transaction_id(1, 1, 42).unwrap();
+      }
+      station.stop_transaction(1, None, false, true).unwrap();
+      if clear {
+        station.clear_charging_profiles_matching(vec![1], |_| true);
+      } else {
+        station.apply_set_charging_profile(1, &profile).unwrap();
+      }
+      assert_eq!(station.connectors[&1].status, ConnectorStatus::Finishing);
+      assert_eq!(station.queue.len(), 1);
+      station.handle_disconnect("unsent stop");
+      let expected = if !clear {
+        ConnectorStatus::SuspendedEvse
+      } else if protocol == OcppVersion::V1_6 {
+        ConnectorStatus::Charging
+      } else {
+        ConnectorStatus::Occupied
+      };
+      assert_eq!(station.connectors[&1].status, expected);
+    }
+  }
+}
+
+#[test]
 fn zero_limit_remains_effective_after_stop_failure() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     for failure in ["timeout", "error"] {

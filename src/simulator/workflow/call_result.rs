@@ -333,23 +333,25 @@ impl Engine {
     if stop_queued {
       return Ok(());
     }
-    self.connector_mut(connector)?.status = ConnectorStatus::SuspendedEvse;
-    if let Err(error) = self.stop_transaction(
-      connector,
-      Some(StopReason::DeAuthorized.as_str()),
-      false,
-      true,
-    ) {
+    self.stop_denied_transaction(connector)
+  }
+
+  /// Stops a denied session without clearing a fault or losing the socket
+  /// when the outbound queue is full.
+  fn stop_denied_transaction(&mut self, connector: u16) -> Result<()> {
+    let state = self.connector_mut(connector)?;
+    if !state.status.out_of_service() {
+      state.status = ConnectorStatus::SuspendedEvse;
+    }
+    if let Err(error) = self.stop_transaction(connector, None, false, true) {
       self.log(
         LogLevel::Warn,
         format!(
-          "Deauthorized transaction on connector {connector} remains \
-          suspended; retry stop after the queue drains: {error}"
+          "Deauthorized transaction on connector {connector}: \
+          retry stop after the queue drains: {error}"
         ),
       );
       self.emit_snapshot();
-      // The response is valid. Keep the connection alive so queued calls can
-      // drain and the operator can retry this stop with its retained CSMS ID.
     }
     Ok(())
   }
@@ -480,7 +482,6 @@ impl Engine {
     // Persist the decision before queueing so failures cannot restore charging.
     transaction.deauthorized = true;
     transaction.authorization_accepted = false;
-    self.connector_mut(connector)?.status = ConnectorStatus::SuspendedEvse;
 
     // A stop may already be queued behind the event being rejected. Preserve
     // its original sequence number, timestamp, and meter reading.
@@ -499,20 +500,8 @@ impl Engine {
         TransactionTriggerReason::Deauthorized.as_str().into();
       end.payload["transactionInfo"]["stoppedReason"] =
         StopReason::DeAuthorized.as_str().into();
-      self.connector_mut(connector)?.status = ConnectorStatus::Finishing;
-    } else if let Err(error) =
-      self.stop_transaction(connector, None, false, true)
-    {
-      // The CSMS response is valid. Keep the transport alive to drain queued
-      // work and allow a later local or remote stop to retry the terminal event.
-      self.log(
-        LogLevel::Warn,
-        format!(
-          "Deauthorized transaction on connector {connector} remains \
-          suspended; retry stop after the queue drains: {error}"
-        ),
-      );
-      self.emit_snapshot();
+    } else {
+      self.stop_denied_transaction(connector)?;
     }
     self.emit_runtime_state();
     Ok(())
