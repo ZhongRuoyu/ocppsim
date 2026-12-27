@@ -16,9 +16,9 @@ use super::super::{
   BootReason, ConnectorState, ConnectorStatus, Engine, IdTokenType, LogLevel,
   OcppVersion, OutgoingAction, PendingContext, QueuedCall, ReadingContext,
   Result, StatusNotificationErrorCode, TransactionEventRequest,
-  TransactionState, TxEventType, Value, anyhow, now_timestamp,
-  validate_boot_notification_fields, validate_data_transfer_fields,
-  validate_outbound_id_token,
+  TransactionState, TransactionTriggerReason, TxEventType, Value, anyhow,
+  now_timestamp, validate_boot_notification_fields,
+  validate_data_transfer_fields, validate_outbound_id_token,
 };
 
 impl Engine {
@@ -448,46 +448,23 @@ impl Engine {
     let action = OutgoingAction::TransactionEvent.as_str();
     self.ensure_outbound_queue_capacity(action)?;
     let protocol = self.config.protocol;
+    let previous_status = self.connector_ref(request.connector)?.status;
     let transaction =
       self.transaction_mut(request.connector, request.local_tx_id)?;
     transaction.seq_no = transaction.seq_no.saturating_add(1);
-
-    let timestamp = now_timestamp();
-    let context = match request.event_type {
-      TxEventType::Started => ReadingContext::TransactionBegin,
-      TxEventType::Updated => ReadingContext::SamplePeriodic,
-      TxEventType::Ended => ReadingContext::TransactionEnd,
-    };
-    let event_type_label = request.event_type.as_str();
-
-    let payload = match protocol {
-      OcppVersion::V1_6 => unreachable!("TransactionEvent is not OCPP 1.6"),
-      OcppVersion::V2_0_1 => Self::transaction_event_v2_0_1_payload(
-        request,
-        transaction,
-        readings,
-        &timestamp,
-        context.as_str(),
-        event_type_label,
-        OcppVersion::V2_0_1,
-      ),
-      OcppVersion::V2_1 => Self::transaction_event_v2_1_payload(
-        request,
-        transaction,
-        readings,
-        &timestamp,
-        context.as_str(),
-        event_type_label,
-        OcppVersion::V2_1,
-      ),
-    };
-
+    let payload = Self::transaction_event_v2_x_payload(
+      request,
+      transaction,
+      previous_status,
+      readings,
+      protocol,
+    );
     let context = PendingContext::TxEvent {
       connector: request.connector,
       local_tx_id: request.local_tx_id,
       event_type: request.event_type,
       seq_no: transaction.seq_no,
-      previous_status: self.connector_ref(request.connector)?.status,
+      previous_status,
     };
     self.try_enqueue_call(action, payload, context)
   }
@@ -721,69 +698,35 @@ impl Engine {
       .collect()
   }
 
-  /// Builds an event using OCPP 2.0.1 stop reason mappings.
-  fn transaction_event_v2_0_1_payload(
-    request: &TransactionEventRequest,
-    transaction: &TransactionState,
-    readings: &[MeterReading],
-    timestamp: &str,
-    context: &str,
-    event_type_label: &str,
-    protocol: OcppVersion,
-  ) -> Value {
-    Self::transaction_event_v2_x_payload(
-      request,
-      transaction,
-      readings,
-      timestamp,
-      context,
-      event_type_label,
-      protocol,
-    )
-  }
-
-  /// Builds an event using OCPP 2.1 stop reason mappings.
-  fn transaction_event_v2_1_payload(
-    request: &TransactionEventRequest,
-    transaction: &TransactionState,
-    readings: &[MeterReading],
-    timestamp: &str,
-    context: &str,
-    event_type_label: &str,
-    protocol: OcppVersion,
-  ) -> Value {
-    Self::transaction_event_v2_x_payload(
-      request,
-      transaction,
-      readings,
-      timestamp,
-      context,
-      event_type_label,
-      protocol,
-    )
-  }
-
   /// Combines the event sequence, session identity, and readings for OCPP 2.x.
   fn transaction_event_v2_x_payload(
     request: &TransactionEventRequest,
     transaction: &TransactionState,
+    status: ConnectorStatus,
     readings: &[MeterReading],
-    timestamp: &str,
-    context: &str,
-    event_type_label: &str,
     protocol: OcppVersion,
   ) -> Value {
+    let timestamp = now_timestamp();
+    let context = match request.event_type {
+      TxEventType::Started => ReadingContext::TransactionBegin,
+      TxEventType::Updated => ReadingContext::SamplePeriodic,
+      TxEventType::Ended => ReadingContext::TransactionEnd,
+    };
+    let charging_state = (request.trigger_reason
+      == TransactionTriggerReason::Trigger)
+      .then(|| status.charging_state());
     let stopped_reason = request
       .stopped_reason
       .and_then(|reason| reason.as_v2_x(protocol));
 
     to_value(&TransactionEvent_V2_X_Request {
-      event_type: event_type_label,
-      timestamp,
+      event_type: request.event_type.as_str(),
+      timestamp: &timestamp,
       trigger_reason: request.trigger_reason.as_str(),
       seq_no: transaction.seq_no,
       transaction_info: TransactionInfoPayload {
         transaction_id: &transaction.transaction_uid,
+        charging_state,
         remote_start_id: request.remote_start_id,
         stopped_reason,
       },
@@ -792,8 +735,8 @@ impl Engine {
         connector_id: 1,
       },
       meter_value: vec![MeterValueEntry {
-        timestamp,
-        sampled_value: Self::sampled_values_v2_x(readings, context),
+        timestamp: &timestamp,
+        sampled_value: Self::sampled_values_v2_x(readings, context.as_str()),
       }],
       id_token: request.id_token.as_deref().map(|token| IdTokenPayload {
         id_token: token,

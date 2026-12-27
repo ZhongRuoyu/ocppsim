@@ -124,6 +124,9 @@ pub(super) struct MeterValueEntry<'a, T: Serialize> {
 pub(super) struct TransactionInfoPayload<'a> {
   /// Station-generated UUID shared by all events in the session.
   pub transaction_id: &'a str,
+  /// Current charging state requested by a CSMS trigger.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub charging_state: Option<&'a str>,
   /// CSMS request ID for a remotely initiated transaction.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub remote_start_id: Option<i64>,

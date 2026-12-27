@@ -2482,17 +2482,35 @@ fn trigger_message_v2_x_can_trigger_active_transaction_event() {
     assert_eq!(payload["triggerReason"], "Trigger");
     assert_eq!(payload["eventType"], "Updated");
     assert_eq!(payload["seqNo"], 2);
+    assert_eq!(payload["transactionInfo"]["chargingState"], "Charging");
 
-    simulator.queue.clear();
-    let status = simulator
-      .trigger_message_v2_x(
-        crate::ocpp::TriggerMessage_V2_X::TransactionEvent,
-        Some(1),
-      )
-      .expect("trigger transaction event again");
-    assert_eq!(status, ResponseStatus::Accepted);
-    let payload = queued_payload(&simulator, "TransactionEvent");
-    assert_eq!(payload["seqNo"], 3);
+    let schema =
+      schema_path(v2_x_schema_dir(protocol), "TransactionEventRequest.json");
+    for (index, (status, expected)) in [
+      ("SuspendedEV", "SuspendedEV"),
+      ("SuspendedEVSE", "SuspendedEVSE"),
+      ("Preparing", "EVConnected"),
+      ("Faulted", "SuspendedEVSE"),
+      ("Available", "Idle"),
+      ("Charging", "Charging"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+      simulator.queue.clear();
+      simulator.set_connector_status(1, status, false).unwrap();
+      let response = simulator
+        .trigger_message_v2_x(
+          crate::ocpp::TriggerMessage_V2_X::TransactionEvent,
+          Some(1),
+        )
+        .unwrap();
+      assert_eq!(response, ResponseStatus::Accepted);
+      let event = queued_payload(&simulator, "TransactionEvent");
+      assert_eq!(event["seqNo"], index + 3);
+      assert_eq!(event["transactionInfo"]["chargingState"], expected);
+      assert_schema_valid(&schema, &event);
+    }
   }
 }
 

@@ -126,6 +126,11 @@ All supported versions reject a trigger if the outbound queue cannot hold
 all requested reports.
 No partial set of connector reports is queued.
 
+Triggered OCPP 2.x `TransactionEvent` messages include the current
+`transactionInfo.chargingState`.
+An active transaction in the normal `Occupied` state reports `Charging`.
+Station faults and unavailability report `SuspendedEVSE`.
+
 ## OCPP 2.x Support Matrix
 
 OCPP 2.0.1 and OCPP 2.1 support the same common subset today.
