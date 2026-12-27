@@ -7,6 +7,10 @@ on:
     tags:
       - "**"
   pull_request:
+  workflow_call:
+    inputs:
+      release:
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -20,6 +24,8 @@ defaults:
 
 jobs:
   build:
+    # The release workflow runs its own optimized build matrix.
+    if: ${{ !inputs.release }}
     name: Build
     uses: $/.github/workflows/build.yml
     permissions:
@@ -84,6 +90,9 @@ jobs:
         run: cargo test --locked --all-features --doc
       - name: Build and check docs
         run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
+      - name: Check crate for publication
+        if: inputs.release
+        run: cargo publish --locked --dry-run
       - name: Prune build artifacts for caching
         if: >
           github.event_name == 'push' && github.ref == 'refs/heads/main' &&

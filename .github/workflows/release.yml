@@ -24,9 +24,17 @@ jobs:
       profile: release
       cache: false
 
+  checks:
+    name: Release checks
+    uses: $/.github/workflows/tests.yml
+    permissions:
+      contents: read
+    with:
+      release: true
+
   release:
     name: Release
-    needs: build
+    needs: [build, checks]
     runs-on: ubuntu-latest
     environment:
       name: release
@@ -90,13 +98,11 @@ jobs:
           persist-credentials: false
       - name: Set up Rust
         run: rustup toolchain install
-      - name: Perform release checks
-        run: cargo publish --dry-run
       - name: Authenticate to crates.io
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       - name: Publish crate
-        run: cargo publish
+        run: cargo publish --locked
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
