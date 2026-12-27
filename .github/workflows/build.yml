@@ -229,6 +229,7 @@ jobs:
             --target "$TARGET" \
             --path . \
             --root "$ARTIFACT"
+          cp LICENSE README.md "$ARTIFACT"
           tar czvf "$ARTIFACT.tar.gz" "$ARTIFACT"
           echo "artifact=$ARTIFACT.tar.gz" >> "$GITHUB_OUTPUT"
         env:
