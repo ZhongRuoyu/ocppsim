@@ -224,7 +224,7 @@ impl Engine {
     Self::validated_profile_limit(profile).map(|_| ())
   }
 
-  /// Checks stored filters before applying any charging limits.
+  /// Validates profile filters, rate unit, and limit before changing state.
   fn validated_profile_limit(profile: &Value) -> Result<f64> {
     for field in ["chargingProfileId", "id", "stackLevel"] {
       if profile.get(field).is_some() {
@@ -233,7 +233,7 @@ impl Engine {
     }
     Self::profile_charging_rate_unit(profile)?;
     Self::extract_profile_limit(profile).ok_or_else(|| {
-      anyhow!("charging profile must include one numeric limit value.")
+      anyhow!("charging profile must include a finite numeric limit.")
     })
   }
 
@@ -342,13 +342,13 @@ impl Engine {
     None
   }
 
-  /// Parses a charging limit from JSON number or numeric string.
+  /// Parses a finite charging limit from a JSON number or numeric string.
   pub(in crate::simulator) fn extract_limit_value(
     value: &Value,
   ) -> Option<f64> {
-    if let Some(limit) = value.as_f64() {
-      return Some(limit);
-    }
-    value.as_str().and_then(|limit| limit.parse::<f64>().ok())
+    value
+      .as_f64()
+      .or_else(|| value.as_str()?.parse().ok())
+      .filter(|limit| limit.is_finite())
   }
 }

@@ -1095,6 +1095,69 @@ async fn remote_authorization_holds_its_connector_until_resolved() {
 }
 
 #[tokio::test]
+async fn remote_starts_reject_non_finite_limits_before_side_effects() {
+  async fn assert_rejected(station: &mut Engine, action: &str, request: Value) {
+    let (mut write, _read, _server_write, mut server_read) =
+      in_memory_ws_pair().await;
+    station
+      .handle_incoming_call(&mut write, "start", action, request)
+      .await
+      .unwrap();
+    let OcppFrame::CallResult { payload, .. } =
+      read_ocpp_frame(&mut server_read).await
+    else {
+      panic!("expected CALLRESULT frame");
+    };
+    assert_eq!(payload, json!({"status": "Rejected"}));
+    assert!(station.charging_profiles.is_empty());
+    assert_eq!(station.connectors[&1].offered_limit, None);
+  }
+
+  let profile = json!({"chargingSchedulePeriod": [{"limit": "NaN"}]});
+  for authorize in ["true", "false"] {
+    let mut station = simulator_for_tests();
+    assert_eq!(
+      station.set_configuration_value(
+        ConfigurationKey::AuthorizeRemoteTxRequests,
+        authorize,
+        ConfigurationOrigin::Local,
+      ),
+      ResponseStatus::Accepted
+    );
+    let request = json!({
+      "idTag": "REMOTE", "connectorId": 1, "chargingProfile": profile
+    });
+    assert_rejected(&mut station, "RemoteStartTransaction", request).await;
+    assert!(station.queue.is_empty());
+    assert!(station.connectors[&1].transaction.is_none());
+  }
+  for protocol in v2_x_protocols() {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    let request = json!({
+      "evseId": 1, "remoteStartId": 12,
+      "idToken": {"idToken": "REMOTE", "type": "Central"},
+      "chargingProfile": profile
+    });
+    let action = "RequestStartTransaction";
+    assert_rejected(&mut station, action, request.clone()).await;
+    assert!(station.queue.is_empty());
+    assert!(station.connectors[&1].transaction.is_none());
+
+    station
+      .start_transaction(1, "LOCAL".into(), false, None, true)
+      .unwrap();
+    let original = station.queue[0].payload.clone();
+    assert_rejected(&mut station, action, request).await;
+    assert_eq!(station.queue.len(), 1);
+    assert_eq!(station.queue[0].payload, original);
+    let tx = station.connectors[&1].transaction.as_ref().unwrap();
+    assert_eq!(tx.id_token, "LOCAL");
+    assert_eq!(tx.remote_start_id, None);
+    assert_eq!(tx.seq_no, 1);
+  }
+}
+
+#[tokio::test]
 async fn remote_start_v1_6_rejects_invalid_profile_before_authorize() {
   let profile = json!({
     "chargingProfileId": 1,

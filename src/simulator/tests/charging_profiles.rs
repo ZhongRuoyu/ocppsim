@@ -584,6 +584,66 @@ fn composite_schedule_preserves_profile_units() {
 }
 
 #[test]
+fn non_finite_limits_cannot_replace_a_suspending_profile() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    let original = zero_limit_profile(protocol);
+    station.apply_set_charging_profile(1, &original).unwrap();
+    station
+      .start_transaction(1, "TOKEN".into(), false, None, false)
+      .unwrap();
+    let mut profile = original.clone();
+    let path = if protocol == OcppVersion::V1_6 {
+      "/chargingSchedule/chargingSchedulePeriod/0/limit"
+    } else {
+      "/chargingSchedule/0/chargingSchedulePeriod/0/limit"
+    };
+    for limit in [
+      json!("NaN"),
+      json!("inf"),
+      json!("-Infinity"),
+      json!("1e999"),
+      serde_json::from_str("1e999").unwrap(),
+    ] {
+      *profile.pointer_mut(path).unwrap() = limit;
+      assert!(station.apply_set_charging_profile(0, &profile).is_err());
+      assert_eq!(station.charging_profiles.len(), 1);
+      assert_eq!(station.charging_profiles[&1].payload, original);
+      assert_eq!(
+        station.connectors[&1].status,
+        ConnectorStatus::SuspendedEvse
+      );
+      assert_eq!(station.connectors[&1].offered_limit, Some(0.0));
+      assert_eq!(station.connectors[&2].offered_limit, None);
+      assert!(station.queue.is_empty());
+    }
+    let response = if protocol == OcppVersion::V1_6 {
+      station
+        .get_composite_schedule_v1_6(&json!({
+          "connectorId": 1, "duration": 60
+        }))
+        .unwrap()
+    } else {
+      station
+        .get_composite_schedule_v2_x(&json!({
+          "evseId": 1, "duration": 60
+        }))
+        .unwrap()
+    };
+    assert_eq!(response["status"], "Accepted");
+    let key = if protocol == OcppVersion::V1_6 {
+      "chargingSchedule"
+    } else {
+      "schedule"
+    };
+    assert_eq!(response[key]["chargingSchedulePeriod"][0]["limit"], 0.0);
+    *profile.pointer_mut(path).unwrap() = json!("1.65e1");
+    station.apply_set_charging_profile(1, &profile).unwrap();
+    assert_eq!(station.connectors[&1].offered_limit, Some(16.5));
+  }
+}
+
+#[test]
 fn invalid_profile_unit_is_rejected_before_mutation() {
   for_each_v2_x_simulator(|_, mut simulator| {
     let profile = json!({
