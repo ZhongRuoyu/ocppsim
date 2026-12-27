@@ -100,6 +100,10 @@ impl Engine {
     let first_triggered = self.queue.len();
     match requested {
       TriggerMessage_V2_X::BootNotification => {
+        // F06.FR.17 keeps an accepted registration open for ordinary traffic.
+        if self.post_boot_ocpp_requests_allowed() {
+          return Ok(ResponseStatus::Rejected);
+        }
         return self.trigger_boot_notification();
       }
       TriggerMessage_V2_X::FirmwareStatusNotification => {

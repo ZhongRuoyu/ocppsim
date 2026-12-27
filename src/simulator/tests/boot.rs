@@ -231,6 +231,24 @@ async fn triggered_boot_rejects_an_outstanding_boot() {
 }
 
 #[tokio::test]
+async fn registered_station_rejects_boot_triggers_only_in_v2_x() {
+  for (protocol, action) in TRIGGERS {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    station.connected = true;
+    station.boot_registration_status = BootRegistrationStatus::Accepted;
+    let response = trigger_boot(&mut station, action, "registered").await;
+    if protocol == OcppVersion::V1_6 {
+      assert_eq!(response["status"], "Accepted");
+      assert_eq!(station.queue[0].action, "BootNotification");
+    } else {
+      assert_eq!(response["status"], "Rejected");
+      assert!(station.queue.is_empty());
+      assert!(station.post_boot_ocpp_requests_allowed());
+    }
+  }
+}
+
+#[tokio::test]
 async fn triggered_boot_reports_queue_admission() {
   for (protocol, action) in TRIGGERS {
     let mut station = simulator_for_tests_with_protocol(protocol);
