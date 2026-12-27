@@ -19,7 +19,7 @@ fn all_supported_measurands_serialize_in_their_protocol() {
         .set_meter_value(1, MeterReading::new(*measurand, 1.into()).unwrap())
         .unwrap();
     }
-    simulator.enqueue_meter_values(1).unwrap();
+    simulator.enqueue_triggered_meter_values(1).unwrap();
     let payload = queued_payload(&simulator, "MeterValues");
     let schema = if protocol == OcppVersion::V1_6 {
       "schemas/1.6/MeterValues.json".to_string()
@@ -401,7 +401,7 @@ fn unsigned_readings_support_large_signed_deltas() {
       .as_u64(),
     Some(u64::MAX - 1)
   );
-  simulator.enqueue_meter_values(1).unwrap();
+  simulator.enqueue_triggered_meter_values(1).unwrap();
   let payload = queued_payload(&simulator, "MeterValues");
   let sample = payload["meterValue"][0]["sampledValue"]
     .as_array()

@@ -1427,7 +1427,7 @@ fn queued_samples_follow_their_start_and_unsent_starts_roll_back() {
   station
     .start_transaction(1, "driver".into(), false, None, true)
     .unwrap();
-  station.enqueue_meter_values(1).unwrap();
+  station.enqueue_triggered_meter_values(1).unwrap();
   assert!(!station.queued_call_allowed(&station.queue[1]));
   station.set_v1_6_transaction_id(1, 1, 42).unwrap();
   assert_eq!(station.queue[1].payload["transactionId"], 42);

@@ -306,7 +306,9 @@ fn representative_v1_6_payloads_validate_against_schemas() {
   );
 
   simulator.queue.clear();
-  simulator.enqueue_meter_values(1).expect("meter values");
+  simulator
+    .enqueue_triggered_meter_values(1)
+    .expect("meter values");
   assert_schema_valid(
     "schemas/1.6/MeterValues.json",
     &queued_payload(&simulator, "MeterValues"),
@@ -518,7 +520,9 @@ fn assert_representative_v2_x_payloads_validate(
   );
 
   simulator.queue.clear();
-  simulator.enqueue_meter_values(1).expect("meter values");
+  simulator
+    .enqueue_triggered_meter_values(1)
+    .expect("meter values");
   assert_schema_valid(
     &schema_path(schema_dir, "MeterValuesRequest.json"),
     &queued_payload(&simulator, "MeterValues"),

@@ -411,6 +411,7 @@ The send uses `TransactionEvent` during an OCPP 2.x transaction started
 online and standalone `MeterValues` otherwise.
 Triggered `MeterValues` and OCPP 2.x transaction-boundary or triggered
 `TransactionEvent` messages include the set readings for the active protocol.
+Each sample in a triggered report carries the reading context `Trigger`.
 `send-meter` and `send-soc` send only their respective measurands.
 
 The simulator assigns reading lifetimes by meaning:

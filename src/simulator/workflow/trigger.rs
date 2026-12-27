@@ -48,8 +48,10 @@ impl Engine {
         self.enqueue_heartbeat();
       }
       TriggerMessage_V1_6::MeterValues => {
-        self
-          .enqueue_connector_reports(connector, Self::enqueue_meter_values)?;
+        self.enqueue_connector_reports(
+          connector,
+          Self::enqueue_triggered_meter_values,
+        )?;
       }
       TriggerMessage_V1_6::StatusNotification => {
         self.enqueue_connector_reports(
@@ -82,8 +84,10 @@ impl Engine {
         self.enqueue_log_status_notification("Idle", None);
       }
       ExtendedTriggerMessage_V1_6::MeterValues => {
-        self
-          .enqueue_connector_reports(connector, Self::enqueue_meter_values)?;
+        self.enqueue_connector_reports(
+          connector,
+          Self::enqueue_triggered_meter_values,
+        )?;
       }
       ExtendedTriggerMessage_V1_6::StatusNotification => {
         self.enqueue_connector_reports(
@@ -123,8 +127,10 @@ impl Engine {
         self.enqueue_log_status_notification("Idle", None);
       }
       TriggerMessage_V2_X::MeterValues => {
-        self
-          .enqueue_connector_reports(connector, Self::enqueue_meter_values)?;
+        self.enqueue_connector_reports(
+          connector,
+          Self::enqueue_triggered_meter_values,
+        )?;
       }
       TriggerMessage_V2_X::StatusNotification => {
         self.enqueue_connector_reports(

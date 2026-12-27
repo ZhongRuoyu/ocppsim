@@ -374,8 +374,8 @@ impl Engine {
     }
   }
 
-  /// Enqueues all known readings for a connector in a `MeterValues` request.
-  pub(in crate::simulator) fn enqueue_meter_values(
+  /// Queues all known readings for a connector in response to a CSMS trigger.
+  pub(in crate::simulator) fn enqueue_triggered_meter_values(
     &mut self,
     connector: u16,
   ) -> Result<()> {
@@ -383,26 +383,26 @@ impl Engine {
       .connector_ref(connector)?
       .meter_values
       .for_protocol(self.config.protocol);
-    self.enqueue_meter_values_with_readings(connector, &readings)
+    self.enqueue_meter_values(connector, &readings, ReadingContext::Trigger)
   }
 
   /// Enqueues selected readings in a protocol-specific `MeterValues` request.
-  pub(in crate::simulator) fn enqueue_meter_values_with_readings(
+  pub(in crate::simulator) fn enqueue_meter_values(
     &mut self,
     connector: u16,
     readings: &[MeterReading],
+    context: ReadingContext,
   ) -> Result<()> {
     let state = self.connector_ref(connector)?;
     let timestamp = now_timestamp();
     let payload = match self.config.protocol {
-      OcppVersion::V1_6 => {
-        Self::meter_values_v1_6_payload(connector, state, readings, &timestamp)
-      }
-      OcppVersion::V2_0_1 => {
-        Self::meter_values_v2_0_1_payload(connector, readings, &timestamp)
-      }
-      OcppVersion::V2_1 => {
-        Self::meter_values_v2_1_payload(connector, readings, &timestamp)
+      OcppVersion::V1_6 => Self::meter_values_v1_6_payload(
+        connector, state, readings, &timestamp, context,
+      ),
+      OcppVersion::V2_0_1 | OcppVersion::V2_1 => {
+        Self::meter_values_v2_x_payload(
+          connector, readings, &timestamp, context,
+        )
       }
     };
     let pending_start = state.transaction.as_ref().and_then(|tx| {
@@ -629,6 +629,7 @@ impl Engine {
     state: &ConnectorState,
     readings: &[MeterReading],
     timestamp: &str,
+    context: ReadingContext,
   ) -> Value {
     to_value(&MeterValuesV1_6Request {
       connector_id: connector,
@@ -640,33 +641,10 @@ impl Engine {
         timestamp,
         sampled_value: readings
           .iter()
-          .map(|reading| {
-            SampledValueV1_6::new(
-              reading,
-              ReadingContext::SamplePeriodic.as_str(),
-            )
-          })
+          .map(|reading| SampledValueV1_6::new(reading, context.as_str()))
           .collect(),
       }],
     })
-  }
-
-  /// Groups OCPP 2.0.1 readings into one periodic sample for the EVSE.
-  fn meter_values_v2_0_1_payload(
-    connector: u16,
-    readings: &[MeterReading],
-    timestamp: &str,
-  ) -> Value {
-    Self::meter_values_v2_x_payload(connector, readings, timestamp)
-  }
-
-  /// Groups OCPP 2.1 readings into one periodic sample for the EVSE.
-  fn meter_values_v2_1_payload(
-    connector: u16,
-    readings: &[MeterReading],
-    timestamp: &str,
-  ) -> Value {
-    Self::meter_values_v2_x_payload(connector, readings, timestamp)
   }
 
   /// Encodes numeric samples sharing one EVSE and timestamp.
@@ -674,27 +652,25 @@ impl Engine {
     connector: u16,
     readings: &[MeterReading],
     timestamp: &str,
+    context: ReadingContext,
   ) -> Value {
     to_value(&MeterValues_V2_X_Request {
       evse_id: connector,
       meter_value: vec![MeterValueEntry {
         timestamp,
-        sampled_value: Self::sampled_values_v2_x(
-          readings,
-          ReadingContext::SamplePeriodic.as_str(),
-        ),
+        sampled_value: Self::sampled_values_v2_x(readings, context),
       }],
     })
   }
 
   /// Attaches the same reading context to each numeric sample.
-  fn sampled_values_v2_x<'a>(
-    readings: &'a [MeterReading],
-    context: &'a str,
-  ) -> Vec<SampledValue_V2_X<'a>> {
+  fn sampled_values_v2_x(
+    readings: &[MeterReading],
+    context: ReadingContext,
+  ) -> Vec<SampledValue_V2_X<'_>> {
     readings
       .iter()
-      .map(|reading| SampledValue_V2_X::new(reading, context))
+      .map(|reading| SampledValue_V2_X::new(reading, context.as_str()))
       .collect()
   }
 
@@ -707,14 +683,14 @@ impl Engine {
     protocol: OcppVersion,
   ) -> Value {
     let timestamp = now_timestamp();
+    let triggered = request.trigger_reason == TransactionTriggerReason::Trigger;
     let context = match request.event_type {
       TxEventType::Started => ReadingContext::TransactionBegin,
+      TxEventType::Updated if triggered => ReadingContext::Trigger,
       TxEventType::Updated => ReadingContext::SamplePeriodic,
       TxEventType::Ended => ReadingContext::TransactionEnd,
     };
-    let charging_state = (request.trigger_reason
-      == TransactionTriggerReason::Trigger)
-      .then(|| status.charging_state());
+    let charging_state = triggered.then(|| status.charging_state());
     let stopped_reason = request
       .stopped_reason
       .and_then(|reason| reason.as_v2_x(protocol));
@@ -736,7 +712,7 @@ impl Engine {
       },
       meter_value: vec![MeterValueEntry {
         timestamp: &timestamp,
-        sampled_value: Self::sampled_values_v2_x(readings, context.as_str()),
+        sampled_value: Self::sampled_values_v2_x(readings, context),
       }],
       id_token: request.id_token.as_deref().map(|token| IdTokenPayload {
         id_token: token,

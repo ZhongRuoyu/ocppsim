@@ -4,8 +4,8 @@ use crate::metering::{MeterReading, MeterUpdate};
 use crate::ocpp::Measurand;
 
 use super::super::{
-  Engine, LogLevel, OcppVersion, Result, TransactionEventRequest,
-  TransactionTriggerReason, TxEventType, anyhow,
+  Engine, LogLevel, OcppVersion, ReadingContext, Result,
+  TransactionEventRequest, TransactionTriggerReason, TxEventType, anyhow,
 };
 
 impl Engine {
@@ -201,7 +201,11 @@ impl Engine {
           &readings,
         )?;
       }
-      _ => self.enqueue_meter_values_with_readings(connector, &readings)?,
+      _ => self.enqueue_meter_values(
+        connector,
+        &readings,
+        ReadingContext::SamplePeriodic,
+      )?,
     }
     Ok(())
   }

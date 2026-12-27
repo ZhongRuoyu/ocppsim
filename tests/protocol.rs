@@ -453,6 +453,7 @@ fn assert_transaction_wire(
   let reading = &meter[3]["meterValue"][0]["sampledValue"][0];
   assert_eq!(reading["measurand"], "Energy.Active.Import.Register");
   if protocol == OcppVersion::V1_6 {
+    assert_eq!(reading["context"], "Sample.Periodic");
     assert_eq!(start[3]["connectorId"], 1);
     assert_eq!(start[3]["meterStart"], 0);
     assert_eq!(meter[3]["connectorId"], 1);
@@ -462,10 +463,16 @@ fn assert_transaction_wire(
     assert_eq!(stop[3]["transactionId"], 42);
     assert_eq!(stop[3]["meterStop"], 12_000);
   } else {
-    for (frame, event_type) in
-      [(start, "Started"), (meter, "Updated"), (stop, "Ended")]
-    {
+    for (frame, event_type, context) in [
+      (start, "Started", "Transaction.Begin"),
+      (meter, "Updated", "Sample.Periodic"),
+      (stop, "Ended", "Transaction.End"),
+    ] {
       assert_eq!(frame[3]["eventType"], event_type);
+      assert_eq!(
+        frame[3]["meterValue"][0]["sampledValue"][0]["context"],
+        context
+      );
       assert_eq!(frame[3]["evse"]["id"], 1);
       assert_eq!(frame[3]["evse"]["connectorId"], 1);
       assert_eq!(
@@ -654,6 +661,10 @@ async fn reconnected_offline_transactions_keep_local_stop_receipts() {
     let meter = peer.handle.send_meter(1, reading).unwrap();
     let (_, report) = peer.exchange(meter, "MeterValues", json!({})).await;
     assert_eq!(report[3]["evseId"], 1);
+    assert_eq!(
+      report[3]["meterValue"][0]["sampledValue"][0]["context"],
+      "Sample.Periodic"
+    );
     let mut stop = peer.handle.stop_transaction(1, None).unwrap();
     assert_eq!(
       wait_operation(&mut stop).await.unwrap(),
@@ -1864,6 +1875,45 @@ async fn shutdown_rolls_back_only_starts_that_have_not_been_written() {
     assert_eq!(snapshot.connection, ConnectionState::Shutdown);
     assert!(snapshot.connectors[&1].transaction.is_some());
     assert!(snapshot.connectors[&2].transaction.is_none());
+  }
+}
+
+#[tokio::test]
+async fn triggered_reports_mark_every_sample_with_the_trigger_context() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 100).await;
+    let _ = peer.start_local_transaction(protocol).await;
+    let soc = MeterUpdate::Set(MeterReading::soc(75.5).unwrap());
+    peer
+      .handle
+      .update_meter(1, soc)
+      .unwrap()
+      .wait()
+      .await
+      .unwrap();
+
+    let second = if protocol == OcppVersion::V1_6 {
+      ("ExtendedTriggerMessage", "MeterValues")
+    } else {
+      ("TriggerMessage", "TransactionEvent")
+    };
+    for (action, report) in [("TriggerMessage", "MeterValues"), second] {
+      let id = format!("{action}-{report}");
+      peer
+        .send(json!([2, id, action, {"requestedMessage": report}]))
+        .await;
+      assert_eq!(peer.response(&id).await["status"], "Accepted");
+      let frame = peer.call(report).await;
+      let samples = frame[3]["meterValue"][0]["sampledValue"]
+        .as_array()
+        .unwrap();
+      assert_eq!(samples.len(), 2);
+      for sample in samples {
+        assert_eq!(sample["context"], "Trigger", "{protocol:?} {report}");
+      }
+      peer.reply(&frame, json!({})).await;
+    }
+    peer.finish().await;
   }
 }
 

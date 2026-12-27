@@ -322,7 +322,7 @@ fn generic_readings_are_filtered_when_the_protocol_changes() {
       .send_meter_value(1, Measurand::Temperature, true)
       .is_err()
   );
-  simulator.enqueue_meter_values(1).unwrap();
+  simulator.enqueue_triggered_meter_values(1).unwrap();
   let payload = queued_payload(&simulator, "MeterValues");
   validate_meter_message(OcppVersion::V2_0_1, "MeterValues", &payload);
   let samples = payload["meterValue"][0]["sampledValue"].as_array().unwrap();
