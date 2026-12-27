@@ -122,15 +122,11 @@ impl Engine {
         redact_url_secrets(location)
       ),
     );
-    if !self.supports_file_transfer_location(location) {
+    if !self.supports_file_transfer_location(location)
+      || !self.enqueue_upload_progress(None)
+    {
       return Ok(to_value(&GetDiagnosticsV1_6Response { file_name: None }));
     }
-    self.enqueue_diagnostics_status_notification(
-      ResponseStatus::Uploading.as_str(),
-    );
-    self.enqueue_diagnostics_status_notification(
-      ResponseStatus::Uploaded.as_str(),
-    );
     let cp_id = self.config.cp_id.as_deref().unwrap_or("unknown");
     let filename = format!("diagnostics-{cp_id}.log");
     Ok(to_value(&GetDiagnosticsV1_6Response {

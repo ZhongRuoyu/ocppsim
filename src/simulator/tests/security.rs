@@ -814,6 +814,136 @@ fn additional_root_check_keeps_central_root_fallback_only() {
 }
 
 #[test]
+fn uploads_require_room_for_both_progress_reports() {
+  let log = json!({
+    "logType": "SecurityLog",
+    "requestId": 7,
+    "log": {"remoteLocation": "https://csms.example/logs"}
+  });
+  let diagnostics = json!({"location": "https://csms.example/diagnostics"});
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    station.config.outbound_queue_limit = 2;
+    station.enqueue_heartbeat();
+    for fits in [false, true] {
+      let response = if protocol == OcppVersion::V1_6 {
+        station.get_log_v1_6(&log)
+      } else {
+        station.get_log_v2_x(&log)
+      }
+      .unwrap();
+      assert_eq!(
+        response["status"],
+        if fits { "Accepted" } else { "Rejected" }
+      );
+      assert_eq!(response["filename"].is_string(), fits);
+      if fits {
+        assert_eq!(station.queue.len(), 2);
+        for status in ["Uploading", "Uploaded"] {
+          let call = station.queue.pop_front().unwrap();
+          assert_eq!(call.action, "LogStatusNotification");
+          assert_eq!(call.payload["status"], status);
+          assert_eq!(call.payload["requestId"], 7);
+        }
+      }
+      if protocol == OcppVersion::V1_6 {
+        let response = station.get_diagnostics_v1_6(&diagnostics).unwrap();
+        assert_eq!(response["fileName"].is_string(), fits);
+        if fits {
+          assert_eq!(station.queue.len(), 2);
+          for status in ["Uploading", "Uploaded"] {
+            let call = station.queue.pop_front().unwrap();
+            assert_eq!(call.action, "DiagnosticsStatusNotification");
+            assert_eq!(call.payload["status"], status);
+          }
+        }
+      }
+      if !fits {
+        assert_eq!(station.queue.len(), 1);
+        assert_eq!(station.queue.pop_front().unwrap().action, "Heartbeat");
+      }
+    }
+  }
+}
+
+#[test]
+fn firmware_progress_is_atomic_and_preserves_security_events() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for signature in [None, Some("signed"), Some("invalid-signature")] {
+      if protocol == OcppVersion::V1_6 && signature.is_none() {
+        continue;
+      }
+      let mut request = json!({
+        "requestId": 9,
+        "firmware": {
+          "location": "https://csms.example/firmware.bin",
+          "retrieveDateTime": now_timestamp()
+        }
+      });
+      if let Some(signature) = signature {
+        request["firmware"]["signingCertificate"] = json!(TEST_CERTIFICATE);
+        request["firmware"]["signature"] = json!(signature);
+      }
+      let invalid = signature == Some("invalid-signature");
+      let mut expected =
+        vec!["Downloading", "Downloaded", "Installing", "Installed"];
+      if invalid {
+        expected = vec!["InvalidSignature"];
+      } else if signature.is_some() {
+        expected.insert(2, "SignatureVerified");
+      }
+
+      for fits in [false, true] {
+        let mut station = simulator_for_tests_with_protocol(protocol);
+        station.connected = true;
+        station.boot_registration_status = BootRegistrationStatus::Accepted;
+        station.config.outbound_queue_limit = expected.len();
+        if !fits {
+          station.enqueue_heartbeat();
+        }
+        let result = if protocol == OcppVersion::V1_6 {
+          station.signed_update_firmware_v1_6(&request)
+        } else {
+          station.update_firmware_v2_x(&request)
+        }
+        .unwrap();
+        if fits {
+          assert_eq!(result, ResponseStatus::Accepted);
+          let action = if protocol == OcppVersion::V1_6 {
+            "SignedFirmwareStatusNotification"
+          } else {
+            "FirmwareStatusNotification"
+          };
+          for status in &expected {
+            let call = station.queue.pop_front().unwrap();
+            assert_eq!(call.action, action);
+            assert_eq!(call.payload["requestId"], 9);
+            assert_eq!(call.payload["status"], *status);
+          }
+        } else {
+          assert_eq!(result, ResponseStatus::Rejected);
+          assert_eq!(station.queue.pop_front().unwrap().action, "Heartbeat");
+        }
+        assert!(station.queue.is_empty());
+        station.enqueue_pending_security_event_notifications();
+        if invalid || fits {
+          let event = if invalid {
+            SecurityEventType::InvalidFirmwareSignature
+          } else {
+            SecurityEventType::FirmwareUpdated
+          };
+          assert_eq!(station.queue.len(), 1);
+          assert_eq!(station.queue[0].action, "SecurityEventNotification");
+          assert_eq!(station.queue[0].payload["type"], event.as_str());
+        } else {
+          assert!(station.security.events.is_empty());
+        }
+      }
+    }
+  }
+}
+
+#[test]
 fn get_log_rejects_unsupported_file_transfer_schemes() {
   let mut simulator = simulator_for_tests();
   let response = simulator

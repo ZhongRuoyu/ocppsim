@@ -758,7 +758,9 @@ impl Engine {
         redact_url_secrets(location)
       ),
     );
-    if !self.supports_file_transfer_location(location) {
+    if !self.supports_file_transfer_location(location)
+      || !self.enqueue_upload_progress(Some(request_id))
+    {
       return Ok(to_value(&GetLog_V2_X_Response {
         status: ResponseStatus::Rejected.as_str(),
         filename: None,
@@ -781,14 +783,6 @@ impl Engine {
         ),
       );
     }
-    self.enqueue_log_status_notification(
-      ResponseStatus::Uploading.as_str(),
-      Some(request_id),
-    );
-    self.enqueue_log_status_notification(
-      ResponseStatus::Uploaded.as_str(),
-      Some(request_id),
-    );
     let cp_id = self.config.cp_id.as_deref().unwrap_or("unknown");
     let filename = if normalize_identifier(log_type) == "securitylog" {
       format!("security-{cp_id}.log")
@@ -828,112 +822,96 @@ impl Engine {
       .and_then(Value::as_str)
       .ok_or_else(|| anyhow!("firmware.signature is required."))?;
 
-    if !self.supports_file_transfer_location(location) {
-      return Ok(ResponseStatus::Rejected);
-    }
-    if is_simulated_invalid(signing_certificate) {
-      self.record_security_event(
-        SecurityEventType::InvalidFirmwareSigningCertificate,
-        Some("SignedUpdateFirmware signing certificate rejected".to_string()),
-      );
-      return Ok(ResponseStatus::InvalidCertificate);
-    }
-
-    self.log(
-      LogLevel::Info,
-      format!(
-        "Received SignedUpdateFirmware request from {}",
-        redact_url_secrets(location)
-      ),
-    );
-    if is_simulated_invalid(signature) {
-      self.enqueue_signed_firmware_status_notification(
-        ResponseStatus::InvalidSignature.as_str(),
-        Some(request_id),
-      );
-      self.record_security_event(
-        SecurityEventType::InvalidFirmwareSignature,
-        Some("SignedUpdateFirmware signature rejected".to_string()),
-      );
-      return Ok(ResponseStatus::Accepted);
-    }
-
-    for status in [
-      ResponseStatus::Downloading,
-      ResponseStatus::Downloaded,
-      ResponseStatus::SignatureVerified,
-      ResponseStatus::Installing,
-      ResponseStatus::Installed,
-    ] {
-      self.enqueue_signed_firmware_status_notification(
-        status.as_str(),
-        Some(request_id),
-      );
-    }
-    self.record_security_event(SecurityEventType::FirmwareUpdated, None);
-    Ok(ResponseStatus::Accepted)
+    Ok(self.simulate_firmware_update(
+      request_id,
+      location,
+      Some(signing_certificate),
+      Some(signature),
+    ))
   }
 
-  /// Simulates OCPP 2.x firmware progress with optional signature checks.
-  pub(in crate::simulator) fn secure_update_firmware_v2_x(
+  /// Accepts a simulated update only if its entire progress sequence fits.
+  pub(in crate::simulator) fn simulate_firmware_update(
     &mut self,
     request_id: i64,
-    firmware: &Value,
-  ) -> Result<ResponseStatus> {
-    let location = firmware
-      .get("location")
-      .and_then(Value::as_str)
-      .ok_or_else(|| anyhow!("firmware.location is required."))?;
+    location: &str,
+    signing_certificate: Option<&str>,
+    signature: Option<&str>,
+  ) -> ResponseStatus {
     if !self.supports_file_transfer_location(location) {
-      return Ok(ResponseStatus::Rejected);
+      return ResponseStatus::Rejected;
     }
-
-    let signing_certificate =
-      firmware.get("signingCertificate").and_then(Value::as_str);
-    let signature = firmware.get("signature").and_then(Value::as_str);
+    let action = if self.config.protocol == OcppVersion::V1_6 {
+      "SignedUpdateFirmware"
+    } else {
+      "UpdateFirmware"
+    };
     if signing_certificate.is_some_and(is_simulated_invalid) {
       self.record_security_event(
         SecurityEventType::InvalidFirmwareSigningCertificate,
-        Some("UpdateFirmware signing certificate rejected".to_string()),
+        Some(format!("{action} signing certificate rejected")),
       );
-      return Ok(ResponseStatus::InvalidCertificate);
+      return ResponseStatus::InvalidCertificate;
     }
-    if signature.is_some_and(is_simulated_invalid) {
-      self.record_security_event(
-        SecurityEventType::InvalidFirmwareSignature,
-        Some("UpdateFirmware signature rejected".to_string()),
-      );
-      self.enqueue_firmware_status_notification(
-        ResponseStatus::InvalidSignature.as_str(),
-        Some(request_id),
-      );
-      return Ok(ResponseStatus::Accepted);
+    self.log(
+      LogLevel::Info,
+      format!(
+        "Received {action} request from {}",
+        redact_url_secrets(location)
+      ),
+    );
+
+    let invalid = signature.is_some_and(is_simulated_invalid);
+    let statuses: &[ResponseStatus] = if invalid {
+      &[ResponseStatus::InvalidSignature]
+    } else if signing_certificate.is_some() || signature.is_some() {
+      &[
+        ResponseStatus::Downloading,
+        ResponseStatus::Downloaded,
+        ResponseStatus::SignatureVerified,
+        ResponseStatus::Installing,
+        ResponseStatus::Installed,
+      ]
+    } else {
+      &[
+        ResponseStatus::Downloading,
+        ResponseStatus::Downloaded,
+        ResponseStatus::Installing,
+        ResponseStatus::Installed,
+      ]
+    };
+    let accepted = self.has_outbound_queue_capacity(statuses.len());
+    if accepted {
+      for status in statuses {
+        if self.config.protocol == OcppVersion::V1_6 {
+          self.enqueue_signed_firmware_status_notification(
+            status.as_str(),
+            Some(request_id),
+          );
+        } else {
+          self.enqueue_firmware_status_notification(
+            status.as_str(),
+            Some(request_id),
+          );
+        }
+      }
     }
 
-    self.enqueue_firmware_status_notification(
-      ResponseStatus::Downloading.as_str(),
-      Some(request_id),
-    );
-    self.enqueue_firmware_status_notification(
-      ResponseStatus::Downloaded.as_str(),
-      Some(request_id),
-    );
-    if signing_certificate.is_some() || signature.is_some() {
-      self.enqueue_firmware_status_notification(
-        ResponseStatus::SignatureVerified.as_str(),
-        Some(request_id),
+    // Incident replay must not consume a slot needed for progress. Retain
+    // invalid signatures even when the progress report could not fit.
+    if invalid {
+      self.record_security_event(
+        SecurityEventType::InvalidFirmwareSignature,
+        Some(format!("{action} signature rejected")),
       );
+    } else if accepted {
+      self.record_security_event(SecurityEventType::FirmwareUpdated, None);
     }
-    self.enqueue_firmware_status_notification(
-      ResponseStatus::Installing.as_str(),
-      Some(request_id),
-    );
-    self.enqueue_firmware_status_notification(
-      ResponseStatus::Installed.as_str(),
-      Some(request_id),
-    );
-    self.record_security_event(SecurityEventType::FirmwareUpdated, None);
-    Ok(ResponseStatus::Accepted)
+    if accepted {
+      ResponseStatus::Accepted
+    } else {
+      ResponseStatus::Rejected
+    }
   }
 
   /// Encodes the status returned for a signed firmware update.

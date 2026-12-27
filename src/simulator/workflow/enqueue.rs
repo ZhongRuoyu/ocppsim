@@ -15,7 +15,7 @@ use super::super::payloads::{
 use super::super::{
   BootReason, ConnectorState, ConnectorStatus, Engine, IdTokenType, LogLevel,
   OcppVersion, OutgoingAction, PendingContext, QueuedCall, ReadingContext,
-  Result, StatusNotificationErrorCode, TransactionEventRequest,
+  ResponseStatus, Result, StatusNotificationErrorCode, TransactionEventRequest,
   TransactionState, TransactionTriggerReason, TxEventType, Value, anyhow,
   now_timestamp, validate_boot_notification_fields,
   validate_data_transfer_fields, validate_outbound_id_token,
@@ -252,6 +252,26 @@ impl Engine {
       PendingContext::DataTransfer,
     );
     Ok(())
+  }
+
+  /// Queues both progress reports for a log or diagnostics upload.
+  /// Only OCPP 1.6 diagnostics omit the request ID.
+  pub(in crate::simulator) fn enqueue_upload_progress(
+    &mut self,
+    request_id: Option<i64>,
+  ) -> bool {
+    let statuses = [ResponseStatus::Uploading, ResponseStatus::Uploaded];
+    if !self.has_outbound_queue_capacity(statuses.len()) {
+      return false;
+    }
+    for status in statuses {
+      if request_id.is_some() {
+        self.enqueue_log_status_notification(status.as_str(), request_id);
+      } else {
+        self.enqueue_diagnostics_status_notification(status.as_str());
+      }
+    }
+    true
   }
 
   /// Enqueues an OCPP 1.6 `DiagnosticsStatusNotification` request.

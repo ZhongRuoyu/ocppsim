@@ -622,8 +622,15 @@ OCPP 2.x `UnlockConnector` requests for other `connectorId` values return
 
 `Reset`, diagnostics, firmware, and log retrieval requests are simulated
 success flows.
-They acknowledge the request and enqueue the expected status notifications, but
-they do not reboot the process, upload files, or download firmware.
+They do not reboot the process, upload files, or download firmware.
+If the outbound queue cannot hold the complete progress sequence, the
+simulator rejects log and firmware requests and returns no filename for
+OCPP 1.6 diagnostics.
+Uploads need two slots.
+A successful firmware update needs four slots, or five with signature
+verification.
+An invalid signature needs one status report.
+Security events are retained separately for delivery when space opens.
 
 ## Strict Inbound Validation
 

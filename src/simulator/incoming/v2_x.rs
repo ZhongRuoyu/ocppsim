@@ -63,20 +63,14 @@ impl Engine {
         redact_url_secrets(location)
       ),
     );
-    if !self.supports_file_transfer_location(location) {
+    if !self.supports_file_transfer_location(location)
+      || !self.enqueue_upload_progress(Some(request_id))
+    {
       return Ok(to_value(&GetLog_V2_X_Response {
         status: ResponseStatus::Rejected.as_str(),
         filename: None,
       }));
     }
-    self.enqueue_log_status_notification(
-      ResponseStatus::Uploading.as_str(),
-      Some(request_id),
-    );
-    self.enqueue_log_status_notification(
-      ResponseStatus::Uploaded.as_str(),
-      Some(request_id),
-    );
     let cp_id = self.config.cp_id.as_deref().unwrap_or("unknown");
     let filename = format!("log-{cp_id}.txt");
     Ok(to_value(&GetLog_V2_X_Response {
@@ -170,23 +164,17 @@ impl Engine {
     payload: &Value,
   ) -> Result<ResponseStatus> {
     let request = UpdateFirmwareRequest_V2_X::parse(payload)?;
-    let location = payload
-      .get("firmware")
-      .and_then(Value::as_object)
-      .and_then(|item| item.get("location"))
+    let firmware = &payload["firmware"];
+    let location = firmware
+      .get("location")
       .and_then(Value::as_str)
       .ok_or_else(|| anyhow!("firmware.location is required."))?;
-    let firmware = payload
-      .get("firmware")
-      .ok_or_else(|| anyhow!("firmware is required."))?;
-    self.log(
-      LogLevel::Info,
-      format!(
-        "Received UpdateFirmware request from {}",
-        redact_url_secrets(location)
-      ),
-    );
-    self.secure_update_firmware_v2_x(request.request_id, firmware)
+    Ok(self.simulate_firmware_update(
+      request.request_id,
+      location,
+      firmware.get("signingCertificate").and_then(Value::as_str),
+      firmware.get("signature").and_then(Value::as_str),
+    ))
   }
 
   /// Handles `ReserveNow.req` by translating to shared reservation logic.
