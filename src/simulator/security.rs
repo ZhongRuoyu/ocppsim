@@ -49,6 +49,15 @@ const SIMULATED_CSR: &str = concat!(
 /// Maximum certificate size in bytes accepted by `InstallCertificate`.
 const MAX_INSTALL_CERTIFICATE_LENGTH: usize = 5_500;
 
+/// Extracts a direct TLS error or one wrapped by the async I/O transport.
+pub(super) fn rustls_error(error: &WsError) -> Option<&rustls::Error> {
+  match error {
+    WsError::Tls(TlsError::Rustls(cause)) => Some(cause),
+    WsError::Io(io) => io.get_ref()?.downcast_ref::<rustls::Error>(),
+    _ => None,
+  }
+}
+
 /// Validates an embedded instance's target without opening files or sockets.
 pub(in crate::simulator) fn validate_configured_connection(
   config: &SimulatorConfig,
@@ -348,30 +357,13 @@ impl Engine {
     &mut self,
     error: &WsError,
   ) {
-    let Some(event_type) = self.secure_connection_failure_event_type(error)
-    else {
-      return;
-    };
-    self.record_security_event(
-      event_type,
-      Some(format!("Secure connection setup failed: {error}")),
-    );
-  }
-
-  /// Classifies reportable WebSocket setup errors for security profiles 2 and
-  /// 3.
-  fn secure_connection_failure_event_type(
-    &self,
-    error: &WsError,
-  ) -> Option<SecurityEventType> {
-    if !matches!(self.security.security_profile, Some(2 | 3)) {
-      return None;
-    }
-    match error {
-      WsError::Tls(TlsError::Rustls(error)) => {
-        self.rustls_security_event_type(error)
-      }
-      _ => None,
+    if matches!(self.security.security_profile, Some(2 | 3))
+      && let Some(cause) = rustls_error(error)
+      && let Some(event_type) = self.rustls_security_event_type(cause)
+    {
+      // Peer-supplied certificate names can exceed the techInfo limit
+      // and would be disclosed to the next CSMS on replay.
+      self.record_security_event(event_type, None);
     }
   }
 
@@ -571,6 +563,22 @@ impl Engine {
       })
     else {
       return;
+    };
+    // A protocol switch can change the wire name of a retained incident.
+    let event_type = match event_type {
+      SecurityEventType::InvalidCentralSystemCertificate
+      | SecurityEventType::InvalidCsmsCertificate => {
+        self.invalid_csms_certificate_event_type()
+      }
+      SecurityEventType::InvalidChargePointCertificate
+      | SecurityEventType::InvalidChargingStationCertificate => {
+        if self.config.protocol == OcppVersion::V1_6 {
+          SecurityEventType::InvalidChargePointCertificate
+        } else {
+          SecurityEventType::InvalidChargingStationCertificate
+        }
+      }
+      other => other,
     };
     let payload = to_value(&SecurityEventNotificationRequest {
       event_type,

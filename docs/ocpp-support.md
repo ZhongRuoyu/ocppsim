@@ -94,6 +94,11 @@ Security events are recorded in local simulator state and queued for OCPP
 CALLRESULT.
 Events recorded while disconnected, or queued immediately before a security
 reconnect, are replayed after the next successful connection.
+For security profiles 2 and 3, recognized TLS handshake failures are recorded
+without peer-supplied error text.
+Both CSMS and station certificate failures use the event name for the
+protocol in use at delivery.
+Replay preserves the original event type and timestamp in the local log.
 Events blocked by queue capacity resume when a slot opens, even if a remote
 authorization releases its slot without starting a transaction.
 A failed notification waits for another kind of outgoing request or a

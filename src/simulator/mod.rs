@@ -498,7 +498,7 @@ fn connection_failure(error: &anyhow::Error) -> OperationError {
     );
   };
   match cause {
-    WsError::Io(io) => {
+    WsError::Io(io) if security::rustls_error(cause).is_none() => {
       let kind = if io.kind() == std::io::ErrorKind::TimedOut {
         ErrorKind::Timeout
       } else {
@@ -509,7 +509,7 @@ fn connection_failure(error: &anyhow::Error) -> OperationError {
         format!("Could not reach the CSMS ({}).", io.kind()),
       )
     }
-    WsError::Tls(_) => OperationError::new(
+    WsError::Tls(_) | WsError::Io(_) => OperationError::new(
       ErrorKind::Unavailable,
       "TLS handshake with the CSMS failed.",
     ),

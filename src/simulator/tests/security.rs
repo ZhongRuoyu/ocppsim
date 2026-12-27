@@ -1252,6 +1252,55 @@ fn secure_connection_certificate_failure_records_version_specific_event() {
 }
 
 #[test]
+fn wrapped_tls_errors_replay_without_certificate_details() {
+  use tokio_tungstenite::tungstenite::Error as WsError;
+
+  // Tokio wraps rustls handshake failures in I/O errors. A name mismatch
+  // can include the peer's entire list of subject alternative names.
+  let error = WsError::Io(std::io::Error::new(
+    std::io::ErrorKind::InvalidData,
+    rustls::Error::InvalidCertificate(
+      rustls::CertificateError::NotValidForNameContext {
+        expected: "csms.example".try_into().unwrap(),
+        presented: (0..20).map(|i| format!("peer-{i}.example")).collect(),
+      },
+    ),
+  ));
+  assert!(error.to_string().len() > 255);
+  for protocol in v2_x_protocols() {
+    for (from, to, name) in [
+      (
+        protocol,
+        OcppVersion::V1_6,
+        "InvalidCentralSystemCertificate",
+      ),
+      (OcppVersion::V1_6, protocol, "InvalidCsmsCertificate"),
+    ] {
+      for profile in [2, 3] {
+        let mut station = simulator_for_tests_with_protocol(from);
+        station.security.security_profile = Some(profile);
+        station.record_secure_connection_failure(&error);
+        assert_eq!(station.security.events.len(), 1);
+        let event = &station.security.events[0];
+        assert!(event.tech_info.is_none());
+        let recorded_type = event.event_type;
+
+        station.apply_connection_config(connection_config_for_protocol(to));
+        station.connected = true;
+        station.boot_registration_status = BootRegistrationStatus::Accepted;
+        station.enqueue_pending_security_event_notifications();
+        let report = queued_payload(&station, "SecurityEventNotification");
+        assert_eq!(report["type"], name);
+        assert!(report.get("techInfo").is_none());
+        assert_eq!(station.security.events[0].event_type, recorded_type);
+      }
+    }
+  }
+  let failure = crate::simulator::connection_failure(&error.into());
+  assert_eq!(failure.message(), "TLS handshake with the CSMS failed.");
+}
+
+#[test]
 fn rejected_signed_certificates_keep_version_specific_event_names() {
   for (protocol, event_type, wire_type) in [
     (
@@ -1287,6 +1336,26 @@ fn rejected_signed_certificates_keep_version_specific_event_names() {
       queued_payload(&simulator, "SecurityEventNotification")["type"],
       wire_type
     );
+
+    // Lose the acknowledgement, then replay the original incident under
+    // each dialect without changing the recorded type or timestamp.
+    let timestamp = simulator.security.events[0].timestamp.clone();
+    for to in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+      simulator.handle_disconnect("unacknowledged incident");
+      simulator.apply_connection_config(connection_config_for_protocol(to));
+      simulator.connected = true;
+      simulator.boot_registration_status = BootRegistrationStatus::Accepted;
+      simulator.enqueue_pending_security_event_notifications();
+      let report = queued_payload(&simulator, "SecurityEventNotification");
+      let expected = if to == OcppVersion::V1_6 {
+        "InvalidChargePointCertificate"
+      } else {
+        "InvalidChargingStationCertificate"
+      };
+      assert_eq!(report["type"], expected);
+      assert_eq!(report["timestamp"], timestamp);
+      assert_eq!(simulator.security.events[0].event_type, event_type);
+    }
   }
 }
 
