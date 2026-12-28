@@ -1205,6 +1205,40 @@ async fn reapplying_the_password_keeps_an_in_flight_stop_on_its_connection() {
     let pending = snapshot.pending.expect("the stop remains pending");
     assert_eq!(pending.message_id, request[1]);
 
+    // A CSMS retry must also leave the in-flight stop alone. Hexadecimal
+    // keys in 1.6 can encode the same password with different casing.
+    if protocol == OcppVersion::V1_6 {
+      peer
+        .send(json!([2, "retry", "ChangeConfiguration", {
+          "key": "AuthorizationKey", "value": password.to_ascii_uppercase()
+        }]))
+        .await;
+      assert_eq!(peer.response("retry").await["status"], "Accepted");
+    } else {
+      peer
+        .send(json!([2, "retry", "SetVariables", {
+          "setVariableData": [{
+            "component": {"name": "SecurityCtrlr"},
+            "variable": {"name": "BasicAuthPassword"},
+            "attributeValue": password
+          }]
+        }]))
+        .await;
+      let result = peer.response("retry").await;
+      assert_eq!(
+        result["setVariableResult"][0]["attributeStatus"],
+        "Accepted"
+      );
+    }
+    let snapshot = peer.handle.observations().snapshot();
+    assert_eq!(
+      snapshot.configuration[&key].origin,
+      ConfigurationOrigin::Csms
+    );
+    assert!(snapshot.configuration[&key].value.is_none());
+    assert!(!snapshot.pending_reconnect);
+    assert_eq!(snapshot.pending.unwrap().message_id, request[1]);
+
     peer.reply(&request, json!({})).await;
     wait_operation(&mut stop).await.unwrap();
     assert!(
