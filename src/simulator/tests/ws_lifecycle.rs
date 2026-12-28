@@ -2148,7 +2148,7 @@ async fn variable_scope_is_checked_for_each_read_and_write() {
       let mut station = simulator_for_tests_with_protocol(protocol);
       station.config.strict = strict;
       station.connected = true;
-      let mut entries = vec![set_variable_data("HeartbeatInterval", "17"); 6];
+      let mut entries = vec![set_variable_data("HeartbeatInterval", "17"); 8];
       entries[0]["component"]["evse"] = json!({"id":9});
       entries[0]["component"]["evse"]["customData"] =
         json!({"vendorId":"test", "extension":true});
@@ -2158,9 +2158,12 @@ async fn variable_scope_is_checked_for_each_read_and_write() {
       entries[4] = set_variable_data("BasicAuthPassword", "0123456789abcdef");
       entries[4]["component"] =
         json!({"name":"SecurityCtrlr", "evse":{"id":0}});
-      entries[5] = set_variable_data("MeterValueSampleInterval", "37");
+      entries[5] = set_variable_data("meterValueSampleInterval", "37");
+      entries[5]["component"]["name"] = json!("securityCTRL");
       entries[5]["component"]["instance"] = json!("");
       entries[5]["variable"]["instance"] = json!("");
+      entries[6]["component"]["name"] = json!("Charging-Station");
+      entries[7]["variable"]["name"] = json!("Heartbeat-Interval");
       let previous =
         station.configuration[&ConfigurationKey::HeartbeatInterval].clone();
 
@@ -2193,7 +2196,7 @@ async fn variable_scope_is_checked_for_each_read_and_write() {
         assert_eq!(results.len(), entries.len());
         for (i, entry) in entries.iter_mut().enumerate() {
           let expected = match i {
-            3 => "UnknownVariable",
+            3 | 7 => "UnknownVariable",
             5 => "Accepted",
             _ => "UnknownComponent",
           };

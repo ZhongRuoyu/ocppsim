@@ -352,6 +352,7 @@ password changes use the backwards-compatible `SecurityCtrlr` mapping.
 Supported variable attribute types are `Actual` and `Target`.
 `MinSet` and `MaxSet` return `NotSupportedAttributeType`.
 These components and variables exist only at station scope.
+Their names are case-insensitive and punctuation is significant.
 Unknown components, EVSE selectors and named component instances return
 `UnknownComponent`.
 Unknown variables and named variable instances return `UnknownVariable`.

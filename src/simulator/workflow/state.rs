@@ -334,15 +334,6 @@ impl Engine {
     }
   }
 
-  /// Finds the canonical configuration key for a variable name.
-  pub(in crate::simulator) fn configuration_key(
-    &self,
-    variable: &str,
-  ) -> Option<ConfigurationKey> {
-    let key = ConfigurationKey::parse(variable)?;
-    self.configuration.contains_key(&key).then_some(key)
-  }
-
   /// Returns true when any active reservation targets this connector.
   pub(in crate::simulator) fn connector_has_reservation(
     &self,

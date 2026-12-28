@@ -9,8 +9,8 @@ use super::super::payloads::{
 use super::super::support::payload_integer;
 use super::super::{
   ChargingRateUnit, ConfigurationKey, ConfigurationOrigin, Engine, LogLevel,
-  ResponseStatus, Result, Value, VariableAttributeType, anyhow,
-  normalize_identifier, now_timestamp, required_u64_field,
+  ResponseStatus, Result, Value, VariableAttributeType, anyhow, now_timestamp,
+  required_u64_field,
 };
 use super::request::{
   AvailabilityRequest, CancelReservationRequest,
@@ -327,7 +327,9 @@ impl Engine {
       }
     }
 
-    let key = variable.and_then(|name| self.configuration_key(name));
+    let key = variable
+      .and_then(ConfigurationKey::parse_variable_name)
+      .filter(|key| self.configuration.contains_key(key));
     let status = if evse.is_some()
       || !component.is_some_and(is_supported_variable_component)
     {
@@ -393,8 +395,7 @@ fn default_instance_name<'a>(
 
 /// Recognizes station and security controller component aliases.
 fn is_supported_variable_component(component: &str) -> bool {
-  matches!(
-    normalize_identifier(component).as_str(),
-    "chargingstation" | "securityctrl" | "securityctrlr"
-  )
+  ["ChargingStation", "SecurityCtrl", "SecurityCtrlr"]
+    .iter()
+    .any(|name| component.eq_ignore_ascii_case(name))
 }

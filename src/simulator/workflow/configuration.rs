@@ -76,13 +76,15 @@ impl Engine {
     &self,
     name: &str,
   ) -> Result<ConfigurationKey> {
-    self.configuration_key(name).ok_or_else(|| {
-      crate::OperationError::new(
-        crate::ErrorKind::Unsupported,
-        format!("Unsupported configuration item: {name}."),
-      )
-      .into()
-    })
+    ConfigurationKey::parse(name)
+      .filter(|key| self.configuration.contains_key(key))
+      .ok_or_else(|| {
+        crate::OperationError::new(
+          crate::ErrorKind::Unsupported,
+          format!("Unsupported configuration item: {name}."),
+        )
+        .into()
+      })
   }
 
   /// Logs the value, access mode, and origin while masking sensitive keys.

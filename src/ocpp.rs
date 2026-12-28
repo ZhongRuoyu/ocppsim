@@ -835,7 +835,17 @@ impl ConfigurationKey {
   /// Check [`crate::Snapshot::configuration`] for support on an instance.
   #[must_use]
   pub fn parse(value: &str) -> Option<Self> {
-    match normalize_wire_identifier(value).as_str() {
+    Self::from_lowercase_name(&normalize_wire_identifier(value))
+  }
+
+  /// Matches an OCPP device-model variable name, preserving punctuation.
+  pub(crate) fn parse_variable_name(value: &str) -> Option<Self> {
+    Self::from_lowercase_name(&value.to_ascii_lowercase())
+  }
+
+  /// Resolves a lowercase configuration name or an explicit alias.
+  fn from_lowercase_name(name: &str) -> Option<Self> {
+    match name {
       "allowofflinetxforunknownid" => Some(Self::AllowOfflineTxForUnknownId),
       "additionalrootcertificatecheck" => {
         Some(Self::AdditionalRootCertificateCheck)
