@@ -14,6 +14,8 @@ const OCPP_V2_0_1_BASIC_AUTH_PASSWORD_MAX_LENGTH: usize = 40;
 const OCPP_V2_1_BASIC_AUTH_PASSWORD_MAX_LENGTH: usize = 64;
 /// Character limit on the identifier shared by a call and its reply.
 const OCPP_MESSAGE_ID_MAX_CHARS: usize = 36;
+/// Character limit for OCPP 2.x CALLERROR and CALLRESULTERROR descriptions.
+const OCPP_V2_X_ERROR_DESCRIPTION_MAX_CHARS: usize = 255;
 /// Character limit for `chargePointVendor` in a 1.6 boot request.
 const OCPP_V1_6_BOOT_VENDOR_MAX_CHARS: usize = 20;
 /// Character limit for `chargePointModel` in a 1.6 boot request.
@@ -1871,6 +1873,8 @@ wire_enum! {
     /// A field occurs too often or too rarely.
     /// The simulator also uses this code for duplicate CALL identifiers.
     OccurrenceConstraintViolation => "OccurrenceConstraintViolation",
+    /// Original wire spelling retained by OCPP 1.6 and 2.0.1 peers.
+    LegacyOccurrenceConstraintViolation => "OccurenceConstraintViolation",
     /// A field has the wrong data type.
     TypeConstraintViolation => "TypeConstraintViolation",
     /// No more specific error code applies.
@@ -1883,6 +1887,23 @@ wire_enum! {
 }
 
 impl OcppErrorCode {
+  /// Checks the RPC error code against the negotiated OCPP dialect.
+  pub fn is_valid_for(protocol: OcppVersion, code: &str) -> bool {
+    match Self::parse(code) {
+      Some(Self::FormationViolation) => protocol == OcppVersion::V1_6,
+      Some(Self::LegacyOccurrenceConstraintViolation) => {
+        protocol != OcppVersion::V2_1
+      }
+      Some(
+        Self::FormatViolation
+        | Self::MessageTypeNotSupported
+        | Self::RpcFrameworkError,
+      ) => protocol != OcppVersion::V1_6,
+      Some(_) => true,
+      None => false,
+    }
+  }
+
   /// Selects `FormationViolation` for 1.6 and `FormatViolation` for 2.x.
   pub const fn format_violation_for(protocol: OcppVersion) -> Self {
     match protocol {
@@ -2830,7 +2851,8 @@ pub enum OcppFrame {
 /// Parses raw JSON text into a typed OCPP frame.
 ///
 /// Expected input is an OCPP-J array frame. The function validates shape and
-/// basic field types. A null CALLRESULT payload is retained for validation.
+/// basic field types. Null response payloads and error details are retained
+/// for validation.
 pub fn parse_frame(text: &str) -> Result<OcppFrame, String> {
   let value: Value =
     serde_json::from_str(text).map_err(|err| format!("Invalid JSON: {err}"))?;
@@ -2909,7 +2931,7 @@ pub fn parse_frame(text: &str) -> Result<OcppFrame, String> {
         .as_str()
         .ok_or_else(|| "ErrorDescription must be a string.".to_string())?
         .to_string();
-      let details = parse_payload_object(&array[4])?;
+      let details = parse_nullable_object(&array[4])?;
       if OcppMessageTypeId::from_i64(message_type)
         == Some(OcppMessageTypeId::CallError)
       {
@@ -2947,6 +2969,17 @@ pub fn build_call_result(message_id: &str, payload: &Value) -> String {
     .to_string()
 }
 
+/// Returns the description if it fits the negotiated OCPP dialect.
+/// Receivers reject oversized errors. Senders can use an empty description.
+pub fn checked_error_description(
+  protocol: OcppVersion,
+  description: &str,
+) -> Option<&str> {
+  (protocol == OcppVersion::V1_6
+    || has_char_length(description, 0, OCPP_V2_X_ERROR_DESCRIPTION_MAX_CHARS))
+  .then_some(description)
+}
+
 /// Builds a CALLERROR frame string (`[4, messageId, code, desc, details]`).
 pub fn build_call_error(
   message_id: &str,
@@ -2981,7 +3014,7 @@ pub fn build_call_result_error(
   .to_string()
 }
 
-/// Accepts a legacy null as an empty request payload or error details.
+/// Accepts a legacy null as an empty request payload.
 fn parse_payload_object(value: &Value) -> Result<Value, String> {
   if value.is_null() {
     return Ok(json!({}));
@@ -2989,7 +3022,7 @@ fn parse_payload_object(value: &Value) -> Result<Value, String> {
   parse_nullable_object(value)
 }
 
-/// Keeps a null response intact so its schema can reject it.
+/// Keeps a null value intact for response validation.
 fn parse_nullable_object(value: &Value) -> Result<Value, String> {
   match value {
     Value::Object(_) | Value::Null => Ok(value.clone()),
@@ -3401,6 +3434,31 @@ mod tests {
       StatusNotificationErrorCode::parse,
       StatusNotificationErrorCode::as_str,
     );
+  }
+
+  #[test]
+  /// Checks version-specific codes and the original spelling used by peers.
+  fn rpc_error_codes_follow_the_negotiated_dialect() {
+    use super::OcppErrorCode;
+    use OcppVersion::{V1_6, V2_0_1, V2_1};
+
+    for (code, valid) in [
+      ("GenericError", [true, true, true]),
+      ("FormationViolation", [true, false, false]),
+      ("FormatViolation", [false, true, true]),
+      ("MessageTypeNotSupported", [false, true, true]),
+      ("RpcFrameworkError", [false, true, true]),
+      ("OccurenceConstraintViolation", [true, true, false]),
+      ("OccurrenceConstraintViolation", [true, true, true]),
+      ("genericerror", [false, false, false]),
+      ("", [false, false, false]),
+    ] {
+      assert_eq!(
+        [V1_6, V2_0_1, V2_1].map(|p| OcppErrorCode::is_valid_for(p, code)),
+        valid,
+        "{code}"
+      );
+    }
   }
 
   #[test]

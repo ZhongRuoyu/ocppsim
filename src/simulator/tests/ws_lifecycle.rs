@@ -2117,6 +2117,27 @@ async fn unsupported_actions_return_protocol_call_errors() {
 }
 
 #[tokio::test]
+async fn long_unknown_actions_respect_the_error_description_limit() {
+  let action = "a".repeat(256);
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let (frame, _) =
+      capture_inbound_call_response(protocol, &action, json!({})).await;
+    let OcppFrame::CallError {
+      code, description, ..
+    } = frame
+    else {
+      panic!("expected CALLERROR frame");
+    };
+    assert_eq!(code, "NotImplemented");
+    if protocol == OcppVersion::V1_6 {
+      assert!(description.contains(&action));
+    } else {
+      assert!(description.chars().count() <= 255);
+    }
+  }
+}
+
+#[tokio::test]
 async fn v1_6_update_firmware_returns_not_supported_for_whitepaper() {
   let (frame, simulator) = capture_inbound_call_response(
     OcppVersion::V1_6,
@@ -2579,24 +2600,26 @@ async fn strict_mode_sends_call_result_error_for_invalid_v2_1_response() {
     panic!("expected CALL frame");
   };
 
+  // The schema error can include the full name of an unexpected property.
+  let payload = json!({ "status": "Accepted", ("x".repeat(256)): 0 });
   simulator
-    .handle_ws_text(
-      build_call_result(&message_id, &json!({ "status": "Accepted" })),
-      &mut write,
-    )
+    .handle_ws_text(build_call_result(&message_id, &payload), &mut write)
     .await
     .expect("handle invalid response");
 
   let OcppFrame::CallResultError {
     message_id: error_message_id,
     code,
-    ..
+    description,
+    details,
   } = read_ocpp_frame(&mut server_read).await
   else {
     panic!("expected CALLRESULTERROR frame");
   };
   assert_eq!(error_message_id, message_id);
   assert_eq!(code, "FormatViolation");
+  assert!(description.chars().count() <= 255);
+  assert_eq!(details, json!({}));
   assert!(simulator.pending.is_none());
   assert_eq!(
     simulator.boot_registration_status,

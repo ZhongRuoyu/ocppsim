@@ -40,7 +40,7 @@ fn failed_boot_requests_retry_after_backoff() {
         "call-error" => simulator
           .handle_call_error("initial-boot", "InternalError", "Try later")
           .expect("handle failed boot"),
-        "invalid-response" => simulator.reject_call_result("initial-boot"),
+        "invalid-response" => simulator.reject_response("initial-boot"),
         "unknown-status" => simulator
           .handle_call_result("initial-boot", &json!({"status": "Unknown"}))
           .expect("handle an unusable boot decision in permissive mode"),

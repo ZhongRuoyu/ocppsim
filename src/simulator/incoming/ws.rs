@@ -4,7 +4,7 @@ use std::collections::btree_map::Entry;
 
 use futures_util::SinkExt;
 
-use crate::ocpp::OcppMessageTypeId;
+use crate::ocpp::{OcppMessageTypeId, checked_error_description};
 use crate::simulator::events::{Direction, EventKind};
 use crate::simulator::observation::pending_request;
 
@@ -201,6 +201,12 @@ impl Engine {
     description: &str,
     details: &Value,
   ) -> Result<()> {
+    // A malformed error cannot establish that the peer rejected a stop.
+    if !self.valid_error_fields(code, description, details) {
+      self.log(LogLevel::Warn, format!("Invalid CALLERROR {message_id}"));
+      self.reject_response(message_id);
+      return Ok(());
+    }
     self.log(
       LogLevel::Rx,
       format!("CALLERROR {message_id} {code} {description}"),
@@ -212,6 +218,18 @@ impl Engine {
       );
     }
     self.handle_call_error(message_id, code, description)
+  }
+
+  /// Checks the error fields against the negotiated OCPP dialect.
+  fn valid_error_fields(
+    &self,
+    code: &str,
+    description: &str,
+    details: &Value,
+  ) -> bool {
+    details.is_object()
+      && OcppErrorCode::is_valid_for(self.config.protocol, code)
+      && checked_error_description(self.config.protocol, description).is_some()
   }
 
   /// Checks registration and tracks CALL IDs for the WebSocket session.
@@ -322,7 +340,6 @@ impl Engine {
       return Ok(());
     };
 
-    self.observe_invalid(message_id);
     self.log(
       LogLevel::Warn,
       format!("Response schema validation failed for {action}: {error}"),
@@ -334,7 +351,7 @@ impl Engine {
     }
     // The response has already arrived. Apply its failure even if writing
     // the correction times out or the connection closes.
-    self.reject_call_result(message_id);
+    self.reject_response(message_id);
     if send_correction {
       self
         .send_call_result_error(
@@ -357,6 +374,15 @@ impl Engine {
     description: &str,
     details: &Value,
   ) {
+    // This refers to a reply we sent, even if our pending call has the same ID.
+    if !self.valid_error_fields(code, description, details) {
+      self.observe_invalid(message_id);
+      self.log(
+        LogLevel::Warn,
+        format!("Invalid CALLRESULTERROR {message_id}"),
+      );
+      return;
+    }
     self.log(
       LogLevel::Warn,
       format!("Received CALLRESULTERROR {message_id} {code} {description}"),
@@ -416,8 +442,7 @@ impl Engine {
       Some(OcppMessageTypeId::CallResult | OcppMessageTypeId::CallError)
     ) && pending.message_id == id
     {
-      self.observe_invalid(id);
-      self.reject_call_result(id);
+      self.reject_response(id);
     }
   }
 

@@ -2847,10 +2847,55 @@ async fn ending_transactions_reject_later_events() {
   }
 }
 
+/// Counts validation failures for a particular message ID.
+fn validation_failures(history: &[Event], frame: &Value) -> usize {
+  history
+    .iter()
+    .filter(|event| {
+      matches!(
+        &event.kind, EventKind::ValidationFailed { message_id, .. }
+          if message_id == &frame[1]
+      )
+    })
+    .count()
+}
+
+#[tokio::test]
+async fn call_result_error_length_checks_leave_a_same_id_stop_pending() {
+  for (length, failures) in [(255, 0), (256, 1)] {
+    let protocol = OcppVersion::V2_1;
+    let mut peer = Csms::connect(protocol, 100).await;
+    let _ = peer.start_local_transaction(protocol).await;
+    let mut stop = peer.handle.stop_transaction(1, None).unwrap();
+    let request = peer.call("TransactionEvent").await;
+    let description = "\u{10437}".repeat(length);
+    peer
+      .send(json!([5, request[1], "GenericError", description, {}]))
+      .await;
+    peer.reply(&request, json!({})).await;
+    wait_operation(&mut stop).await.unwrap();
+
+    let history = peer.finish().await;
+    assert_eq!(validation_failures(&history, &request), failures);
+  }
+}
+
 #[tokio::test]
 async fn invalid_stop_replies_allow_only_a_stop_retry_for_the_transaction() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
-    for strict in [false, true] {
+    let long = "x".repeat(256);
+    let mut cases = vec![
+      (false, None),
+      (true, None),
+      (false, Some(("GenericError", "", Value::Null))),
+      (true, Some(("Unknown", "", json!({})))),
+    ];
+    if protocol != OcppVersion::V1_6 {
+      for strict in [false, true] {
+        cases.push((strict, Some(("GenericError", &long, json!({})))));
+      }
+    }
+    for (strict, call_error) in cases {
       let settings = SimulatorSettings::builder()
         .protocol(protocol)
         .strict(strict);
@@ -2863,7 +2908,11 @@ async fn invalid_stop_replies_allow_only_a_stop_retry_for_the_transaction() {
       };
       let mut stop = peer.handle.stop_transaction_online(1, None).unwrap();
       let request = peer.call(action).await;
-      if protocol == OcppVersion::V1_6 {
+      if let Some((code, description, details)) = &call_error {
+        peer
+          .send(json!([4, request[1], code, description, details]))
+          .await;
+      } else if protocol == OcppVersion::V1_6 {
         peer.reply(&request, Value::Null).await;
       } else {
         assert_eq!(request[3]["eventType"], "Ended");
@@ -2872,7 +2921,12 @@ async fn invalid_stop_replies_allow_only_a_stop_retry_for_the_transaction() {
       let error = wait_operation(&mut stop).await.unwrap_err();
       assert_eq!(error.kind(), ErrorKind::Protocol);
       assert_eq!(error.delivery(), Delivery::Responded);
-      if strict && protocol == OcppVersion::V2_1 {
+      assert_eq!(error.message_id(), request[1].as_str());
+      assert_eq!(
+        peer.handle.observations().snapshot().connectors[&1].status,
+        ocppsim::ConnectorStatus::Finishing
+      );
+      if strict && protocol == OcppVersion::V2_1 && call_error.is_none() {
         let correction = peer.frame().await;
         assert_eq!(correction[0], 5);
         assert_eq!(correction[1], request[1]);
@@ -2908,7 +2962,8 @@ async fn invalid_stop_replies_allow_only_a_stop_retry_for_the_transaction() {
           .transaction
           .is_none()
       );
-      peer.finish().await;
+      let history = peer.finish().await;
+      assert_eq!(validation_failures(&history, &request), 1);
     }
   }
 }

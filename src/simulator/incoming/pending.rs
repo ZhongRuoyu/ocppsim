@@ -76,12 +76,12 @@ impl Engine {
   }
 
   /// Applies failure handling for a matching response that failed validation.
-  pub(in crate::simulator) fn reject_call_result(&mut self, message_id: &str) {
+  pub(in crate::simulator) fn reject_response(&mut self, message_id: &str) {
     let Some(pending) = &self.pending else {
       self.log(
         LogLevel::Warn,
         format!(
-          "Unexpected invalid CALLRESULT {message_id} (no pending request)."
+          "Unexpected invalid response {message_id} (no pending request)."
         ),
       );
       return;
@@ -90,13 +90,14 @@ impl Engine {
       self.log(
         LogLevel::Warn,
         format!(
-          "Invalid CALLRESULT {} does not match pending {}.",
+          "Invalid response {} does not match pending {}.",
           message_id, pending.message_id
         ),
       );
       return;
     }
 
+    self.observe_invalid(message_id);
     let pending = self.pending.take().expect("pending exists");
     // A malformed reply proves the peer responded, but it may already have
     // applied a stop. Retire rollback before handling the protocol error.

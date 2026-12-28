@@ -6,7 +6,7 @@ use super::super::{
   SinkExt, Value, WorkState, WsError, WsMessageSink, build_call_error,
   build_call_result, build_call_result_error, json, sanitized_trace_frame_text,
 };
-use crate::ocpp::validate_heartbeat_interval;
+use crate::ocpp::{checked_error_description, validate_heartbeat_interval};
 
 impl Engine {
   /// Starts or restarts periodic heartbeat scheduling.
@@ -86,6 +86,9 @@ impl Engine {
     description: &str,
     details: Value,
   ) -> Result<()> {
+    let description =
+      checked_error_description(self.config.protocol, description)
+        .unwrap_or_default();
     let text = build_call_error(message_id, code, description, &details);
     self
       .send_text(
@@ -106,6 +109,9 @@ impl Engine {
     description: &str,
     details: Value,
   ) -> Result<()> {
+    let description =
+      checked_error_description(self.config.protocol, description)
+        .unwrap_or_default();
     let text = build_call_result_error(message_id, code, description, &details);
     self
       .send_text(

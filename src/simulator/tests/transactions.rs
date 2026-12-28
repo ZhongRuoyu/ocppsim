@@ -110,7 +110,7 @@ fn start_rollback_preserves_explicit_connector_status() {
     });
     station.set_connector_status(1, "Faulted", true).unwrap();
     station.stop_transaction(1, None, false, true).unwrap();
-    station.reject_call_result("start");
+    station.reject_response("start");
     assert!(station.connectors[&1].transaction.is_none());
     assert_status_preserved(&station, ConnectorStatus::Faulted);
     assert!(station.validate_start_connector(1).is_err());
@@ -125,7 +125,7 @@ fn stop_rollback_preserves_explicit_connector_status() {
       if prior_status.is_none() {
         station.set_connector_status(1, "Faulted", true).unwrap();
       }
-      station.reject_call_result("stop");
+      station.reject_response("stop");
 
       assert!(station.connectors[&1].transaction.is_some());
       assert_status_preserved(&station, ConnectorStatus::Faulted);
@@ -229,7 +229,7 @@ fn denial_supersedes_charging_overrides_even_with_a_queued_stop() {
           "error" => station
             .handle_call_error("stop", "GenericError", "")
             .unwrap(),
-          "invalid" => station.reject_call_result("stop"),
+          "invalid" => station.reject_response("stop"),
           _ => {
             station.config.request_timeout = Duration::ZERO;
             station.check_pending_timeout();
@@ -278,7 +278,7 @@ fn explicit_finishing_supersedes_stop_rollback() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     let mut station = pending_stop(protocol, None);
     station.set_connector_status(1, "Finishing", false).unwrap();
-    station.reject_call_result("stop");
+    station.reject_response("stop");
     assert_eq!(station.connectors[&1].status, ConnectorStatus::Finishing);
   }
 }
@@ -478,14 +478,43 @@ fn v1_6_samples_wait_for_the_last_stop_to_fail_before_reusing_the_id() {
   }
 }
 
-#[test]
-fn a_definitive_first_stop_error_still_restores_the_previous_status() {
-  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+#[tokio::test]
+async fn a_definitive_first_stop_error_still_restores_the_previous_status() {
+  use super::ws_lifecycle::in_memory_ws_pair;
+
+  // Only 2.x limits the description to 255 characters, regardless of bytes.
+  for (protocol, code, length) in [
+    (OcppVersion::V1_6, "FormationViolation", 256),
+    (OcppVersion::V2_0_1, "FormatViolation", 255),
+    (OcppVersion::V2_1, "RpcFrameworkError", 255),
+  ] {
+    let (mut write, _read, _server_write, _server_read) =
+      in_memory_ws_pair().await;
     let mut station =
       pending_stop(protocol, Some(ConnectorStatus::SuspendedEv));
+    // A malformed error for a different call cannot make this stop uncertain.
+    let other = json!([4, "other", "Unknown", "", null]);
     station
-      .handle_call_error("stop", "GenericError", "")
+      .handle_ws_text(other.to_string(), &mut write)
+      .await
       .unwrap();
+    if protocol == OcppVersion::V2_1 {
+      let correction = json!([5, "stop", "Unknown", "", null]);
+      station
+        .handle_ws_text(correction.to_string(), &mut write)
+        .await
+        .unwrap();
+    }
+    assert!(station.pending.is_some());
+    let description = "\u{10437}".repeat(length);
+    let reply = json!([
+      4, "stop", code, description, {"reason": "invalid request"}
+    ]);
+    station
+      .handle_ws_text(reply.to_string(), &mut write)
+      .await
+      .unwrap();
+    assert!(station.pending.is_none());
     assert_eq!(station.connectors[&1].status, ConnectorStatus::SuspendedEv);
   }
 }
@@ -496,11 +525,24 @@ async fn invalid_stop_replies_are_uncertain_even_without_a_receipt() {
   use crate::simulator::types::StopState;
 
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
-    for frame in [
+    let wrong_code = if protocol == OcppVersion::V1_6 {
+      "FormatViolation"
+    } else {
+      "FormationViolation"
+    };
+    let mut frames = vec![
       json!([3, "stop", {"extension": true}]),
       json!([3, "stop"]),
       json!([4, "stop", "GenericError"]),
-    ] {
+      json!([4, "stop", "GenericError", "", null]),
+      json!([4, "stop", "genericerror", "", {}]),
+      json!([4, "stop", wrong_code, "", {}]),
+    ];
+    if protocol != OcppVersion::V1_6 {
+      let description = "\u{10437}".repeat(256);
+      frames.push(json!([4, "stop", "GenericError", description, {}]));
+    }
+    for frame in frames {
       let (mut write, _read, _server_write, _server_read) =
         in_memory_ws_pair().await;
       let mut station = pending_stop(protocol, None);
@@ -544,7 +586,7 @@ fn failed_retries_cannot_undo_a_stop_with_an_unknown_outcome() {
           "error" => station
             .handle_call_error("retry", "GenericError", "")
             .unwrap(),
-          "invalid" => station.reject_call_result("retry"),
+          "invalid" => station.reject_response("retry"),
           _ => {
             station.config.request_timeout = Duration::ZERO;
             station.check_pending_timeout();
@@ -1207,7 +1249,7 @@ fn v1_6_start_failure_discards_dependent_stops() {
       "error" => simulator
         .handle_call_error("start", "InternalError", "temporary failure")
         .expect("handle start error"),
-      "invalid" => simulator.reject_call_result("start"),
+      "invalid" => simulator.reject_response("start"),
       "missing-id" => simulator
         .handle_call_result(
           "start",
@@ -1383,7 +1425,7 @@ fn v2_x_deauthorization_survives_end_failures() {
           "error" => simulator
             .handle_call_error("end", "InternalError", "retry")
             .expect("handle end error"),
-          "invalid" => simulator.reject_call_result("end"),
+          "invalid" => simulator.reject_response("end"),
           _ => unreachable!(),
         }
         assert!(simulator.pending.is_none());
