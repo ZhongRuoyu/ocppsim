@@ -332,7 +332,7 @@ impl Engine {
     // A status override can release the stop's Finishing transition before
     // the denial arrives. In that case no rollback will suspend charging.
     if !state.status.out_of_service()
-      && !matches!(tx.stop, StopState::Reversible(_))
+      && !matches!(tx.stop, StopState::Pending(Some(_)))
     {
       state.status = ConnectorStatus::SuspendedEvse;
     }

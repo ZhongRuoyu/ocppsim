@@ -2665,7 +2665,7 @@ async fn denied_start_preserves_earlier_reports_and_corrects_the_phase() {
 }
 
 #[tokio::test]
-async fn v1_6_samples_keep_the_start_id_even_across_a_queued_stop() {
+async fn v1_6_only_samples_before_a_queued_stop_receive_the_start_id() {
   let mut peer = Csms::connect(OcppVersion::V1_6, 100).await;
   let mut start = peer.handle.start_transaction(1, "driver").unwrap();
   let request = peer.call("StartTransaction").await;
@@ -2675,22 +2675,55 @@ async fn v1_6_samples_keep_the_start_id_even_across_a_queued_stop() {
   let last = peer.handle.send_meter_with_update(1, sample(20)).unwrap();
   peer.wait_queued(last.id()).await;
   peer
-    .reply(
-      &request,
-      json!({
-        "transactionId": 42, "idTagInfo": {"status": "Accepted"}
-      }),
-    )
+    .reply(&request, accepted_start_response(OcppVersion::V1_6))
     .await;
   start.wait_for(DEADLINE).await.unwrap().unwrap();
   let (_, first) = peer.exchange(first, "MeterValues", json!({})).await;
   let (_, stop) = peer.exchange(stop, "StopTransaction", json!({})).await;
   let (_, last) = peer.exchange(last, "MeterValues", json!({})).await;
+  assert_eq!(first[3]["transactionId"], 42);
   assert_eq!(stop[3]["transactionId"], 42);
+  assert_eq!(stop[3]["meterStop"], 10);
+  assert!(last[3].get("transactionId").is_none());
   for (frame, value) in [(first, "10"), (last, "20")] {
-    assert_eq!(frame[3]["transactionId"], 42);
     assert_eq!(frame[3]["meterValue"][0]["sampledValue"][0]["value"], value);
   }
+  peer.finish().await;
+}
+
+#[tokio::test]
+async fn v1_6_samples_during_an_outstanding_stop_omit_the_known_id() {
+  let mut peer = Csms::connect(OcppVersion::V1_6, 100).await;
+  let _ = peer.start_local_transaction(OcppVersion::V1_6).await;
+  let mut stop = peer.handle.stop_transaction(1, None).unwrap();
+  let request = peer.call("StopTransaction").await;
+  assert_eq!(request[3]["transactionId"], 42);
+  let energy = Measurand::EnergyActiveImportRegister;
+  let sample = peer.handle.send_meter(1, energy).unwrap();
+  peer.wait_queued(sample.id()).await;
+
+  // A status override releases the Finishing transition, but the stop
+  // still separates the triggered reading from the transaction.
+  let status = peer
+    .handle
+    .set_connector_status(1, ocppsim::ConnectorStatus::Faulted)
+    .unwrap();
+  peer.wait_queued(status.id()).await;
+  peer
+    .send(json!([2, "trigger", "TriggerMessage", {
+      "requestedMessage": "MeterValues", "connectorId": 1
+    }]))
+    .await;
+  assert_eq!(peer.response("trigger").await["status"], "Accepted");
+  peer.reply(&request, json!({})).await;
+  wait_operation(&mut stop).await.unwrap();
+  let (_, local) = peer.exchange(sample, "MeterValues", json!({})).await;
+  assert!(local[3].get("transactionId").is_none());
+  peer.exchange(status, "StatusNotification", json!({})).await;
+  let triggered = peer.call("MeterValues").await;
+  assert!(triggered[3].get("transactionId").is_none());
+  peer.reply(&triggered, json!({})).await;
+  peer.finish().await;
 }
 
 #[tokio::test]

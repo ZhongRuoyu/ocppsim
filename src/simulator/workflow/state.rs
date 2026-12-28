@@ -606,8 +606,7 @@ impl Engine {
   ) -> Result<()> {
     let tx = self.transaction_mut(connector, local_tx_id)?;
     tx.v1_6_transaction_id = Some(transaction_id);
-    // Bind samples taken during the start while their transaction is known.
-    // A queued stop can complete before a later sample reaches the wire.
+    // Only samples taken before a local stop depend on this start.
     for call in &mut self.queue {
       if let PendingContext::MeterValues {
         connector: target,
@@ -711,7 +710,7 @@ impl Engine {
     {
       // Retain a suspension imposed by authorization or a charging limit.
       // An explicit status override has already released the transition.
-      if let StopState::Reversible(previous) = tx.stop
+      if let StopState::Pending(Some(previous)) = tx.stop
         && (tx.deauthorized || previous == ConnectorStatus::SuspendedEvse)
       {
         state.status = ConnectorStatus::SuspendedEvse;
@@ -722,7 +721,7 @@ impl Engine {
     }
   }
 
-  /// Undoes only the Finishing transition of a failed or unsent stop.
+  /// Clears a failed or unsent stop and undoes any transition it still owns.
   pub(in crate::simulator) fn roll_back_stop(
     &mut self,
     context: &PendingContext,
@@ -733,9 +732,12 @@ impl Engine {
       && let Ok(state) = self.connector_mut(connector)
       && let Some(tx) = &mut state.transaction
       && tx.local_id == local_tx_id
-      && let StopState::Reversible(previous) = tx.stop
+      && let StopState::Pending(previous) = tx.stop
     {
       tx.stop = StopState::Idle;
+      let Some(previous) = previous else {
+        return;
+      };
       let status = if tx.deauthorized {
         ConnectorStatus::SuspendedEvse
       } else {
@@ -878,8 +880,8 @@ impl Engine {
     // Limits only affect charging and station-imposed suspension. During a
     // stop, update the phase to restore without changing the visible state.
     let phase = match &mut tx.stop {
-      StopState::Idle => &mut state.status,
-      StopState::Reversible(previous) => previous,
+      StopState::Idle | StopState::Pending(None) => &mut state.status,
+      StopState::Pending(Some(previous)) => previous,
       StopState::Uncertain => return Ok(false),
     };
     if !matches!(
@@ -892,7 +894,7 @@ impl Engine {
       return Ok(false);
     }
     *phase = target;
-    if matches!(tx.stop, StopState::Reversible(_)) {
+    if matches!(tx.stop, StopState::Pending(Some(_))) {
       return Ok(false);
     }
     if self.connected {

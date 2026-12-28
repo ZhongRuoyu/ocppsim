@@ -14,9 +14,9 @@ use super::super::payloads::{
 };
 use super::super::types::{StatusReport, StopState};
 use super::super::{
-  BootReason, ConnectorState, ConnectorStatus, Engine, IdTokenType, LogLevel,
-  OcppVersion, OutgoingAction, PendingContext, QueuedCall, ReadingContext,
-  ResponseStatus, Result, StatusNotificationErrorCode, TransactionEventRequest,
+  BootReason, ConnectorStatus, Engine, IdTokenType, LogLevel, OcppVersion,
+  OutgoingAction, PendingContext, QueuedCall, ReadingContext, ResponseStatus,
+  Result, StatusNotificationErrorCode, TransactionEventRequest,
   TransactionState, TransactionTriggerReason, TxEventType, Value, anyhow,
   now_timestamp, validate_boot_notification_fields,
   validate_data_transfer_fields, validate_outbound_id_token,
@@ -552,9 +552,18 @@ impl Engine {
   ) -> Result<()> {
     let state = self.connector_ref(connector)?;
     let timestamp = now_timestamp();
+    // The stop captures the end of the transaction even if the start has
+    // yet to supply its ID. Decide which samples belong to it at capture.
+    let transaction = state.transaction.as_ref().filter(|tx| {
+      self.config.protocol == OcppVersion::V1_6 && tx.stop == StopState::Idle
+    });
     let payload = match self.config.protocol {
       OcppVersion::V1_6 => Self::meter_values_v1_6_payload(
-        connector, state, readings, &timestamp, context,
+        connector,
+        transaction.and_then(|tx| tx.v1_6_transaction_id),
+        readings,
+        &timestamp,
+        context,
       ),
       OcppVersion::V2_0_1 | OcppVersion::V2_1 => {
         Self::meter_values_v2_x_payload(
@@ -562,9 +571,8 @@ impl Engine {
         )
       }
     };
-    let pending_start = state.transaction.as_ref().and_then(|tx| {
-      (self.config.protocol == OcppVersion::V1_6
-        && tx.v1_6_transaction_id.is_none()
+    let pending_start = transaction.and_then(|tx| {
+      (tx.v1_6_transaction_id.is_none()
         && self.has_pending_v1_6_start(connector, tx.local_id))
       .then_some(tx.local_id)
     });
@@ -736,18 +744,14 @@ impl Engine {
   /// Encodes string samples and includes the CSMS transaction ID when known.
   fn meter_values_v1_6_payload(
     connector: u16,
-    state: &ConnectorState,
+    transaction_id: Option<i64>,
     readings: &[MeterReading],
     timestamp: &str,
     context: ReadingContext,
   ) -> Value {
     to_value(&MeterValuesV1_6Request {
       connector_id: connector,
-      transaction_id: state
-        .transaction
-        .as_ref()
-        .filter(|tx| tx.stop != StopState::Uncertain)
-        .and_then(|transaction| transaction.v1_6_transaction_id),
+      transaction_id,
       meter_value: vec![MeterValueEntry {
         timestamp,
         sampled_value: readings

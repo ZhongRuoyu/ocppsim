@@ -430,6 +430,55 @@ fn stop_timeouts_keep_the_session_for_retry_without_resuming_charging() {
 }
 
 #[test]
+fn v1_6_meter_samples_resume_using_the_id_after_stop_rollback() {
+  let mut station = pending_stop(OcppVersion::V1_6, None);
+  station.enqueue_triggered_meter_values(1).unwrap();
+  station
+    .handle_call_error("stop", "GenericError", "")
+    .unwrap();
+  station.enqueue_triggered_meter_values(1).unwrap();
+  assert!(station.queue[0].payload.get("transactionId").is_none());
+  assert_eq!(station.queue.back().unwrap().payload["transactionId"], 42);
+}
+
+#[test]
+fn v1_6_samples_wait_for_the_last_stop_to_fail_before_reusing_the_id() {
+  use ConnectorStatus::{Charging, Faulted};
+
+  for (prior, override_status, expected) in [
+    (None, None, Charging),
+    (Some(Faulted), None, Faulted),
+    (None, Some(Faulted), Faulted),
+  ] {
+    let mut station = pending_stop(OcppVersion::V1_6, prior);
+    station.stop_transaction(1, None, false, true).unwrap();
+    if let Some(status) = override_status {
+      station
+        .set_connector_status(1, status.display(), true)
+        .unwrap();
+    }
+    station
+      .handle_call_error("stop", "GenericError", "")
+      .unwrap();
+    station.enqueue_triggered_meter_values(1).unwrap();
+    let sample = &station.queue.back().unwrap().payload;
+    assert!(sample.get("transactionId").is_none());
+
+    station.pending = Some(PendingCall {
+      message_id: "retry".into(),
+      sent_at: Instant::now(),
+      call: station.queue.pop_front().unwrap(),
+    });
+    station
+      .handle_call_error("retry", "GenericError", "")
+      .unwrap();
+    assert_eq!(station.connectors[&1].status, expected);
+    station.enqueue_triggered_meter_values(1).unwrap();
+    assert_eq!(station.queue.back().unwrap().payload["transactionId"], 42);
+  }
+}
+
+#[test]
 fn a_definitive_first_stop_error_still_restores_the_previous_status() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     let mut station =

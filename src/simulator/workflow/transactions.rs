@@ -268,14 +268,19 @@ impl Engine {
       )?,
     }
     let state = self.connector_mut(connector)?;
-    if !state.status.out_of_service()
-      && state.status != ConnectorStatus::Finishing
-      && let Some(tx) = &mut state.transaction
+    if let Some(tx) = &mut state.transaction
       && tx.stop != StopState::Uncertain
     {
-      tx.stop = StopState::Reversible(state.status);
-      state.status = ConnectorStatus::Finishing;
-      self.remember_status_v1_6(connector, ConnectorStatus::Finishing);
+      if !state.status.out_of_service()
+        && state.status != ConnectorStatus::Finishing
+      {
+        tx.stop = StopState::Pending(Some(state.status));
+        state.status = ConnectorStatus::Finishing;
+        self.remember_status_v1_6(connector, ConnectorStatus::Finishing);
+      } else if tx.stop == StopState::Idle {
+        // A duplicate stop must retain the original rollback status.
+        tx.stop = StopState::Pending(None);
+      }
     }
     self.log_transaction_stopped(connector);
     self.emit_runtime_state();
@@ -562,8 +567,8 @@ impl Engine {
     if let Some(tx) = &mut connector_state.transaction {
       // A failed start must undo only the transaction's own transitions.
       tx.start_rollback_status = status;
-      if matches!(tx.stop, StopState::Reversible(_)) {
-        tx.stop = StopState::Idle;
+      if let StopState::Pending(previous) = &mut tx.stop {
+        *previous = None;
       }
     }
     Ok(())

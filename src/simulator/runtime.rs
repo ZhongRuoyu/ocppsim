@@ -383,7 +383,9 @@ impl SimulatorHandle {
   /// During an OCPP 2.x transaction started online this sends a
   /// `TransactionEvent` update. Other reports use `MeterValues`, including
   /// readings from a transaction started offline.
-  /// An OCPP 1.6 sample taken during an online start waits for its CSMS ID.
+  /// An OCPP 1.6 sample taken during an online start waits for its CSMS ID
+  /// unless a stop has already been queued. Samples taken during a pending
+  /// or uncertain stop omit the transaction ID.
   /// The receipt covers the response to that request.
   ///
   /// # Errors

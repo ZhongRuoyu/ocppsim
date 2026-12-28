@@ -646,13 +646,14 @@ impl ConnectorState {
   }
 }
 
-/// Tracks whether an unsuccessful stop can still undo its transition.
+/// Tracks stop delivery and the connector status to restore on failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::simulator) enum StopState {
-  /// No stop owns the current connector status.
+  /// No stop is outstanding.
   Idle,
-  /// A queued stop or outstanding exchange owns the previous phase.
-  Reversible(ConnectorStatus),
+  /// A stop is queued or in flight. Only a stop that still owns the
+  /// transition to `Finishing` can restore the previous phase.
+  Pending(Option<ConnectorStatus>),
   /// A write may have reached the CSMS without a usable reply.
   Uncertain,
 }
