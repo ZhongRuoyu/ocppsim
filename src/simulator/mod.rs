@@ -1231,7 +1231,7 @@ impl Engine {
     self.refresh_runtime_configuration_entries();
     self.log_config_warnings();
     if protocol_changed {
-      self.reconcile_reservations_v1_6(false);
+      self.reconcile_reservations(false);
     }
     self.emit_snapshot();
   }

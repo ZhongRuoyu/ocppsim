@@ -361,17 +361,12 @@ impl Engine {
     }
   }
 
-  /// Ends reservations affected by an effective OCPP 1.6 service outage.
-  pub(in crate::simulator) fn reconcile_reservations_v1_6(
-    &mut self,
-    report: bool,
-  ) {
-    if self.config.protocol != OcppVersion::V1_6 {
-      return;
-    }
-    // Section 5.13 applies to both the charge point and individual connectors.
-    // A scheduled outage takes effect only when the transaction has finished.
-    let station_down = self.controller_status.out_of_service();
+  /// Ends reservations when the affected connectors go out of service.
+  pub(in crate::simulator) fn reconcile_reservations(&mut self, report: bool) {
+    // Only OCPP 1.6 has a separate main controller. In 2.x a station-wide
+    // availability change takes effect on each EVSE individually.
+    let station_down = self.config.protocol == OcppVersion::V1_6
+      && self.controller_status.out_of_service();
     let released: Vec<_> = self
       .reservations
       .extract_if(.., |_, id| {
@@ -542,7 +537,7 @@ impl Engine {
     } else {
       self.remember_status_v1_6(connector, status);
     }
-    self.reconcile_reservations_v1_6(registered);
+    self.reconcile_reservations(registered);
     Ok(())
   }
 

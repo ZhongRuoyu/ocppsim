@@ -1912,6 +1912,64 @@ fn queued_status_evse_ids(simulator: &Engine) -> Vec<u64> {
 }
 
 #[test]
+fn connector_outages_end_only_affected_v2_x_reservations() {
+  for status in ["Faulted", "Unavailable"] {
+    for online in [false, true] {
+      for_each_v2_x_simulator(|_, mut station| {
+        for id in 1..=2 {
+          assert_eq!(
+            station.reserve_connector(id, id.into()).unwrap(),
+            ResponseStatus::Accepted
+          );
+        }
+        station.set_connector_status(1, status, online).unwrap();
+        assert_eq!(station.connectors[&1].status.display(), status);
+        assert_eq!(
+          station.cancel_reservation(1).unwrap(),
+          ResponseStatus::Rejected
+        );
+        station
+          .set_connector_status(1, "Available", online)
+          .unwrap();
+        station.validate_start_connector(1).unwrap();
+        assert_eq!(station.connectors[&2].status, ConnectorStatus::Reserved);
+        assert_eq!(station.reservations[&2], 2);
+      });
+    }
+  }
+}
+
+#[test]
+fn restoring_availability_does_not_revive_v2_x_reservations() {
+  for all in [false, true] {
+    for_each_v2_x_simulator(|_, mut station| {
+      for id in 1..=2 {
+        assert_eq!(
+          station.reserve_connector(id, id.into()).unwrap(),
+          ResponseStatus::Accepted
+        );
+      }
+      for status in ["Inoperative", "Operative"] {
+        let mut request = json!({"operationalStatus": status});
+        if !all {
+          request["evse"] = json!({"id": 1});
+        }
+        assert_eq!(
+          station.change_availability_v2_x(&request).unwrap(),
+          ResponseStatus::Accepted
+        );
+      }
+      assert_eq!(station.connectors[&1].status, ConnectorStatus::Available);
+      assert_eq!(station.connector_has_reservation(2), !all);
+      assert_eq!(
+        station.reserve_connector(1, 1).unwrap(),
+        ResponseStatus::Accepted
+      );
+    });
+  }
+}
+
+#[test]
 fn reserve_and_cancel_v2_x_auto_selects_available_evse() {
   for_each_v2_x_simulator(|_, mut simulator| {
     let reserve_status = simulator

@@ -536,7 +536,7 @@ impl Engine {
     } else {
       self.remember_status_v1_6(connector, status);
     }
-    self.reconcile_reservations_v1_6(is_connected);
+    self.reconcile_reservations(is_connected);
     Ok(())
   }
 

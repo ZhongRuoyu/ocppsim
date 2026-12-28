@@ -73,7 +73,7 @@ impl Engine {
         }
       }
     }
-    self.reconcile_reservations_v1_6(self.connected);
+    self.reconcile_reservations(self.connected);
     for connector in changed {
       self.enqueue_status_notification(connector)?;
     }
