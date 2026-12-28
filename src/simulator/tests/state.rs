@@ -1137,6 +1137,63 @@ fn duplicate_reservation_id_is_rejected() {
 }
 
 #[test]
+fn reservations_require_an_available_connector_even_after_a_stop() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    station
+      .start_transaction(1, "driver".into(), false, None, false)
+      .unwrap();
+    station.stop_transaction(1, None, false, false).unwrap();
+    assert_eq!(station.connectors[&1].status, ConnectorStatus::Finishing);
+    assert_eq!(
+      station.reserve_connector(1, 42).unwrap(),
+      ResponseStatus::Occupied
+    );
+    assert!(station.queue.is_empty());
+    assert_eq!(
+      station.reserve_connector(0, 42).unwrap(),
+      ResponseStatus::Accepted
+    );
+    assert_eq!(station.reservations[&42], 2);
+    assert_eq!(station.connectors[&1].status, ConnectorStatus::Finishing);
+    assert_eq!(station.queue.len(), 1);
+  }
+}
+
+#[test]
+fn reservation_refusals_reflect_the_targeted_connectors() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    for (status, expected) in [
+      ("Preparing", ResponseStatus::Occupied),
+      ("Charging", ResponseStatus::Occupied),
+      ("SuspendedEV", ResponseStatus::Occupied),
+      ("SuspendedEVSE", ResponseStatus::Occupied),
+      ("Occupied", ResponseStatus::Occupied),
+      ("Reserved", ResponseStatus::Occupied),
+      ("Unavailable", ResponseStatus::Unavailable),
+      ("Faulted", ResponseStatus::Faulted),
+    ] {
+      for id in 1..=2 {
+        station.set_connector_status(id, status, false).unwrap();
+      }
+      for id in [0, 1] {
+        assert_eq!(station.reserve_connector(id, 42).unwrap(), expected);
+      }
+    }
+    station
+      .set_connector_status(1, "Unavailable", false)
+      .unwrap();
+    assert_eq!(
+      station.reserve_connector(0, 42).unwrap(),
+      ResponseStatus::Occupied
+    );
+    assert!(station.reservations.is_empty());
+    assert!(station.queue.is_empty());
+  }
+}
+
+#[test]
 fn reserve_now_checks_the_controller_before_selecting_a_connector() {
   let mut station = simulator_for_tests();
   for (status, expected) in [

@@ -105,52 +105,37 @@ impl Engine {
         _ => {}
       }
     }
-    let connector = if requested_connector == 0 {
-      let mut chosen = None;
-      for (connector_id, state) in &self.connectors {
-        let is_reserved = self.connector_has_reservation(*connector_id)
-          || self.remote_start_pending(*connector_id);
-        let is_available = !matches!(
-          state.status,
-          ConnectorStatus::Unavailable | ConnectorStatus::Faulted
-        );
-        if state.transaction.is_none() && !is_reserved && is_available {
-          chosen = Some(*connector_id);
-          break;
-        }
-      }
-      let Some(connector_id) = chosen else {
-        return Ok(ResponseStatus::Occupied);
-      };
-      connector_id
+    let targets = if requested_connector == 0 {
+      1..=self.config.connectors
     } else {
-      requested_connector
+      requested_connector..=requested_connector
     };
-
-    if self.connector_has_reservation(connector)
-      || self.remote_start_pending(connector)
-    {
-      return Ok(ResponseStatus::Occupied);
+    let mut refusal = None;
+    for (&id, state) in self.connectors.range(targets) {
+      // A connector can still be occupied after its transaction ends.
+      let reason = match state.status {
+        ConnectorStatus::Faulted => ResponseStatus::Faulted,
+        ConnectorStatus::Unavailable => ResponseStatus::Unavailable,
+        ConnectorStatus::Available
+          if state.transaction.is_none()
+            && !self.connector_has_reservation(id)
+            && !self.remote_start_pending(id) =>
+        {
+          self.connector_mut(id)?.status = ConnectorStatus::Reserved;
+          self.reservations.insert(reservation_id, id);
+          self.enqueue_status_notification(id)?;
+          self.emit_snapshot();
+          return Ok(ResponseStatus::Accepted);
+        }
+        _ => ResponseStatus::Occupied,
+      };
+      // H01 reports a service outage only if it affects every target.
+      refusal = Some(match refusal {
+        Some(previous) if previous != reason => ResponseStatus::Occupied,
+        _ => reason,
+      });
     }
-
-    {
-      let state = self.connector_mut(connector)?;
-      if state.transaction.is_some() {
-        return Ok(ResponseStatus::Occupied);
-      }
-      if state.status == ConnectorStatus::Faulted {
-        return Ok(ResponseStatus::Faulted);
-      }
-      if state.status == ConnectorStatus::Unavailable {
-        return Ok(ResponseStatus::Unavailable);
-      }
-      state.status = ConnectorStatus::Reserved;
-    }
-
-    self.reservations.insert(reservation_id, connector);
-    self.enqueue_status_notification(connector)?;
-    self.emit_snapshot();
-    Ok(ResponseStatus::Accepted)
+    Ok(refusal.unwrap_or(ResponseStatus::Rejected))
   }
 
   /// Applies shared reservation cancellation semantics.
