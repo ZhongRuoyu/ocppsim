@@ -19,7 +19,7 @@ use std::process;
 use std::thread;
 
 use crate::sensitive::redact_text_secrets;
-use crate::simulator::{Command, ConnectionTarget};
+use crate::simulator::{Command, ConnectionTarget, MeterInput};
 use crate::{ErrorKind, Simulator, SimulatorHandle, StopReason};
 use anyhow::Result;
 use app::{InputAction, TerminalApp, TerminalSession, restore_console};
@@ -275,7 +275,10 @@ fn handle_user_command(
       measurand,
     },
     UserCommand::UpdateMeterValue { connector, update } => {
-      Command::UpdateMeterValue { connector, update }
+      Command::UpdateMeterValue {
+        connector,
+        update: MeterInput::Terminal(update),
+      }
     }
     UserCommand::SendMeterValue {
       connector,
@@ -284,7 +287,7 @@ fn handle_user_command(
     } => Command::SendMeterValue {
       connector,
       measurand,
-      update,
+      update: update.map(MeterInput::Terminal),
     },
     UserCommand::Heartbeat => Command::Heartbeat,
     UserCommand::HeartbeatStart { seconds } => {
@@ -394,6 +397,49 @@ mod tests {
     for command in ["start 0 driver", "stop 0", "meter 0", "measurand 0"] {
       assert!(parse_command(command).is_err(), "{command}");
     }
+  }
+
+  #[tokio::test]
+  async fn meter_bounds_follow_the_input_even_without_a_receipt() {
+    use crate::{Measurand, MeterUpdate};
+
+    let (simulator, _) =
+      Simulator::start(SimulatorSettings::default()).unwrap();
+    let handle = simulator.handle();
+    let cli = test_cli_args();
+    let mut app = TerminalApp::new(handle.observations().snapshot().protocol);
+    for input in [
+      "measurand 1 Power.Active.Import 18446744073709551615",
+      "measurand 1 Power.Active.Import +=1",
+      "send-measurand 1 Power.Active.Import +=1",
+    ] {
+      assert!(!dispatch(input, &cli, handle, &mut app));
+    }
+
+    // Both terminal adjustments must fail. Apply an API input without
+    // a receipt, then wait for a regular API update on the same queue.
+    let power = Measurand::PowerActiveImport;
+    let adjust = |delta: i32| MeterUpdate::Adjust(power, delta.into());
+    handle
+      .submit_for_diagnostics(Command::UpdateMeterValue {
+        connector: 1,
+        update: MeterInput::Api(adjust(10)),
+      })
+      .unwrap();
+    handle
+      .update_meter(1, adjust(1))
+      .unwrap()
+      .wait()
+      .await
+      .unwrap();
+    let snapshot = handle.observations().snapshot();
+    let reading = snapshot.connectors[&1]
+      .readings
+      .iter()
+      .find(|reading| reading.measurand() == power)
+      .unwrap();
+    assert_eq!(reading.value().as_i128(), Some(i128::from(u64::MAX) + 11));
+    simulator.shutdown().await.unwrap();
   }
 
   #[tokio::test]

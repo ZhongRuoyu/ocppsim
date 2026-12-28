@@ -178,7 +178,10 @@ fn generic_commands_share_meter_and_soc_state_and_lifetimes() {
     .set_meter_value(1, MeterReading::new(Measurand::Soc, 50.into()).unwrap())
     .unwrap();
   simulator
-    .update_meter_value(1, MeterUpdate::Adjust(Measurand::Soc, 5.into()))
+    .update_meter_value(
+      1,
+      MeterInput::Api(MeterUpdate::Adjust(Measurand::Soc, 5.into())),
+    )
     .unwrap();
   drain_log_messages(&mut ui_rx);
   simulator
@@ -345,7 +348,10 @@ fn apply_generic_update(
     panic!("expected a measurement update");
   };
   simulator.handle_common_command(
-    Command::UpdateMeterValue { connector, update },
+    Command::UpdateMeterValue {
+      connector,
+      update: MeterInput::Terminal(update),
+    },
     false,
   )
 }
@@ -414,13 +420,6 @@ fn unsigned_readings_support_large_signed_deltas() {
 
   apply_generic_update(&mut simulator, "measurand 1 Energy.Active.Net +=1")
     .unwrap();
-  let before = simulator.connectors[&1].meter_values.snapshot();
-  let result =
-    apply_generic_update(&mut simulator, "measurand 1 Energy.Active.Net +=1");
-  result.unwrap();
-  apply_generic_update(&mut simulator, "measurand 1 Energy.Active.Net -=1")
-    .unwrap();
-  assert_eq!(simulator.connectors[&1].meter_values.snapshot(), before);
   apply_generic_update(
     &mut simulator,
     "measurand 1 Energy.Active.Net -=18446744073709551615",
@@ -495,6 +494,18 @@ fn generic_adjustments_use_the_same_result_validation_as_absolute_values() {
     ("Display.TargetSOC", "5", "-5", "-=10"),
     ("Power.Factor", "0.75", "1.25", "+=0.5"),
     ("Energy.Active.Import.Register", "10", "10.5", "+=0.5"),
+    (
+      "Energy.Active.Net",
+      "18446744073709551615",
+      "18446744073709551616",
+      "+=1",
+    ),
+    (
+      "Energy.Active.Net",
+      "-9223372036854775808",
+      "-9223372036854775809",
+      "-=1",
+    ),
   ] {
     apply_generic_update(
       &mut simulator,
@@ -516,8 +527,58 @@ fn generic_adjustments_use_the_same_result_validation_as_absolute_values() {
       )
       .is_err()
     );
+    assert!(
+      send_generic_reading(
+        &mut simulator,
+        &format!("send-measurand 1 {name} {adjustment}"),
+        true,
+      )
+      .is_err()
+    );
     assert_eq!(simulator.connectors[&1].meter_values.snapshot(), before);
     assert!(simulator.queue.is_empty());
+  }
+}
+
+#[cfg(feature = "terminal")]
+#[test]
+fn terminal_zero_adjustments_check_the_range_of_api_readings() {
+  let power = Measurand::PowerActiveImport;
+  for (text, accepted) in [
+    ("170141183460469231731687303715884105728", false),
+    ("-170141183460469231731687303715884105729", false),
+    ("18446744073709551615", true),
+    ("-9223372036854775808", true),
+    ("1.25", true),
+    ("1e40", true),
+  ] {
+    let mut simulator = simulator_for_tests();
+    let reading = MeterReading::new(power, text.parse().unwrap()).unwrap();
+    for update in [
+      MeterUpdate::Set(reading.clone()),
+      MeterUpdate::Adjust(power, 0.into()),
+    ] {
+      simulator
+        .update_meter_value(1, MeterInput::Api(update))
+        .unwrap();
+    }
+
+    let local = apply_generic_update(
+      &mut simulator,
+      "measurand 1 Power.Active.Import +=0",
+    );
+    let send = send_generic_reading(
+      &mut simulator,
+      "send-measurand 1 Power.Active.Import -=0.0",
+      true,
+    );
+    assert_eq!(local.is_ok(), accepted, "{text}");
+    assert_eq!(send.is_ok(), accepted, "{text}");
+    assert_eq!(simulator.queue.len(), usize::from(accepted), "{text}");
+    assert_eq!(
+      simulator.connectors[&1].meter_values.get(power),
+      Some(&reading)
+    );
   }
 }
 
@@ -705,7 +766,7 @@ fn send_generic_reading(
     Command::SendMeterValue {
       connector,
       measurand,
-      update,
+      update: update.map(MeterInput::Terminal),
     },
     connected,
   )

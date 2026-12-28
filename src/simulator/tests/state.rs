@@ -416,7 +416,7 @@ fn meter_adjustments_use_the_latest_reading_online_and_offline() {
         .handle_common_command(
           Command::UpdateMeterValue {
             connector: 1,
-            update,
+            update: MeterInput::Api(update),
           },
           connected,
         )
@@ -426,6 +426,13 @@ fn meter_adjustments_use_the_latest_reading_online_and_offline() {
       assert!(simulator.queue.is_empty());
     }
   }
+}
+
+fn energy_adjustment(delta: i64) -> MeterInput {
+  MeterInput::Api(MeterUpdate::Adjust(
+    Measurand::EnergyActiveImportRegister,
+    delta.into(),
+  ))
 }
 
 #[test]
@@ -438,18 +445,12 @@ fn invalid_meter_adjustments_do_not_mutate_or_send() {
     for command in [
       Command::UpdateMeterValue {
         connector: 1,
-        update: MeterUpdate::Adjust(
-          Measurand::EnergyActiveImportRegister,
-          (delta).into(),
-        ),
+        update: energy_adjustment(delta),
       },
       Command::SendMeterValue {
         measurand: Measurand::EnergyActiveImportRegister,
         connector: 1,
-        update: Some(MeterUpdate::Adjust(
-          Measurand::EnergyActiveImportRegister,
-          (delta).into(),
-        )),
+        update: Some(energy_adjustment(delta)),
       },
     ] {
       let error = simulator.handle_common_command(command, true).unwrap_err();
@@ -460,10 +461,7 @@ fn invalid_meter_adjustments_do_not_mutate_or_send() {
   }
   assert!(
     simulator
-      .update_meter_value(
-        3,
-        MeterUpdate::Adjust(Measurand::EnergyActiveImportRegister, (1).into())
-      )
+      .update_meter_value(3, energy_adjustment(1))
       .is_err()
   );
 }
@@ -481,10 +479,7 @@ fn send_meter_adjustments_update_even_when_sending_is_unavailable() {
         Command::SendMeterValue {
           measurand: Measurand::EnergyActiveImportRegister,
           connector: 1,
-          update: Some(MeterUpdate::Adjust(
-            Measurand::EnergyActiveImportRegister,
-            (250).into(),
-          )),
+          update: Some(energy_adjustment(250)),
         },
         connected,
       )
@@ -513,10 +508,7 @@ fn send_meter_adjustments_send_the_updated_reading_in_each_protocol() {
           Command::SendMeterValue {
             measurand: Measurand::EnergyActiveImportRegister,
             connector: 1,
-            update: Some(MeterUpdate::Adjust(
-              Measurand::EnergyActiveImportRegister,
-              (250).into(),
-            )),
+            update: Some(energy_adjustment(250)),
           },
           true,
         )

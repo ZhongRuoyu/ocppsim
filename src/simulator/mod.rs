@@ -66,7 +66,7 @@ pub use types::{BootRegistrationStatus, ConfigurationOrigin};
 // Commands and diagnostics are the in-process interface to the engine.
 #[cfg(feature = "terminal")]
 pub(crate) use types::ConnectionTarget;
-pub(crate) use types::{Command, Diagnostic, LogLevel};
+pub(crate) use types::{Command, Diagnostic, LogLevel, MeterInput};
 
 pub(in crate::simulator) use redaction::{
   sanitized_trace_details, sanitized_trace_frame, sanitized_trace_frame_text,

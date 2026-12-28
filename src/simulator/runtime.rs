@@ -9,7 +9,7 @@ use tokio::task::JoinHandle;
 
 use super::events::Publisher;
 use super::operation::Submission;
-use super::{Command, Diagnostic, EngineMessage};
+use super::{Command, Diagnostic, EngineMessage, MeterInput};
 use crate::{
   ConfigurationKey, ConnectorStatus, DataTransferOperation, ErrorKind, Events,
   Measurand, MeterUpdate, Observations, Operation, OperationError, OperationId,
@@ -375,7 +375,10 @@ impl SimulatorHandle {
     connector: u16,
     update: MeterUpdate,
   ) -> Result<Operation, OperationError> {
-    self.submit(Command::UpdateMeterValue { connector, update })
+    self.submit(Command::UpdateMeterValue {
+      connector,
+      update: MeterInput::Api(update),
+    })
   }
 
   /// Sends a stored reading on a registered connection.
@@ -428,7 +431,7 @@ impl SimulatorHandle {
     self.submit(Command::SendMeterValue {
       connector,
       measurand,
-      update: Some(update),
+      update: Some(MeterInput::Api(update)),
     })
   }
 

@@ -295,6 +295,16 @@ pub(crate) struct WorkState {
   pub pending_reconnect: bool,
 }
 
+/// Keeps the input's integer range with the update until it is applied.
+#[derive(Debug, Clone)]
+pub(crate) enum MeterInput {
+  /// Accepts integer results within the terminal's literal range.
+  #[cfg(feature = "terminal")]
+  Terminal(MeterUpdate),
+  /// Accepts the full integer range supported by the host's JSON numbers.
+  Api(MeterUpdate),
+}
+
 /// Charge-point actions shared by the terminal and embedded callers.
 /// The engine validates status and configuration arguments in queue order.
 #[derive(Debug, Clone)]
@@ -376,7 +386,7 @@ pub(crate) enum Command {
     /// Connector whose meter to update.
     connector: u16,
     /// Replacement sample or adjustment to the current value.
-    update: MeterUpdate,
+    update: MeterInput,
   },
   /// Report a reading, optionally changing it first.
   SendMeterValue {
@@ -385,7 +395,7 @@ pub(crate) enum Command {
     /// Quantity to include in the outgoing report.
     measurand: Measurand,
     /// Local change to apply before capturing the sample.
-    update: Option<MeterUpdate>,
+    update: Option<MeterInput>,
   },
   /// Request a single heartbeat exchange.
   Heartbeat,
