@@ -647,7 +647,7 @@ fn get_diagnostics_redacts_location_url_secrets_in_logs() {
       .all(|message| !message.contains("secret") && !message.contains("SECRET"))
   );
   assert!(messages.iter().any(|message| {
-    message.contains("https://<redacted>@example.test/logs?token=<redacted>")
+    message.contains("https://<redacted>@example.test/logs")
   }));
 }
 
@@ -665,9 +665,7 @@ fn trace_frame_redacts_url_secrets_in_string_values() {
 
   assert!(!trace.contains("secret"));
   assert!(!trace.contains("SECRET"));
-  assert!(
-    trace.contains("https://<redacted>@example.test/logs?token=<redacted>")
-  );
+  assert!(trace.contains("https://<redacted>@example.test/logs"));
 }
 
 #[test]

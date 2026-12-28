@@ -9,39 +9,46 @@ pub(crate) const REDACTED_VALUE: &str = "<redacted>";
 
 /// Returns display text with URL-contained secrets masked where possible.
 pub(crate) fn redact_text_secrets(value: &str) -> String {
-  let mut redacted = String::with_capacity(value.len());
-  let mut changed = false;
-  let mut start = 0;
-
-  for (index, ch) in value.char_indices() {
-    if ch.is_whitespace() {
-      let token = &value[start..index];
-      let redacted_token = redact_token_secrets(token);
-      changed |= redacted_token != token;
-      redacted.push_str(&redacted_token);
-      redacted.push(ch);
-      start = index + ch.len_utf8();
+  let mut remaining = value;
+  let mut display = String::with_capacity(value.len());
+  while let Some(start) = url_scheme_start(remaining) {
+    let (prefix, candidate) = remaining.split_at(start);
+    display.push_str(prefix);
+    let end = candidate
+      .find(char::is_whitespace)
+      .unwrap_or(candidate.len());
+    let (word, tail) = candidate.split_at(end);
+    // A quote inside a URL can introduce a credential containing spaces.
+    // Its end is ambiguous in prose. Withhold the rest of this text field.
+    if word.contains(['"', '\'']) {
+      display.push_str(REDACTED_VALUE);
+      return display;
     }
+    let (url, suffix) = split_url_suffix(word);
+    display.push_str(&redact_url_secrets(url));
+    display.push_str(suffix);
+    remaining = tail;
   }
-
-  let token = &value[start..];
-  let redacted_token = redact_token_secrets(token);
-  changed |= redacted_token != token;
-  redacted.push_str(&redacted_token);
-
-  if changed { redacted } else { value.to_string() }
+  display.push_str(remaining);
+  display
 }
 
 /// Returns log-safe text with secrets redacted and control chars escaped.
 pub(crate) fn sanitize_log_text(value: &str) -> String {
-  let redacted = redact_text_secrets(value);
-  escape_control_characters(&redacted)
+  escape_control_characters(redact_text_secrets(value))
 }
 
 /// Returns a display-safe URL with userinfo and sensitive query values masked.
 pub(crate) fn redact_url_secrets(value: &str) -> String {
+  // A rejected or nested URL can still carry credentials. Avoid logging
+  // the original when the boundaries of its components are ambiguous.
+  let mut authorities = value.match_indices("://");
+  let has_authority = authorities.next().is_some();
+  if authorities.next().is_some() {
+    return REDACTED_VALUE.to_string();
+  }
   let Ok(url) = Url::parse(value) else {
-    return value.to_string();
+    return if has_authority { REDACTED_VALUE } else { value }.to_string();
   };
 
   let has_userinfo = !url.username().is_empty() || url.password().is_some();
@@ -60,30 +67,25 @@ pub(crate) fn redact_url_secrets(value: &str) -> String {
   display
 }
 
-/// Masks a URL within a token while preserving surrounding punctuation.
-fn redact_token_secrets(token: &str) -> String {
-  let Some(start) = url_scheme_start(token) else {
-    return token.to_string();
-  };
-  let (prefix, candidate) = token.split_at(start);
-  let (url, suffix) = split_url_suffix(candidate);
-  let redacted_url = redact_url_secrets(url);
-  if redacted_url == url {
-    token.to_string()
-  } else {
-    format!("{prefix}{redacted_url}{suffix}")
+/// Formats a transfer location without userinfo, query values, or fragments.
+/// Signed URLs can carry credentials under provider-specific query keys.
+pub(crate) fn redact_transfer_location(value: &str) -> String {
+  if value.matches("://").count() == 1
+    && let Ok(url) = Url::parse(value)
+    && url.has_host()
+  {
+    return replace_url_userinfo(&url[..url::Position::AfterPath]);
   }
+  REDACTED_VALUE.to_owned()
 }
 
-/// Finds the first supported URL scheme regardless of case.
+/// Finds an authority URL even if its scheme is disabled or unsupported.
 fn url_scheme_start(value: &str) -> Option<usize> {
-  let lower = value.to_ascii_lowercase();
-  [
-    "ftp://", "http://", "https://", "sftp://", "ws://", "wss://",
-  ]
-  .iter()
-  .filter_map(|scheme| lower.find(scheme))
-  .min()
+  let (head, _) = value.split_once("://")?;
+  let prefix = head.trim_end_matches(|ch: char| {
+    ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')
+  });
+  Some(prefix.len())
 }
 
 /// Separates trailing prose punctuation from a candidate URL.
@@ -94,7 +96,7 @@ fn split_url_suffix(value: &str) -> (&str, &str) {
       .chars()
       .next_back()
       .expect("non-empty slice should have last character");
-    if !matches!(ch, ',' | '.' | ';' | ')' | ']' | '}' | '"' | '\'') {
+    if !matches!(ch, ',' | '.' | ';' | ')' | ']' | '}') {
       break;
     }
     end -= ch.len_utf8();
@@ -103,20 +105,19 @@ fn split_url_suffix(value: &str) -> (&str, &str) {
 }
 
 /// Renders control characters as visible Unicode escapes.
-fn escape_control_characters(value: &str) -> String {
+pub(crate) fn escape_control_characters(value: String) -> String {
+  if !value.chars().any(char::is_control) {
+    return value;
+  }
   let mut escaped = String::with_capacity(value.len());
-  let mut changed = false;
-
   for character in value.chars() {
     if character.is_control() {
-      changed = true;
       let _ = write!(escaped, "\\u{:04x}", u32::from(character));
     } else {
       escaped.push(character);
     }
   }
-
-  if changed { escaped } else { value.to_string() }
+  escaped
 }
 
 /// Masks values with sensitive decoded keys, returning `None` if unchanged.
@@ -157,6 +158,12 @@ fn is_sensitive_query_key(key: &str) -> bool {
       | "passwd"
       | "refreshtoken"
       | "secret"
+      | "sig"
+      | "xamzcredential"
+      | "xamzsecuritytoken"
+      | "xamzsignature"
+      | "xgoogcredential"
+      | "xgoogsignature"
       | "token"
   )
 }
@@ -235,6 +242,26 @@ mod tests {
       redacted,
       "Connecting to wss://<redacted>@example.test/ocpp?token=<redacted>."
     );
+  }
+
+  #[test]
+  fn masks_transfer_credentials_even_for_rejected_schemes() {
+    let protocols =
+      crate::ConfigurationKey::SupportedFileTransferProtocols.value_options();
+    for &scheme in protocols.iter().chain(&["sftp", "FtPs", "other"]) {
+      let value = format!(
+        "Upload ({scheme}://user:pass@example.test/f?%74oken=key&ok=1)."
+      );
+      let masked = redact_text_secrets(&value);
+      assert_eq!(
+        masked,
+        format!(
+          "Upload ({}://<redacted>@example.test/f?%74oken=<redacted>&ok=1).",
+          scheme.to_ascii_lowercase()
+        )
+      );
+      assert_eq!(redact_text_secrets(&masked), masked);
+    }
   }
 
   #[test]

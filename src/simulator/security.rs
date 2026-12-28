@@ -38,7 +38,7 @@ use crate::ocpp::{
   SecurityEventType, basic_auth_password_requirement,
   is_valid_basic_auth_password,
 };
-use crate::sensitive::{redact_text_secrets, redact_url_secrets};
+use crate::sensitive::{redact_text_secrets, redact_transfer_location};
 
 /// Placeholder request used to simulate certificate signing.
 const SIMULATED_CSR: &str = concat!(
@@ -875,7 +875,7 @@ impl Engine {
       LogLevel::Info,
       format!(
         "Received {log_type} GetLog request for {}",
-        redact_url_secrets(location)
+        redact_transfer_location(location)
       ),
     );
     if !self.supports_file_transfer_location(location)
@@ -976,7 +976,7 @@ impl Engine {
       LogLevel::Info,
       format!(
         "Received {action} request from {}",
-        redact_url_secrets(location)
+        redact_transfer_location(location)
       ),
     );
 

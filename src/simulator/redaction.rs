@@ -4,7 +4,9 @@ use serde_json::{Number, Value};
 
 use crate::metering::MAX_NUMBER_BYTES;
 use crate::ocpp::{BootReason, OcppVersion, StopReason};
-use crate::sensitive::{REDACTED_VALUE, redact_text_secrets};
+use crate::sensitive::{
+  REDACTED_VALUE, redact_text_secrets, redact_transfer_location,
+};
 
 use super::{
   OcppFrame, build_call, build_call_error, build_call_result,
@@ -19,28 +21,34 @@ pub(in crate::simulator) fn sanitized_trace_frame_text(text: &str) -> String {
   )
 }
 
-/// Masks recognized sensitive fields in trace payloads and error details.
-/// Error descriptions pass through unchanged.
+/// Redacts individual frame fields before serializing the trace as JSON.
 pub(in crate::simulator) fn sanitized_trace_frame(frame: &OcppFrame) -> String {
   match frame {
     OcppFrame::Call {
       message_id,
       action,
       payload,
-    } => build_call(message_id, action, &redact_call_payload(action, payload)),
+    } => build_call(
+      &redact_text_secrets(message_id),
+      &redact_text_secrets(action),
+      &redact_call_payload(action, payload),
+    ),
     OcppFrame::CallResult {
       message_id,
       payload,
-    } => build_call_result(message_id, &redact_sensitive_fields(payload)),
+    } => build_call_result(
+      &redact_text_secrets(message_id),
+      &redact_sensitive_fields(payload),
+    ),
     OcppFrame::CallError {
       message_id,
       code,
       description,
       details,
     } => build_call_error(
-      message_id,
-      code,
-      description,
+      &redact_text_secrets(message_id),
+      &redact_text_secrets(code),
+      &redact_text_secrets(description),
       &redact_sensitive_fields(details),
     ),
     OcppFrame::CallResultError {
@@ -49,21 +57,27 @@ pub(in crate::simulator) fn sanitized_trace_frame(frame: &OcppFrame) -> String {
       description,
       details,
     } => build_call_result_error(
-      message_id,
-      code,
-      description,
+      &redact_text_secrets(message_id),
+      &redact_text_secrets(code),
+      &redact_text_secrets(description),
       &redact_sensitive_fields(details),
     ),
     OcppFrame::Send {
       message_id,
       action,
       payload,
-    } => json!([6, message_id, action, redact_call_payload(action, payload)])
-      .to_string(),
+    } => json!([
+      6,
+      redact_text_secrets(message_id),
+      redact_text_secrets(action),
+      redact_call_payload(action, payload)
+    ])
+    .to_string(),
     OcppFrame::Unsupported {
       message_type,
       message_id,
-    } => json!([message_type, message_id]).to_string(),
+    } => json!([message_type, message_id.as_deref().map(redact_text_secrets)])
+      .to_string(),
   }
 }
 
@@ -157,10 +171,23 @@ fn redact_sensitive_fields(value: &Value) -> Value {
           let redacted_value =
             if is_secret_variable(key) || is_token_field(key, value) {
               Value::String(REDACTED_VALUE.to_string())
+            } else if matches!(key.as_str(), "location" | "remoteLocation")
+              && !(key == "location"
+                && value
+                  .as_str()
+                  .and_then(crate::ocpp::MeterValueLocation::parse)
+                  .is_some())
+            {
+              // Meter readings use named locations. Transfer locations can
+              // contain signed queries even in requests rejected by validation.
+              Value::String(value.as_str().map_or_else(
+                || REDACTED_VALUE.to_owned(),
+                redact_transfer_location,
+              ))
             } else {
               redact_sensitive_fields(value)
             };
-          (key.clone(), redacted_value)
+          (redact_text_secrets(key), redacted_value)
         })
         .collect(),
     ),

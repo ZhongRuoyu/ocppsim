@@ -284,6 +284,107 @@ async fn trace_frames_redacts_change_configuration_authorization_key() {
 }
 
 #[tokio::test]
+async fn trace_frames_mask_ftps_credentials_before_transfer_validation() {
+  let url = "FtPs://alice:private@example.test/log?token=confidential";
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let log = json!({
+      "logType": "SecurityLog", "requestId": 1,
+      "log": {"remoteLocation": url}
+    });
+    let firmware = json!({
+      "requestId": 2,
+      "firmware": {
+        "location": url, "retrieveDateTime": now_timestamp(),
+        "signingCertificate": "certificate", "signature": "signature"
+      }
+    });
+    let mut calls = vec![("GetLog", log)];
+    if protocol == OcppVersion::V1_6 {
+      calls.push(("GetDiagnostics", json!({"location": url})));
+      calls.push(("SignedUpdateFirmware", firmware));
+    } else {
+      calls.push(("UpdateFirmware", firmware));
+    }
+    for (action, payload) in calls {
+      let frame = build_call("upload", action, &payload);
+      let (response, station, events) =
+        capture_ws_text_response_with_events(protocol, frame).await;
+      let OcppFrame::CallResult { payload, .. } = response else {
+        panic!("expected a transfer response for {action}");
+      };
+      if action == "GetDiagnostics" {
+        assert_eq!(payload, json!({}));
+      } else {
+        assert_eq!(payload["status"], "Rejected");
+      }
+      assert!(station.queue.is_empty());
+      for secret in ["alice", "private", "confidential"] {
+        assert_trace_redacted(&events, secret);
+      }
+      assert_log_contains(&events, "<redacted>@example.test/log");
+    }
+  }
+}
+
+#[tokio::test]
+async fn signed_transfer_queries_are_omitted_from_traces_and_handler_logs() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let url = "https://example.test/log?X-Amz-Signature=aws-secret&sig=azure-secret&other=custom-secret";
+    let frame = build_call(
+      "upload",
+      "GetLog",
+      &json!({
+        "logType": "SecurityLog", "requestId": 1, "log": {"remoteLocation": url}
+      }),
+    );
+    let (response, _, events) =
+      capture_ws_text_response_with_events(protocol, frame).await;
+    assert!(matches!(response, OcppFrame::CallResult { payload, .. }
+      if payload["status"] == "Accepted"));
+    assert_log_contains(&events, "https://example.test/log");
+    for event in events {
+      if let Diagnostic::Log { message, .. } = event {
+        assert!(!message.contains("secret"), "{message}");
+      }
+    }
+  }
+}
+
+#[test]
+fn trace_masks_whole_transfer_urls_even_when_malformed() {
+  for location in [
+    "//user:private@example.test/file?token=secret",
+    "ftps://user:private phrase@example.test/file?token=secret",
+    "ftps://user:private@example.test:bad/file?token=secret",
+    "ftps://example.test/?next=ftps://user:private@example.test/?token=secret",
+  ] {
+    let frame =
+      build_call("log", "GetDiagnostics", &json!({ "location": location }));
+    let trace = sanitized_trace_frame_text(&frame);
+    assert!(trace.contains("<redacted>"));
+    assert!(!trace.contains("private"));
+    assert!(!trace.contains("phrase"));
+    assert!(!trace.contains("secret"));
+  }
+}
+
+#[tokio::test]
+async fn error_logs_redact_free_text_before_serializing_the_trace() {
+  let description = r#"Upload https://example.test/?token="sample value""#;
+  let details = json!({"location":"https://example.test/file?ticket=example"});
+  for kind in [4, 5] {
+    let frame = json!([kind, "msg", "GenericError", description, details]);
+    let events =
+      capture_ws_text_events(OcppVersion::V2_1, frame.to_string()).await;
+    let expected = json!([kind, "msg", "GenericError", "Upload <redacted>",
+      {"location":"https://example.test/file"}]);
+    assert_log_contains(&events, &expected.to_string());
+    assert_log_contains(&events, "msg GenericError Upload <redacted>");
+    assert_trace_redacted(&events, "sample value");
+  }
+}
+
+#[tokio::test]
 async fn trace_frames_redacts_call_error_details() {
   let password = "0123456789abcdef0123456789abcdef";
   let frame = json!([

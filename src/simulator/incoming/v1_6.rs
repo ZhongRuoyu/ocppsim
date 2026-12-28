@@ -17,7 +17,7 @@ use super::request::{
   DataTransferRequestV1_6, ReserveNowRequestV1_6, SendLocalListRequestV1_6,
   SetChargingProfileRequestV1_6, UnlockConnectorRequestV1_6,
 };
-use crate::sensitive::redact_url_secrets;
+use crate::sensitive::redact_transfer_location;
 
 impl Engine {
   /// Builds `GetConfiguration.conf` data for OCPP 1.6.
@@ -120,7 +120,7 @@ impl Engine {
       LogLevel::Info,
       format!(
         "Received GetDiagnostics request for {}",
-        redact_url_secrets(location)
+        redact_transfer_location(location)
       ),
     );
     if !self.supports_file_transfer_location(location)

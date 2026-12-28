@@ -19,7 +19,7 @@ use super::request::{
   SetChargingProfileRequest_V2_X, UnlockConnectorRequest_V2_X,
   UpdateFirmwareRequest_V2_X, optional_string_field,
 };
-use crate::sensitive::redact_url_secrets;
+use crate::sensitive::redact_transfer_location;
 
 impl Engine {
   /// Handles `ChangeAvailability.req` for OCPP 2.x.
@@ -60,7 +60,7 @@ impl Engine {
       LogLevel::Info,
       format!(
         "Received GetLog request for {}",
-        redact_url_secrets(location)
+        redact_transfer_location(location)
       ),
     );
     if !self.supports_file_transfer_location(location)

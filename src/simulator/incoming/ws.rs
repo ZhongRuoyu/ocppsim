@@ -78,7 +78,7 @@ impl Engine {
         let frame = frame_supported_for_protocol(self.config.protocol, frame);
         self.observe_frame(Direction::Incoming, &frame);
         if self.config.trace_frames {
-          self.log(LogLevel::Rx, sanitized_trace_frame(&frame));
+          self.log_trace(LogLevel::Rx, sanitized_trace_frame(&frame));
         }
         self.begin_incoming(&frame);
         let result = self.handle_parsed_ws_frame(frame, write).await;
@@ -206,7 +206,7 @@ impl Engine {
       format!("CALLERROR {message_id} {code} {description}"),
     );
     if self.config.trace_frames {
-      self.log(
+      self.log_trace(
         LogLevel::Rx,
         format!("CALLERROR details={}", sanitized_trace_details(details)),
       );
@@ -362,7 +362,7 @@ impl Engine {
       format!("Received CALLRESULTERROR {message_id} {code} {description}"),
     );
     if self.config.trace_frames {
-      self.log(
+      self.log_trace(
         LogLevel::Warn,
         format!(
           "CALLRESULTERROR details={}",
@@ -384,7 +384,7 @@ impl Engine {
       format!("Received SEND {message_id} {action} (no response expected)"),
     );
     if self.config.trace_frames {
-      self.log(
+      self.log_trace(
         LogLevel::Rx,
         format!("SEND payload={}", sanitized_trace_payload(action, payload)),
       );

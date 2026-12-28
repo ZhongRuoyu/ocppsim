@@ -303,7 +303,7 @@ impl TerminalApp {
   /// Applies one simulator UI event to the terminal state.
   pub fn apply(&mut self, event: UiEvent) {
     match event {
-      UiEvent::Log { level, message } => self.push_log(level, message),
+      UiEvent::Log { level, message } => self.append_log(level, &message),
       UiEvent::RuntimeState(state) => self.apply_runtime_state(state),
       UiEvent::Snapshot(snapshot) => self.push_snapshot(snapshot),
     }
@@ -790,14 +790,17 @@ impl TerminalApp {
     )
   }
 
-  /// Pushes one or more log lines to memory and optional file sink.
+  /// Redacts free-form terminal text before passing it to the log sinks.
+  fn push_log<S: Into<String>>(&mut self, level: LogLevel, message: S) {
+    self.append_log(level, &redact_text_secrets(&message.into()));
+  }
+
+  /// Appends redacted terminal text or an already sanitized simulator log.
   ///
   /// Multi-line messages are split so each line gets its own timestamped
   /// entry. On file write failure, file logging is disabled and an error line
   /// is appended to pending terminal output.
-  fn push_log<S: Into<String>>(&mut self, level: LogLevel, message: S) {
-    let message = message.into();
-    let message = redact_text_secrets(&message);
+  fn append_log(&mut self, level: LogLevel, message: &str) {
     let mut sink_error: Option<String> = None;
 
     for line in message.lines() {
@@ -978,7 +981,7 @@ mod tests {
   };
 
   use super::render::layout::display_width;
-  use super::{InputAction, TerminalApp};
+  use super::{InputAction, LogLevel, TerminalApp};
 
   static TEMP_LOG_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1067,6 +1070,35 @@ mod tests {
     assert!(content.contains("[ERROR] oops"));
 
     let _ = std::fs::remove_file(path);
+  }
+
+  #[test]
+  fn masks_ftps_credentials_in_terminal_and_file_logs() {
+    let path = temp_log_path();
+    let mut app = TerminalApp::new(OcppVersion::V1_6);
+    app.enable_log_path(&path).unwrap();
+    app
+      .push_info("Upload FtPs://user:private@example.test/?token=confidential");
+    app.push_error(r#"Upload https://example.test/?token="sample value""#);
+    let trace = r#"[3,"msg",{"location":"https://example.test/file"}]"#;
+    app.apply(UiEvent::Log {
+      level: LogLevel::Rx,
+      message: trace.to_owned(),
+    });
+    let file = std::fs::read_to_string(&path).unwrap();
+    let terminal = app.drain_pending_logs();
+    std::fs::remove_file(path).unwrap();
+    let expected = [
+      "Upload ftps://<redacted>@example.test/?token=<redacted>",
+      "Upload <redacted>",
+      trace,
+    ];
+    assert_eq!(terminal.len(), expected.len());
+    for (entry, text) in terminal.iter().zip(expected) {
+      assert_eq!(entry.message, text);
+      assert!(file.lines().any(|line| line.ends_with(text)));
+    }
+    assert!(!file.contains("sample value"));
   }
 
   #[test]

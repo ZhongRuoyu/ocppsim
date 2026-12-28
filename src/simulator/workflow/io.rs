@@ -169,7 +169,7 @@ impl Engine {
       self.observe_frame(crate::simulator::events::Direction::Outgoing, &frame);
     }
     if self.config.trace_frames {
-      self.log(level, sanitized_trace_frame_text(&text));
+      self.log_trace(level, sanitized_trace_frame_text(&text));
     } else {
       self.log(level, summary);
     }
@@ -261,6 +261,14 @@ impl Engine {
       pending_reconnect: self.security.pending_reconnect.is_some(),
     };
     let _ = self.diagnostics.send(Diagnostic::RuntimeState(state));
+  }
+
+  /// Emits a trace whose fields were redacted before JSON serialization.
+  pub(in crate::simulator) fn log_trace(&self, level: LogLevel, text: String) {
+    let _ = self.diagnostics.send(Diagnostic::Log {
+      level,
+      message: crate::sensitive::escape_control_characters(text),
+    });
   }
 
   /// Emits one sanitized diagnostic log entry.

@@ -47,6 +47,11 @@ full PKI validation, OCSP/CRL checks, real CSR generation, firmware binary
 verification, or file transfer.
 Known password, ID token, and URL-contained credential values are redacted from
 trace-frame logs in both directions.
+Transfer logs and traces omit URL queries and fragments, including credentials
+for presigned uploads and downloads.
+In free-text diagnostics, a quote within a URL can make the end of a
+credential ambiguous. The simulator omits the rest of that text field.
+Frame traces redact fields before serializing them as JSON.
 The original OCPP 1.6 `UpdateFirmware` request is rejected with CALLERROR
 `NotSupported`; whitepaper firmware tests should use `SignedUpdateFirmware`.
 
