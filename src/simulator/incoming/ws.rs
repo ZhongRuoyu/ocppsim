@@ -4,7 +4,9 @@ use std::collections::btree_map::Entry;
 
 use futures_util::SinkExt;
 
-use crate::ocpp::{OcppMessageTypeId, checked_error_description};
+use crate::ocpp::{
+  OcppMessageTypeId, checked_error_description, parse_frame_for_protocol,
+};
 use crate::simulator::events::{Direction, EventKind};
 use crate::simulator::observation::pending_request;
 
@@ -12,8 +14,8 @@ use super::super::support::{boot_interval_seconds, payload_integer};
 use super::super::{
   BootRegistrationStatus, Engine, LogLevel, MAX_INBOUND_MESSAGE_IDS, Message,
   OcppErrorCode, OcppFrame, OcppVersion, PendingContext, Result, Value,
-  WsMessageSink, anyhow, build_call_error, json, parse_frame,
-  sanitized_trace_details, sanitized_trace_frame, sanitized_trace_payload,
+  WsMessageSink, anyhow, build_call_error, json, sanitized_trace_details,
+  sanitized_trace_frame, sanitized_trace_payload,
 };
 use super::request::CompositeScheduleRequestV1_6;
 
@@ -73,9 +75,8 @@ impl Engine {
     text: String,
     write: &mut impl WsMessageSink,
   ) -> Result<()> {
-    match parse_frame(&text) {
+    match parse_frame_for_protocol(self.config.protocol, &text) {
       Ok(frame) => {
-        let frame = frame_supported_for_protocol(self.config.protocol, frame);
         self.observe_frame(Direction::Incoming, &frame);
         if self.config.trace_frames {
           self.log_trace(LogLevel::Rx, sanitized_trace_frame(&frame));
@@ -174,11 +175,14 @@ impl Engine {
         message_type,
         message_id,
       } => {
-        let id = message_id.unwrap_or_else(|| "-1".to_string());
         self.log(
           LogLevel::Warn,
           format!("Unsupported message type {message_type}."),
         );
+        if self.config.protocol == OcppVersion::V1_6 {
+          return Ok(());
+        }
+        let id = message_id.unwrap_or_else(|| "-1".to_string());
         let error = build_call_error(
           &id,
           OcppErrorCode::MessageTypeNotSupported.as_str(),
@@ -708,26 +712,4 @@ fn incoming_request_validator_cache_key(
 /// Combines subprotocol and action to isolate cached schemas by version.
 fn incoming_validator_cache_key(protocol: OcppVersion, action: &str) -> String {
   format!("{}:{action}", protocol.subprotocol())
-}
-
-/// Treats SEND and CALLRESULTERROR as unsupported before OCPP 2.1.
-fn frame_supported_for_protocol(
-  protocol: OcppVersion,
-  frame: OcppFrame,
-) -> OcppFrame {
-  if protocol == OcppVersion::V2_1 {
-    return frame;
-  }
-
-  match frame {
-    OcppFrame::CallResultError { message_id, .. } => OcppFrame::Unsupported {
-      message_type: OcppMessageTypeId::CallResultError.value(),
-      message_id: Some(message_id),
-    },
-    OcppFrame::Send { message_id, .. } => OcppFrame::Unsupported {
-      message_type: OcppMessageTypeId::Send.value(),
-      message_id: Some(message_id),
-    },
-    _ => frame,
-  }
 }

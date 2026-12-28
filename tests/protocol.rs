@@ -1425,6 +1425,65 @@ async fn public_commands_correlate_boot_transactions_and_metering() {
 }
 
 #[tokio::test]
+async fn v1_6_ignores_unsupported_types_without_claiming_their_ids() {
+  for strict in [false, true] {
+    let settings = SimulatorSettings::builder()
+      .protocol(OcppVersion::V1_6)
+      .strict(strict);
+    let mut peer = Csms::connect_with(settings, 10).await;
+    let mut heartbeat = peer.handle.heartbeat().unwrap();
+    let request = peer.call("Heartbeat").await;
+    let id = request[1].as_str().unwrap();
+    for frame in [
+      json!([5, id, "GenericError", "", {}]),
+      json!([6, id, "Reset", {"type": "Hard"}]),
+      json!([99, id, {}]),
+      // An unrecognized type has no payload schema in this dialect.
+      json!([5, id]),
+      json!([6, id, false, []]),
+      json!([99, "x".repeat(37)]),
+      json!([99]),
+    ] {
+      peer.send(frame).await;
+    }
+
+    // The next reply must be for this CALL, with the same ID available
+    // independently for both the CSMS request and the pending heartbeat.
+    peer.send(json!([2, id, "ClearCache", {}])).await;
+    assert_eq!(peer.response(id).await["status"], "Accepted");
+    peer.reply(&request, json!({"currentTime": NOW})).await;
+    wait_operation(&mut heartbeat).await.unwrap();
+    let history = peer.finish().await;
+    let unsupported: Vec<_> = history
+      .iter()
+      .filter_map(|event| {
+        let EventKind::Protocol(message) = &event.kind else {
+          return None;
+        };
+        let MessageKind::Unsupported(kind) = message.kind else {
+          return None;
+        };
+        assert!(message.operation_id.is_none());
+        assert!(message.payload.is_none());
+        Some((kind, message.message_id.as_deref()))
+      })
+      .collect();
+    assert_eq!(
+      unsupported,
+      [
+        (5, Some(id)),
+        (6, Some(id)),
+        (99, Some(id)),
+        (5, Some(id)),
+        (6, Some(id)),
+        (99, None),
+        (99, None),
+      ]
+    );
+  }
+}
+
+#[tokio::test]
 async fn rejections_malformed_responses_and_call_errors_are_not_success() {
   let mut peer = Csms::connect(OcppVersion::V1_6, 100).await;
   for (payload, rejection) in [

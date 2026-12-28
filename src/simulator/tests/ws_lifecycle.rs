@@ -446,40 +446,32 @@ async fn trace_frames_redacts_send_payload() {
 }
 
 #[tokio::test]
-async fn older_protocol_rejects_call_result_error_message_type() {
-  let frame =
-    json!([5, "unsupported-message", "GenericError", "failed", {}]).to_string();
+async fn v2_x_rejects_unsupported_message_types() {
+  use OcppVersion::{V2_0_1, V2_1};
 
-  let (response, _, events) =
-    capture_ws_text_response_with_events(OcppVersion::V2_0_1, frame).await;
-
-  let OcppFrame::CallError {
-    message_id, code, ..
-  } = response
-  else {
-    panic!("expected CALLERROR frame");
-  };
-  assert_eq!(message_id, "unsupported-message");
-  assert_eq!(code, "MessageTypeNotSupported");
-  assert_log_contains(&events, "Unsupported message type 5.");
-}
-
-#[tokio::test]
-async fn older_protocol_rejects_send_message_type() {
-  let frame = json!([6, "unsupported-message", "SetVariables", {}]).to_string();
-
-  let (response, _, events) =
-    capture_ws_text_response_with_events(OcppVersion::V1_6, frame).await;
-
-  let OcppFrame::CallError {
-    message_id, code, ..
-  } = response
-  else {
-    panic!("expected CALLERROR frame");
-  };
-  assert_eq!(message_id, "unsupported-message");
-  assert_eq!(code, "MessageTypeNotSupported");
-  assert_log_contains(&events, "Unsupported message type 6.");
+  for (protocol, frame) in [
+    (V2_0_1, json!([5, "id", "GenericError", "failed", {}])),
+    (V2_0_1, json!([6, "id", "SetVariables", {}])),
+    (V2_0_1, json!([5, "id"])),
+    (V2_0_1, json!([6, "id", false, []])),
+    (V2_0_1, json!([99, "id"])),
+    (V2_1, json!([99, "id"])),
+  ] {
+    let (response, _, events) =
+      capture_ws_text_response_with_events(protocol, frame.to_string()).await;
+    let OcppFrame::CallError {
+      message_id, code, ..
+    } = response
+    else {
+      panic!("expected CALLERROR frame");
+    };
+    assert_eq!(message_id, "id");
+    assert_eq!(code, "MessageTypeNotSupported");
+    assert_log_contains(
+      &events,
+      &format!("Unsupported message type {}.", frame[0]),
+    );
+  }
 }
 
 #[tokio::test]

@@ -2848,28 +2848,67 @@ pub enum OcppFrame {
   },
 }
 
-/// Parses raw JSON text into a typed OCPP frame.
+/// Parses a frame using all known message types for inspection and tracing.
+pub fn parse_frame(text: &str) -> Result<OcppFrame, String> {
+  parse_frame_for_protocol(OcppVersion::V2_1, text)
+}
+
+/// Parses a frame using the message types of the negotiated dialect.
 ///
 /// Expected input is an OCPP-J array frame. The function validates shape and
 /// basic field types. Null response payloads and error details are retained
 /// for validation.
-pub fn parse_frame(text: &str) -> Result<OcppFrame, String> {
+pub fn parse_frame_for_protocol(
+  protocol: OcppVersion,
+  text: &str,
+) -> Result<OcppFrame, String> {
   let value: Value =
     serde_json::from_str(text).map_err(|err| format!("Invalid JSON: {err}"))?;
   let array = value
     .as_array()
     .ok_or_else(|| "OCPP frame must be a JSON array.".to_string())?;
-  if array.len() < 2 {
-    return Err("OCPP frame is too short.".to_string());
-  }
-
-  let message_type = array[0]
+  let message_type = array
+    .first()
+    .ok_or_else(|| "OCPP frame is too short.".to_string())?
     .as_i64()
     .ok_or_else(|| "MessageTypeId must be an integer.".to_string())?;
-  let message_id = array[1].as_str().map(validate_message_id).transpose()?;
+  // Ignore unsupported payloads before applying any later dialect's schema.
+  let kind =
+    OcppMessageTypeId::from_i64(message_type).filter(|kind| match kind {
+      OcppMessageTypeId::CallResultError | OcppMessageTypeId::Send => {
+        protocol == OcppVersion::V2_1
+      }
+      _ => true,
+    });
+  let id = array.get(1).and_then(Value::as_str);
+  let message_id = if kind.is_none() && protocol == OcppVersion::V1_6 {
+    // OCPP 1.6 has no error response for an unknown type. Recover a valid
+    // ID for observations only, even if the rest of the frame is missing.
+    id.and_then(|id| validate_message_id(id).ok())
+  } else {
+    if array.len() < 2 {
+      return Err("OCPP frame is too short.".to_string());
+    }
+    id.map(validate_message_id).transpose()?
+  };
 
-  match OcppMessageTypeId::from_i64(message_type) {
-    Some(OcppMessageTypeId::Call | OcppMessageTypeId::Send) => {
+  match kind {
+    Some(kind) => parse_known_frame(kind, message_id, array),
+    None => Ok(OcppFrame::Unsupported {
+      message_type,
+      message_id,
+    }),
+  }
+}
+
+/// Validates the shape and fields of a supported message type.
+fn parse_known_frame(
+  kind: OcppMessageTypeId,
+  message_id: Option<String>,
+  array: &[Value],
+) -> Result<OcppFrame, String> {
+  match kind {
+    OcppMessageTypeId::Call | OcppMessageTypeId::Send => {
       if array.len() != 4 {
         return Err(format!(
           "CALL/SEND frame must have 4 items, got {}.",
@@ -2883,9 +2922,7 @@ pub fn parse_frame(text: &str) -> Result<OcppFrame, String> {
         .ok_or_else(|| "Action must be a string.".to_string())?
         .to_string();
       let payload = parse_payload_object(&array[3])?;
-      if OcppMessageTypeId::from_i64(message_type)
-        == Some(OcppMessageTypeId::Call)
-      {
+      if kind == OcppMessageTypeId::Call {
         Ok(OcppFrame::Call {
           message_id: parsed_id,
           action,
@@ -2899,7 +2936,7 @@ pub fn parse_frame(text: &str) -> Result<OcppFrame, String> {
         })
       }
     }
-    Some(OcppMessageTypeId::CallResult) => {
+    OcppMessageTypeId::CallResult => {
       if array.len() != 3 {
         return Err(format!(
           "CALLRESULT frame must have 3 items, got {}.",
@@ -2914,7 +2951,7 @@ pub fn parse_frame(text: &str) -> Result<OcppFrame, String> {
         payload,
       })
     }
-    Some(OcppMessageTypeId::CallError | OcppMessageTypeId::CallResultError) => {
+    OcppMessageTypeId::CallError | OcppMessageTypeId::CallResultError => {
       if array.len() != 5 {
         return Err(format!(
           "CALLERROR frame must have 5 items, got {}.",
@@ -2932,9 +2969,7 @@ pub fn parse_frame(text: &str) -> Result<OcppFrame, String> {
         .ok_or_else(|| "ErrorDescription must be a string.".to_string())?
         .to_string();
       let details = parse_nullable_object(&array[4])?;
-      if OcppMessageTypeId::from_i64(message_type)
-        == Some(OcppMessageTypeId::CallError)
-      {
+      if kind == OcppMessageTypeId::CallError {
         Ok(OcppFrame::CallError {
           message_id: parsed_id,
           code,
@@ -2950,10 +2985,6 @@ pub fn parse_frame(text: &str) -> Result<OcppFrame, String> {
         })
       }
     }
-    None => Ok(OcppFrame::Unsupported {
-      message_type,
-      message_id,
-    }),
   }
 }
 
@@ -3056,6 +3087,7 @@ mod tests {
     OcppFrame, OcppVersion, ReadingContext, RejectionStatus, ResponseStatus,
     SampledValueFormat, StatusNotificationErrorCode, StopReason,
     TransactionTriggerReason, VariableAttributeType, build_call, parse_frame,
+    parse_frame_for_protocol,
   };
 
   #[test]
@@ -3494,10 +3526,22 @@ mod tests {
   #[test]
   /// Verifies malformed OCPP-J frames fail before dispatch.
   fn parser_rejects_invalid_frame_shapes() {
-    assert!(parse_frame(r#"{"messageTypeId":2}"#).is_err());
-    assert!(parse_frame(r#"[2,"m1","Heartbeat"]"#).is_err());
-    assert!(parse_frame(r#"[3,"m1",[]]"#).is_err());
-    assert!(parse_frame(r#"[4,"m1","Error",{},{}]"#).is_err());
+    for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1]
+    {
+      for frame in [
+        r#"{"messageTypeId":2}"#,
+        r#"["99","m1"]"#,
+        "[2]",
+        r#"[2,"m1","Heartbeat"]"#,
+        r#"[3,"m1",[]]"#,
+        r#"[4,"m1","Error",{},{}]"#,
+      ] {
+        assert!(parse_frame_for_protocol(protocol, frame).is_err());
+      }
+    }
+    for frame in [r#"[5,"id"]"#, r#"[6,"id",false,[]]"#] {
+      assert!(parse_frame_for_protocol(OcppVersion::V2_1, frame).is_err());
+    }
   }
 
   #[test]
