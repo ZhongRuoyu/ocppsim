@@ -892,6 +892,36 @@ fn registration_tracks_the_current_password_across_profile_changes() {
 }
 
 #[test]
+fn profile_password_changes_follow_the_wire_encoding() {
+  use OcppVersion::{V1_6, V2_0_1, V2_1};
+
+  let password = "0123456789abcdef0123456789abcdef";
+  let upper = password.to_ascii_uppercase();
+  for (protocol, next, needs_boot) in [
+    (V1_6, upper.as_str(), false),
+    (V1_6, "1123456789abcdef0123456789abcdef", true),
+    (V2_0_1, upper.as_str(), true),
+    (V2_1, upper.as_str(), true),
+  ] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    let mut target = connection_config_for_state_tests(protocol);
+    target.security_profile = Some(1);
+    target.basic_auth_password = Some(password.into());
+    station.apply_connection_config(target.clone());
+    station.enqueue_boot_notification().unwrap();
+    station.queue.clear();
+    station.boot_registration_status = BootRegistrationStatus::Accepted;
+
+    target.basic_auth_password = Some(next.into());
+    station.apply_connection_config(target);
+    assert_eq!(
+      station.should_enqueue_boot_on_connect().unwrap(),
+      needs_boot
+    );
+  }
+}
+
+#[test]
 fn protocol_security_scope_changes_reset_boot_registration_state() {
   let mut simulator = simulator_for_tests();
   simulator

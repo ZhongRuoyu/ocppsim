@@ -119,6 +119,16 @@ impl Csms {
       .unwrap();
     let protocol = settings.protocol();
     let (simulator, events) = Simulator::start(settings).unwrap();
+    Self::connect_started(listener, protocol, simulator, events).await
+  }
+
+  /// Connects a running station after any offline configuration writes.
+  async fn connect_started(
+    listener: TcpListener,
+    protocol: OcppVersion,
+    simulator: Simulator,
+    events: Events,
+  ) -> Self {
     let handle = simulator.handle().clone();
     let mut connect = handle.connect().unwrap();
     let socket = Self::accept(&listener, protocol).await;
@@ -1160,6 +1170,121 @@ async fn cached_registration_replays_unacknowledged_security_events() {
       .exchange(beat, "Heartbeat", json!({"currentTime": NOW}))
       .await;
     peer.simulator.shutdown().await.unwrap();
+  }
+}
+
+#[tokio::test]
+async fn reapplying_the_password_keeps_an_in_flight_stop_on_its_connection() {
+  let password = "0123456789abcdef0123456789abcdef";
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let settings = SimulatorSettings::builder()
+      .protocol(protocol)
+      .security_profile(1)
+      .basic_auth_password(password);
+    let mut peer = Csms::connect_with(settings, 10).await;
+    let _ = peer.start_local_transaction(protocol).await;
+    let mut stop = peer.handle.stop_transaction_online(1, None).unwrap();
+    let (action, key) = if protocol == OcppVersion::V1_6 {
+      ("StopTransaction", ConfigurationKey::AuthorizationKey)
+    } else {
+      ("TransactionEvent", ConfigurationKey::BasicAuthPassword)
+    };
+    let request = peer.call(action).await;
+
+    let mut write = peer.handle.set_configuration(key, password).unwrap();
+    assert_eq!(
+      wait_operation(&mut write).await.unwrap(),
+      OperationOutcome::Local
+    );
+    let snapshot = peer.handle.observations().snapshot();
+    assert!(!snapshot.pending_reconnect);
+    assert_eq!(
+      snapshot.registration,
+      Some(BootRegistrationStatus::Accepted)
+    );
+    let pending = snapshot.pending.expect("the stop remains pending");
+    assert_eq!(pending.message_id, request[1]);
+
+    peer.reply(&request, json!({})).await;
+    wait_operation(&mut stop).await.unwrap();
+    assert!(
+      peer.handle.observations().snapshot().connectors[&1]
+        .transaction
+        .is_none()
+    );
+    peer.finish().await;
+  }
+}
+
+#[tokio::test]
+async fn equivalent_v1_6_keys_preserve_the_original_boot_retry_deadline() {
+  let protocol = OcppVersion::V1_6;
+  let interval = Duration::from_hours(1);
+  let key = "0123456789abcdef0123456789abcdef";
+  let upper = key.to_ascii_uppercase();
+  for (status, expected) in [
+    ("Rejected", BootRegistrationStatus::Rejected),
+    ("Pending", BootRegistrationStatus::Pending),
+  ] {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let profile = SimulatorSettings::builder()
+      .connection(format!("ws://{address}/ocpp"), "CP-TEST")
+      .protocol(protocol)
+      .security_profile(1);
+    let settings = profile.clone().basic_auth_password(key).build().unwrap();
+    let (simulator, events) = Simulator::start(settings).unwrap();
+    let mut write = simulator
+      .handle()
+      .set_configuration(ConfigurationKey::AuthorizationKey, &upper)
+      .unwrap();
+    wait_operation(&mut write).await.unwrap();
+
+    let mut peer =
+      Csms::connect_started(listener, protocol, simulator, events).await;
+    let boot = peer.call("BootNotification").await;
+    peer
+      .reply(
+        &boot,
+        json!({
+          "status": status, "currentTime": NOW, "interval": interval.as_secs()
+        }),
+      )
+      .await;
+    peer.expect_registration(expected).await;
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+
+    // Reapplying the written key halfway through the wait must neither
+    // trigger an early boot nor start a fresh one-hour interval.
+    tokio::time::pause();
+    tokio::time::advance(interval / 2).await;
+    tokio::time::resume();
+    let target = profile.basic_auth_password(&upper).build().unwrap();
+    let mut connect = peer.handle.connect_with(target).unwrap();
+    peer.socket = Csms::accept(&peer.listener, protocol).await;
+    wait_operation(&mut connect).await.unwrap();
+    let snapshot = peer.handle.observations().snapshot();
+    assert_eq!(snapshot.registration, Some(expected));
+    assert!(snapshot.pending.is_none());
+    let mut early = peer.handle.boot().unwrap();
+    assert_eq!(
+      wait_operation(&mut early).await.unwrap_err().kind(),
+      ErrorKind::Unavailable
+    );
+
+    tokio::time::pause();
+    tokio::time::advance(interval / 2).await;
+    tokio::time::resume();
+    let retry = peer.frame().await;
+    assert_eq!(retry[2], "BootNotification");
+    peer.reply(&retry, boot_response()).await;
+    peer
+      .expect_registration(BootRegistrationStatus::Accepted)
+      .await;
+    let history = peer.finish().await;
+    assert!(!history.iter().any(|event| {
+      matches!(event.kind, EventKind::RegistrationChanged(None))
+    }));
   }
 }
 

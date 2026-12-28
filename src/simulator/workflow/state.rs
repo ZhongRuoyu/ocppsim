@@ -101,7 +101,7 @@ impl Engine {
     Some(status)
   }
 
-  /// Updates the masked password aliases and requests a reconnect.
+  /// Records every accepted write and reconnects when the password changes.
   fn set_basic_auth_password(
     &mut self,
     value: &str,
@@ -110,20 +110,22 @@ impl Engine {
     if !is_valid_basic_auth_password(self.config.protocol, value) {
       return ResponseStatus::Rejected;
     }
-    if self.security.basic_auth_password.as_deref() != Some(value) {
-      self.security.basic_auth_password = Some(value.to_string());
-      self
-        .config
-        .basic_auth_password
-        .clone_from(&self.security.basic_auth_password);
-      self.reset_boot_registration_state();
-    }
     for key in [
       ConfigurationKey::AuthorizationKey,
       ConfigurationKey::BasicAuthPassword,
     ] {
       self.update_configuration_value(key, "", origin);
     }
+
+    if self.matches_basic_auth_password(Some(value)) {
+      return ResponseStatus::Accepted;
+    }
+    self.security.basic_auth_password = Some(value.to_string());
+    self
+      .config
+      .basic_auth_password
+      .clone_from(&self.security.basic_auth_password);
+    self.reset_boot_registration_state();
     if origin == ConfigurationOrigin::Csms {
       self.record_security_event(
         SecurityEventType::ReconfigurationOfSecurityParameters,

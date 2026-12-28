@@ -733,6 +733,47 @@ fn security_event_limit_drops_oldest_unsent_event_when_full() {
 }
 
 #[test]
+fn repeated_password_writes_only_update_the_masked_origins() {
+  use ConfigurationKey::{AuthorizationKey, BasicAuthPassword};
+  use ConfigurationOrigin::{Csms, Local};
+
+  let password = "0123456789abcdef0123456789abcdef";
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    station
+      .set_local_configuration("AuthorizationKey", password)
+      .unwrap();
+    station.connected = true;
+    for (key, origin) in [(BasicAuthPassword, Csms), (AuthorizationKey, Local)]
+    {
+      assert_eq!(
+        station.set_configuration_value(key, password, origin),
+        ResponseStatus::Accepted
+      );
+      for alias in [AuthorizationKey, BasicAuthPassword] {
+        assert_eq!(station.configuration[&alias].origin, origin);
+        assert_eq!(station.configuration[&alias].value, "");
+      }
+      assert!(station.security.pending_reconnect.is_none());
+      assert!(station.security.events.is_empty());
+    }
+
+    // A case change only affects the password bytes in 2.x. A repeated
+    // write must leave any reconnect already requested by the batch intact.
+    let upper = password.to_ascii_uppercase();
+    for key in [AuthorizationKey, BasicAuthPassword] {
+      assert_eq!(
+        station.set_configuration_value(key, &upper, Csms),
+        ResponseStatus::Accepted
+      );
+      let changed = protocol != OcppVersion::V1_6;
+      assert_eq!(station.security.pending_reconnect.is_some(), changed);
+      assert_eq!(station.security.events.len(), usize::from(changed));
+    }
+  }
+}
+
+#[test]
 fn security_configuration_changes_request_reconnect_when_connected() {
   let mut simulator = simulator_for_tests();
   simulator.connected = true;

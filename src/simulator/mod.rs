@@ -1,7 +1,6 @@
 //! Runs the charge point and exposes commands, receipts, and observations.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -103,29 +102,6 @@ const MAX_INBOUND_MESSAGE_IDS: usize = 100_000;
 const DEFAULT_BOOT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// Caps retry delays at OCPP's signed 32-bit limit to avoid timer overflow.
 const MAX_BOOT_RETRY_INTERVAL: Duration = Duration::from_secs(0x7fff_ffff);
-
-/// Connection settings whose changes invalidate prior boot registration.
-#[derive(PartialEq, Eq)]
-struct BootRegistrationScope {
-  /// CSMS WebSocket URL before appending the charge point ID.
-  ws_url: Option<String>,
-  /// Charge point identity used when connecting to the CSMS.
-  cp_id: Option<String>,
-  /// Whether to append the identity as a URL path segment.
-  append_cp_id: bool,
-  /// OCPP version used for negotiation and message encoding.
-  protocol: OcppVersion,
-  /// OCPP profile governing transport and authentication.
-  security_profile: Option<u8>,
-  /// Credential for HTTP Basic authentication.
-  basic_auth_password: Option<String>,
-  /// Path to the CA certificates used to verify the CSMS.
-  ca_cert_path: Option<PathBuf>,
-  /// Path to the client certificate chain for mutual TLS.
-  client_cert_path: Option<PathBuf>,
-  /// Path to the private key for the client certificate.
-  client_key_path: Option<PathBuf>,
-}
 
 /// Common interface for WebSocket writers and test sinks.
 pub(in crate::simulator) trait WsMessageSink:
@@ -1212,7 +1188,8 @@ impl Engine {
   /// Applies a connection target before opening the WebSocket.
   fn apply_connection_config(&mut self, config: SimulatorConnectionConfig) {
     self.snapshot_changes.all = true;
-    let previous_boot_scope = self.boot_registration_scope();
+    let protocol_changed = self.config.protocol != config.protocol;
+    let keep_registration = self.same_boot_registration_scope(&config);
     if !config.same_transaction_target(&self.config) {
       self.security.signing_requests.clear();
     }
@@ -1238,9 +1215,7 @@ impl Engine {
     self.security.security_profile = self.config.security_profile;
     self.security.basic_auth_password = self.config.basic_auth_password.clone();
     self.enforce_security_event_limit();
-    if self.config.protocol != config.protocol
-      || self.config.connectors != config.connectors
-    {
+    if protocol_changed || self.config.connectors != config.connectors {
       self.update_charging_limits(
         |_| false,
         |station| {
@@ -1249,13 +1224,13 @@ impl Engine {
         },
       );
     }
-    if previous_boot_scope != self.boot_registration_scope() {
+    if !keep_registration {
       self.reset_boot_registration_state();
     }
     self.apply_heartbeat_config(config.heartbeat_seconds);
     self.refresh_runtime_configuration_entries();
     self.log_config_warnings();
-    if previous_boot_scope.protocol != self.config.protocol {
+    if protocol_changed {
       self.reconcile_reservations_v1_6(false);
     }
     self.emit_snapshot();
@@ -1268,19 +1243,21 @@ impl Engine {
     }
   }
 
-  /// Captures the target and security settings used to compare registrations.
-  fn boot_registration_scope(&self) -> BootRegistrationScope {
-    BootRegistrationScope {
-      ws_url: self.config.ws_url.clone(),
-      cp_id: self.config.cp_id.clone(),
-      append_cp_id: self.config.append_cp_id,
-      protocol: self.config.protocol,
-      security_profile: self.config.security_profile,
-      basic_auth_password: self.config.basic_auth_password.clone(),
-      ca_cert_path: self.config.ca_cert_path.clone(),
-      client_cert_path: self.config.client_cert_path.clone(),
-      client_key_path: self.config.client_key_path.clone(),
-    }
+  /// Checks whether the target preserves registration and its retry deadline.
+  fn same_boot_registration_scope(
+    &self,
+    target: &SimulatorConnectionConfig,
+  ) -> bool {
+    let current = &self.config;
+    current.protocol == target.protocol
+      && current.ws_url.as_deref() == Some(target.ws_url.as_str())
+      && current.cp_id.as_deref() == Some(target.cp_id.as_str())
+      && current.append_cp_id == target.append_cp_id
+      && current.security_profile == target.security_profile
+      && self.matches_basic_auth_password(target.basic_auth_password.as_deref())
+      && current.ca_cert_path == target.ca_cert_path
+      && current.client_cert_path == target.client_cert_path
+      && current.client_key_path == target.client_key_path
   }
 
   /// Clears the boot payload and retry deadline and blocks ordinary traffic.
@@ -1452,7 +1429,7 @@ impl Engine {
               return Ok(outcome);
             }
             if profile != self.security.security_profile
-              || password != self.security.basic_auth_password {
+              || !self.matches_basic_auth_password(password.as_deref()) {
               self.publish_state();
               break;
             }

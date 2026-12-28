@@ -247,6 +247,19 @@ impl Engine {
     )
   }
 
+  /// Compares the password bytes used for HTTP Basic authentication.
+  pub(in crate::simulator) fn matches_basic_auth_password(
+    &self,
+    password: Option<&str>,
+  ) -> bool {
+    let current = self.security.basic_auth_password.as_deref();
+    match (self.config.protocol, current, password) {
+      // OCPP 1.6 encodes key bytes as hex. OCPP 2.x uses the text directly.
+      (OcppVersion::V1_6, Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+      _ => current == password,
+    }
+  }
+
   /// Builds the authorization header, decoding OCPP 1.6 keys from hexadecimal.
   pub(in crate::simulator) fn basic_auth_header(
     &self,
