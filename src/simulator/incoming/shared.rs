@@ -2,8 +2,8 @@
 
 use super::super::types::StoredChargingProfile;
 use super::super::{
-  ChargingRateUnit, ConnectorStatus, Engine, ResponseStatus, Result, Value,
-  anyhow, required_i64_field,
+  ChargingRateUnit, ConnectorStatus, Engine, OcppVersion, ResponseStatus,
+  Result, Value, anyhow, required_i64_field,
 };
 use super::request::{AvailabilityRequest, ConnectorTarget};
 
@@ -59,6 +59,19 @@ impl Engine {
       changed.push(connector);
     }
 
+    if matches!(request.target, ConnectorTarget::All) {
+      self.controller_inoperative_scheduled = scheduled;
+      if !scheduled
+        && self.controller_status != ConnectorStatus::Faulted
+        && self.controller_status != target_status
+      {
+        self.controller_status = target_status;
+        if self.config.protocol == OcppVersion::V1_6 {
+          self.enqueue_status_notification(0)?;
+        }
+      }
+    }
+    self.reconcile_reservations_v1_6(self.connected);
     for connector in changed {
       self.enqueue_status_notification(connector)?;
     }
@@ -77,6 +90,19 @@ impl Engine {
     requested_connector: u16,
     reservation_id: i64,
   ) -> Result<ResponseStatus> {
+    if self.reservations.contains_key(&reservation_id)
+      || (requested_connector != 0
+        && !self.connectors.contains_key(&requested_connector))
+    {
+      return Ok(ResponseStatus::Rejected);
+    }
+    if self.config.protocol == OcppVersion::V1_6 {
+      match self.controller_status {
+        ConnectorStatus::Faulted => return Ok(ResponseStatus::Faulted),
+        ConnectorStatus::Unavailable => return Ok(ResponseStatus::Unavailable),
+        _ => {}
+      }
+    }
     let connector = if requested_connector == 0 {
       let mut chosen = None;
       for (connector_id, state) in &self.connectors {
@@ -95,15 +121,9 @@ impl Engine {
         return Ok(ResponseStatus::Occupied);
       };
       connector_id
-    } else if self.connectors.contains_key(&requested_connector) {
-      requested_connector
     } else {
-      return Ok(ResponseStatus::Rejected);
+      requested_connector
     };
-
-    if self.reservations.contains_key(&reservation_id) {
-      return Ok(ResponseStatus::Rejected);
-    }
 
     if self.connector_has_reservation(connector)
       || self.remote_start_pending(connector)
@@ -140,17 +160,8 @@ impl Engine {
       return Ok(ResponseStatus::Rejected);
     };
 
-    let has_active_tx = self
-      .connectors
-      .get(&connector)
-      .and_then(|item| item.transaction.as_ref())
-      .is_some();
-    if !has_active_tx {
-      let state = self.connector_mut(connector)?;
-      if state.status == ConnectorStatus::Reserved {
-        state.status = ConnectorStatus::Available;
-        self.enqueue_status_notification(connector)?;
-      }
+    if self.release_reserved_status(connector) {
+      self.enqueue_status_notification(connector)?;
     }
     self.emit_snapshot();
     Ok(ResponseStatus::Accepted)

@@ -423,7 +423,7 @@ fn parse_data_transfer_command(parts: &[&str]) -> Result<UserCommand, String> {
 /// Parses a connector number followed by the transaction credential.
 fn parse_start_command(parts: &[&str]) -> Result<UserCommand, String> {
   ensure_exact(parts, 3, USAGE_START)?;
-  let connector = parse_u16(parts.get(1), USAGE_START)?;
+  let connector = parse_physical_connector(parts.get(1), USAGE_START)?;
   let id_token = parse_required(parts.get(2), USAGE_START)?;
   Ok(UserCommand::Start {
     connector,
@@ -434,12 +434,12 @@ fn parse_start_command(parts: &[&str]) -> Result<UserCommand, String> {
 /// Reads the target connector and an optional stop reason.
 fn parse_stop_command(parts: &[&str]) -> Result<UserCommand, String> {
   ensure_range(parts, 2..=3, USAGE_STOP)?;
-  let connector = parse_u16(parts.get(1), USAGE_STOP)?;
+  let connector = parse_physical_connector(parts.get(1), USAGE_STOP)?;
   let reason = parts.get(2).map(|value| (*value).to_string());
   Ok(UserCommand::Stop { connector, reason })
 }
 
-/// Pairs a numeric connector with a status name for engine validation.
+/// Leaves validation of the controller (zero) to the active protocol.
 fn parse_connector_status_command(
   parts: &[&str],
 ) -> Result<UserCommand, String> {
@@ -477,7 +477,7 @@ fn parse_meter_command(
       measurand,
     });
   }
-  let connector = parse_u16(parts.get(1), usage)?;
+  let connector = parse_physical_connector(parts.get(1), usage)?;
   if !send && parts.len() == 2 {
     return Ok(UserCommand::GetMeterValue {
       connector: Some(connector),
@@ -569,7 +569,7 @@ fn parse_measurand_command(
   ensure_range(parts, (if send { 3 } else { 1 })..=4, usage)?;
   let connector = parts
     .get(1)
-    .map(|value| parse_u16(Some(value), usage))
+    .map(|value| parse_physical_connector(Some(value), usage))
     .transpose()?;
   let measurand = parts
     .get(2)
@@ -698,7 +698,8 @@ pub fn help_text() -> &'static str {
     Optional reason text is mapped to a valid reason for the active protocol.
   connector-status <connector> <status>
     Set local connector status and notify CSMS when connected.
-    Valid statuses: Available, Preparing, Charging, SuspendedEVSE,
+    In OCPP 1.6, use 0 for the controller (Available, Unavailable or Faulted).
+    Physical connectors accept Available, Preparing, Charging, SuspendedEVSE,
     SuspendedEV, Finishing, Reserved, Unavailable, Faulted, Occupied.
     Status is mapped to a valid status for the active protocol before sending.
   meter
@@ -780,19 +781,21 @@ fn parse_required<'a>(
   value.copied().ok_or_else(|| usage.to_string())
 }
 
-/// Parses a strictly positive connector number.
+/// Parses a connector or controller number.
 fn parse_u16(value: Option<&&str>, usage: &str) -> Result<u16, String> {
   let raw = parse_required(value, usage)?;
-  raw
-    .parse::<u16>()
-    .map_err(|_| usage.to_string())
-    .and_then(|parsed| {
-      if parsed == 0 {
-        Err("Connector must be positive.".to_string())
-      } else {
-        Ok(parsed)
-      }
-    })
+  raw.parse::<u16>().map_err(|_| usage.to_string())
+}
+
+/// Requires a physical connector for transactions and metering.
+fn parse_physical_connector(
+  value: Option<&&str>,
+  usage: &str,
+) -> Result<u16, String> {
+  match parse_u16(value, usage)? {
+    0 => Err("Connector must be positive.".to_string()),
+    id => Ok(id),
+  }
 }
 
 /// Parses an unsigned integer command argument.
@@ -1322,7 +1325,8 @@ mod tests {
     assert!(help.contains("config set <key> <value>"));
     assert!(help.contains("connect [<profile> | <ws-url> <cp-id>]"));
     assert!(help.contains("connector-status <connector> <status>"));
-    assert!(help.contains("Valid statuses:"));
+    assert!(help.contains("use 0 for the controller"));
+    assert!(help.contains("Physical connectors accept"));
     assert!(help.contains("exit | quit"));
   }
 

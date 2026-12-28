@@ -71,6 +71,8 @@ pub(super) struct SimulatorSnapshot {
   pub queue_depth: usize,
   /// Formatted action and message ID of the current call.
   pub pending_action: Option<String>,
+  /// OCPP 1.6 controller status shown in the station summary.
+  pub controller_status: Option<crate::ConnectorStatus>,
   /// Connector details ordered by connector ID.
   pub connectors: Vec<ConnectorSnapshot>,
 }
@@ -162,6 +164,7 @@ fn terminal_snapshot(snapshot: Arc<Snapshot>) -> SimulatorSnapshot {
       .map(|interval| interval.as_secs()),
     queue_depth: state.queue_depth,
     pending_action: state.pending.as_ref().map(display_pending),
+    controller_status: state.controller_status,
     connectors: state
       .connectors
       .into_iter()

@@ -626,6 +626,9 @@ impl Engine {
       incoming_request_validators: BTreeMap::new(),
       incoming_response_validators: BTreeMap::new(),
       incoming_message_ids: BTreeSet::new(),
+      controller_status: ConnectorStatus::Available,
+      reported_statuses_v1_6: BTreeMap::new(),
+      controller_inoperative_scheduled: false,
       connectors,
       configuration,
       reservations: BTreeMap::new(),
@@ -636,6 +639,8 @@ impl Engine {
       local_auth_list_version: 0,
       retained_remote_starts: VecDeque::new(),
       queue: VecDeque::new(),
+      latest_statuses: BTreeMap::new(),
+      next_status_sequence: 1,
       deferred_statuses: BTreeMap::new(),
       pending: None,
       next_message_id: 1,
@@ -1243,6 +1248,9 @@ impl Engine {
     self.apply_heartbeat_config(config.heartbeat_seconds);
     self.refresh_runtime_configuration_entries();
     self.log_config_warnings();
+    if previous_boot_scope.protocol != self.config.protocol {
+      self.reconcile_reservations_v1_6(false);
+    }
     self.emit_snapshot();
   }
 
@@ -1288,6 +1296,7 @@ impl Engine {
 
     if count > current {
       for connector in current.saturating_add(1)..=count {
+        self.remember_status_v1_6(connector, ConnectorStatus::Available);
         self.connectors.insert(
           connector,
           ConnectorState {
@@ -1301,6 +1310,9 @@ impl Engine {
       }
     } else if count < current {
       self.connectors.retain(|connector, _| *connector <= count);
+      self.latest_statuses.retain(|id, _| *id <= count);
+      self.deferred_statuses.retain(|_, (id, _)| *id <= count);
+      self.reported_statuses_v1_6.retain(|id, _| *id <= count);
       self.reservations.retain(|_, connector| *connector <= count);
       self
         .charging_profiles
@@ -1571,6 +1583,9 @@ impl Engine {
         LogLevel::Info,
         "Skipping BootNotification on reconnect; boot payload is unchanged.",
       );
+      if self.config.protocol == OcppVersion::V1_6 {
+        self.enqueue_unreported_statuses_v1_6()?;
+      }
       self.enqueue_pending_security_event_notifications();
     }
     self.emit_snapshot();
@@ -1746,6 +1761,10 @@ impl Engine {
         _ => None,
       };
       operation.begin_write(&message_id, transaction_uid);
+    }
+    if let PendingContext::StatusNotification { connector, .. } = call.context {
+      // A partial write can reach the CSMS even if its response is lost.
+      self.reported_statuses_v1_6.remove(&connector);
     }
     if let Err(error) = self
       .send_text(

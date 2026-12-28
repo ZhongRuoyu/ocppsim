@@ -7,6 +7,15 @@ use super::super::{
   TxEventType,
 };
 
+/// Selects the targets and payload for a batch of triggered reports.
+#[derive(Clone, Copy)]
+enum ConnectorReport {
+  /// Includes readings for physical connectors only.
+  MeterValues,
+  /// Includes the main controller in OCPP 1.6.
+  Status,
+}
+
 impl Engine {
   /// Bypasses the retry delay while keeping registration tied to one boot.
   fn trigger_boot_notification(&mut self) -> Result<ResponseStatus> {
@@ -48,16 +57,11 @@ impl Engine {
         self.enqueue_heartbeat();
       }
       TriggerMessage_V1_6::MeterValues => {
-        self.enqueue_connector_reports(
-          connector,
-          Self::enqueue_triggered_meter_values,
-        )?;
+        self
+          .enqueue_connector_reports(connector, ConnectorReport::MeterValues)?;
       }
       TriggerMessage_V1_6::StatusNotification => {
-        self.enqueue_connector_reports(
-          connector,
-          Self::enqueue_status_notification,
-        )?;
+        self.enqueue_connector_reports(connector, ConnectorReport::Status)?;
       }
     }
     Ok(self.finish_trigger(first_triggered))
@@ -84,16 +88,11 @@ impl Engine {
         self.enqueue_log_status_notification("Idle", None);
       }
       ExtendedTriggerMessage_V1_6::MeterValues => {
-        self.enqueue_connector_reports(
-          connector,
-          Self::enqueue_triggered_meter_values,
-        )?;
+        self
+          .enqueue_connector_reports(connector, ConnectorReport::MeterValues)?;
       }
       ExtendedTriggerMessage_V1_6::StatusNotification => {
-        self.enqueue_connector_reports(
-          connector,
-          Self::enqueue_status_notification,
-        )?;
+        self.enqueue_connector_reports(connector, ConnectorReport::Status)?;
       }
       ExtendedTriggerMessage_V1_6::SignChargePointCertificate => {
         self.enqueue_sign_certificate(None);
@@ -127,16 +126,11 @@ impl Engine {
         self.enqueue_log_status_notification("Idle", None);
       }
       TriggerMessage_V2_X::MeterValues => {
-        self.enqueue_connector_reports(
-          connector,
-          Self::enqueue_triggered_meter_values,
-        )?;
+        self
+          .enqueue_connector_reports(connector, ConnectorReport::MeterValues)?;
       }
       TriggerMessage_V2_X::StatusNotification => {
-        self.enqueue_connector_reports(
-          connector,
-          Self::enqueue_status_notification,
-        )?;
+        self.enqueue_connector_reports(connector, ConnectorReport::Status)?;
       }
       TriggerMessage_V2_X::SignChargingStationCertificate => {
         self.enqueue_sign_certificate(Some(
@@ -180,22 +174,25 @@ impl Engine {
   fn enqueue_connector_reports(
     &mut self,
     connector: Option<u16>,
-    enqueue: fn(&mut Self, u16) -> Result<()>,
+    report: ConnectorReport,
   ) -> Result<()> {
-    let count = if connector.is_some() {
-      1
-    } else {
-      self.connectors.len()
+    let targets = match (connector, report) {
+      (Some(id), _) => vec![id],
+      (None, ConnectorReport::Status) => self.status_targets(),
+      (None, ConnectorReport::MeterValues) => {
+        self.connectors.keys().copied().collect()
+      }
     };
-    if !self.has_outbound_queue_capacity(count) {
+    if !self.has_outbound_queue_capacity(targets.len()) {
       return Ok(());
     }
-    if let Some(id) = connector {
-      return enqueue(self, id);
-    }
-    let connectors: Vec<_> = self.connectors.keys().copied().collect();
-    for id in connectors {
-      enqueue(self, id)?;
+    for id in targets {
+      match report {
+        ConnectorReport::Status => self.enqueue_triggered_status(id)?,
+        ConnectorReport::MeterValues => {
+          self.enqueue_triggered_meter_values(id)?;
+        }
+      }
     }
     Ok(())
   }

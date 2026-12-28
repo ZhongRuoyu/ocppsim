@@ -366,6 +366,37 @@ mod tests {
   use crate::{ConnectorStatus, EventKind, OcppVersion, SimulatorSettings};
 
   #[tokio::test]
+  async fn terminal_status_zero_addresses_only_the_1_6_controller() {
+    let cli = test_cli_args();
+    for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1]
+    {
+      let settings = SimulatorSettings::builder()
+        .protocol(protocol)
+        .build()
+        .unwrap();
+      let (simulator, _) = Simulator::start(settings).unwrap();
+      let handle = simulator.handle().clone();
+      let mut app = TerminalApp::new(protocol);
+      let before = handle.observations().snapshot();
+      for command in
+        ["connector-status 0 Faulted", "connector-status 0 Charging"]
+      {
+        assert!(!dispatch(command, &cli, &handle, &mut app));
+      }
+      simulator.shutdown().await.unwrap();
+      let after = handle.observations().snapshot();
+      assert_eq!(
+        after.controller_status,
+        (protocol == OcppVersion::V1_6).then_some(ConnectorStatus::Faulted)
+      );
+      assert_eq!(after.connectors, before.connectors);
+    }
+    for command in ["start 0 driver", "stop 0", "meter 0", "measurand 0"] {
+      assert!(parse_command(command).is_err(), "{command}");
+    }
+  }
+
+  #[tokio::test]
   async fn terminal_commands_keep_updates_and_reports_in_order() {
     let protocol = OcppVersion::V2_1;
     let settings = SimulatorSettings::builder()

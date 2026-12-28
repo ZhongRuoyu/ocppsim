@@ -214,16 +214,20 @@ pub(super) fn completion_seed(
       seed_for_position(&parts, ends_with_space, 1, &["start", "stop"])
     }
     CommandName::ConnectorStatus => {
-      seed_for_connectors(&parts, ends_with_space, 1, known_connectors).or_else(
-        || match protocol {
-          OcppVersion::V1_6 => {
-            seed_for_statuses(&parts, ends_with_space, 2, STATUS_WORDS_V1_6)
+      let mut targets = connector_words(known_connectors);
+      let statuses = match protocol {
+        OcppVersion::V1_6 => {
+          targets.insert(0, "0".to_string());
+          if parts.get(1).and_then(|id| id.parse::<u16>().ok()) == Some(0) {
+            OcppConnectorStatus::CONTROLLER_V1_6
+          } else {
+            STATUS_WORDS_V1_6
           }
-          OcppVersion::V2_0_1 | OcppVersion::V2_1 => {
-            seed_for_statuses(&parts, ends_with_space, 2, STATUS_WORDS_V2_X)
-          }
-        },
-      )
+        }
+        OcppVersion::V2_0_1 | OcppVersion::V2_1 => STATUS_WORDS_V2_X,
+      };
+      seed_for_position_owned(&parts, ends_with_space, 1, &targets)
+        .or_else(|| seed_for_statuses(&parts, ends_with_space, 2, statuses))
     }
     _ => None,
   }
@@ -947,6 +951,13 @@ mod tests {
   #[test]
   /// Verifies status completions only suggest values valid for the protocol.
   fn status_completion_is_protocol_specific() {
+    let (_, targets) =
+      completion_seed("connector-status ", OcppVersion::V1_6, &[1, 2], &[])
+        .unwrap();
+    assert_eq!(targets, ["0 ", "1 ", "2 "]);
+    let controller = completion_words("connector-status 0 ", OcppVersion::V1_6);
+    assert_eq!(controller.len(), 3);
+    assert!(controller.contains(&"Faulted".to_string()));
     let v1_6_words = completion_words("connector-status 1 ", OcppVersion::V1_6);
     assert!(v1_6_words.contains(&"Charging".to_string()));
     assert!(!v1_6_words.contains(&"Occupied".to_string()));

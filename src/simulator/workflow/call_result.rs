@@ -63,7 +63,12 @@ impl Engine {
           payload,
         );
       }
-      PendingContext::StatusNotification { connector } => {
+      PendingContext::StatusNotification { connector, status } => {
+        if self.config.protocol == OcppVersion::V1_6 {
+          self
+            .reported_statuses_v1_6
+            .insert(*connector, status.as_v1_6());
+        }
         self.log_status_notification_call_result(*connector);
       }
       PendingContext::StartTxV1_6 {

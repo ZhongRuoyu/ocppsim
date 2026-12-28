@@ -63,9 +63,7 @@ impl Csms {
     Self::connect_on(listener, builder, queue_limit).await
   }
 
-  /// Accepts registration and stops heartbeats.
-  /// Drains two initial status reports for OCPP 1.6 or one for 2.x.
-  /// Reports for additional connectors may remain pending.
+  /// Opens a connection and completes registration on the supplied listener.
   async fn connect_on(
     listener: TcpListener,
     builder: SimulatorSettingsBuilder,
@@ -73,26 +71,37 @@ impl Csms {
   ) -> Self {
     let mut peer = Self::open_on(listener, builder, queue_limit).await;
     let protocol = peer.handle.observations().snapshot().protocol;
-    let boot = peer.call("BootNotification").await;
-    peer.reply(&boot, boot_response()).await;
+    peer.register(protocol).await;
     peer
+  }
+
+  /// Accepts boot, stops heartbeats, and acknowledges the initial reports
+  /// for the controller (1.6 only) and the first physical connector.
+  async fn register(&mut self, protocol: OcppVersion) {
+    let boot = self.call("BootNotification").await;
+    self.reply(&boot, boot_response()).await;
+    self
       .expect_registration(BootRegistrationStatus::Accepted)
       .await;
-    let mut stop = peer.handle.stop_heartbeat().unwrap();
+    let mut stop = self.handle.stop_heartbeat().unwrap();
     wait_operation(&mut stop).await.unwrap();
     let reports = if protocol == OcppVersion::V1_6 { 2 } else { 1 };
     for _ in 0..reports {
-      let status = peer.call("StatusNotification").await;
-      peer.reply(&status, json!({})).await;
-      peer
-        .event(|event| {
-          matches!(&event.kind, EventKind::Protocol(message)
-            if message.direction == Direction::Incoming
-              && message.message_id.as_deref() == status[1].as_str())
-        })
-        .await;
+      let status = self.call("StatusNotification").await;
+      self.acknowledge_status(&status).await;
     }
-    peer
+  }
+
+  /// Waits until the station processes the status acknowledgement.
+  async fn acknowledge_status(&mut self, status: &Value) {
+    self.reply(status, json!({})).await;
+    self
+      .event(|event| {
+        matches!(&event.kind, EventKind::Protocol(message)
+        if message.direction == Direction::Incoming
+          && message.message_id.as_deref() == status[1].as_str())
+      })
+      .await;
   }
 
   /// Completes the handshake and leaves the boot exchange to the caller.
@@ -780,49 +789,224 @@ async fn reconnected_offline_transactions_keep_local_stop_receipts() {
 }
 
 #[tokio::test]
-async fn offline_stop_receipts_survive_a_switch_to_ocpp_1_6() {
-  let mut peer = Csms::connect(OcppVersion::V2_1, 100).await;
-  peer.handle.disconnect().unwrap().wait().await.unwrap();
-  let mut start = peer.handle.start_transaction(1, "driver").unwrap();
-  let started = start.wait_for(DEADLINE).await.unwrap().unwrap();
-  assert_eq!(started.message_id, None);
-
-  let address = peer.listener.local_addr().unwrap();
-  let settings = SimulatorSettings::builder()
-    .protocol(OcppVersion::V1_6)
-    .connection(format!("ws://{address}/ocpp"), "CP-TEST")
-    .build()
-    .unwrap();
-  let mut connect = peer.handle.connect_with(settings).unwrap();
-  peer.socket = Csms::accept(&peer.listener, OcppVersion::V1_6).await;
-  wait_operation(&mut connect).await.unwrap();
-  let boot = peer.call("BootNotification").await;
-  peer.reply(&boot, boot_response()).await;
+async fn controller_outage_blocks_an_already_authorized_remote_start() {
+  let mut peer = Csms::connect(OcppVersion::V1_6, 10).await;
   peer
-    .expect_registration(BootRegistrationStatus::Accepted)
+    .send(json!([2, "start", "RemoteStartTransaction", {
+      "connectorId": 1, "idTag": "driver"
+    }]))
     .await;
-
-  let mut online = peer.handle.stop_transaction_online(1, None).unwrap();
-  let error = wait_operation(&mut online).await.unwrap_err();
-  assert_eq!(error.kind(), ErrorKind::Unavailable);
-  assert_eq!(error.delivery(), Delivery::NotSent);
-  assert!(!error.was_applied());
-  let state = peer.handle.observations().snapshot();
-  assert_eq!(state.protocol, OcppVersion::V1_6);
-  let active = state.connectors[&1].transaction.as_ref().unwrap();
-  assert_eq!(active, &started.transaction);
-
-  let mut stop = peer.handle.stop_transaction(1, None).unwrap();
-  assert_eq!(
-    wait_operation(&mut stop).await.unwrap(),
-    OperationOutcome::Local
-  );
+  assert_eq!(peer.response("start").await["status"], "Accepted");
+  let auth = peer.call("Authorize").await;
+  let mut change = peer
+    .handle
+    .set_connector_status(0, ocppsim::ConnectorStatus::Unavailable)
+    .unwrap();
+  peer.wait_queued(change.id()).await;
+  peer
+    .reply(&auth, json!({"idTagInfo":{"status":"Accepted"}}))
+    .await;
+  let report = peer.frame().await;
+  assert_eq!(report[2], "StatusNotification");
+  assert_eq!(report[3]["connectorId"], 0);
+  peer.acknowledge_status(&report).await;
+  wait_operation(&mut change).await.unwrap();
+  // A heartbeat after the authorization reply exposes any queued start.
+  let mut heartbeat = peer.handle.heartbeat().unwrap();
+  let frame = peer.frame().await;
+  assert_eq!(frame[2], "Heartbeat");
+  peer.reply(&frame, json!({"currentTime":NOW})).await;
+  wait_operation(&mut heartbeat).await.unwrap();
   assert!(
     peer.handle.observations().snapshot().connectors[&1]
       .transaction
       .is_none()
   );
-  peer.simulator.shutdown().await.unwrap();
+  peer.finish().await;
+}
+
+/// Resumes an accepted OCPP 1.6 registration on the same socket address.
+async fn reconnect_v1_6(peer: &mut Csms) {
+  let mut connect = peer.handle.connect().unwrap();
+  peer.socket = Csms::accept(&peer.listener, OcppVersion::V1_6).await;
+  wait_operation(&mut connect).await.unwrap();
+}
+
+#[tokio::test]
+async fn resumed_registration_reports_the_latest_changes_in_event_order() {
+  use ocppsim::ConnectorStatus::{Faulted, Preparing, Unavailable};
+
+  for limit in [1, 10] {
+    let settings = SimulatorSettings::builder()
+      .protocol(OcppVersion::V1_6)
+      .connectors(2);
+    let mut peer = Csms::connect_with(settings, limit).await;
+    let last = peer.call("StatusNotification").await;
+    assert_eq!(last[3]["connectorId"], 2);
+    peer.acknowledge_status(&last).await;
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    for (id, status) in
+      [(1, Preparing), (2, Faulted), (1, Unavailable), (0, Faulted)]
+    {
+      let mut change = peer.handle.set_connector_status(id, status).unwrap();
+      assert_eq!(
+        wait_operation(&mut change).await.unwrap(),
+        OperationOutcome::Local
+      );
+    }
+
+    reconnect_v1_6(&mut peer).await;
+    for (id, status) in [(2, "Faulted"), (1, "Unavailable"), (0, "Faulted")] {
+      let report = peer.frame().await;
+      assert_eq!(report[2], "StatusNotification");
+      assert_eq!(report[3]["connectorId"], id);
+      assert_eq!(report[3]["status"], status);
+      peer.acknowledge_status(&report).await;
+    }
+    let mut heartbeat = peer.handle.heartbeat().unwrap();
+    let frame = peer.frame().await;
+    assert_eq!(frame[2], "Heartbeat");
+    peer.reply(&frame, json!({"currentTime": NOW})).await;
+    wait_operation(&mut heartbeat).await.unwrap();
+    peer.finish().await;
+  }
+}
+
+#[tokio::test]
+async fn resumed_registration_reports_unacknowledged_1_6_statuses() {
+  let protocol = OcppVersion::V1_6;
+  let mut peer = Csms::connect(protocol, 10).await;
+  let _ = peer.start_local_transaction(protocol).await;
+  peer
+    .send(json!([2, "schedule", "ChangeAvailability", {
+      "connectorId": 0, "type": "Inoperative"
+    }]))
+    .await;
+  assert_eq!(peer.response("schedule").await["status"], "Scheduled");
+  peer.handle.disconnect().unwrap().wait().await.unwrap();
+  peer
+    .handle
+    .stop_transaction(1, None)
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+  // Interrupt first the controller report and then the connector report.
+  reconnect_v1_6(&mut peer).await;
+  for id in 0..=1 {
+    for acknowledge in [false, true] {
+      let report = peer.frame().await;
+      assert_eq!(report[2], "StatusNotification");
+      assert_eq!(report[3]["connectorId"], id);
+      assert_eq!(report[3]["status"], "Unavailable");
+      if acknowledge {
+        peer.acknowledge_status(&report).await;
+      } else {
+        peer.handle.disconnect().unwrap().wait().await.unwrap();
+        reconnect_v1_6(&mut peer).await;
+      }
+    }
+  }
+
+  // Both unchanged statuses were acknowledged on the previous connections.
+  peer.handle.disconnect().unwrap().wait().await.unwrap();
+  reconnect_v1_6(&mut peer).await;
+  let mut heartbeat = peer.handle.heartbeat().unwrap();
+  let frame = peer.frame().await;
+  assert_eq!(frame[2], "Heartbeat");
+  peer.reply(&frame, json!({"currentTime": NOW})).await;
+  wait_operation(&mut heartbeat).await.unwrap();
+  peer.finish().await;
+}
+
+#[tokio::test]
+async fn offline_stop_receipts_survive_a_switch_to_ocpp_1_6() {
+  for fill_queue in [false, true] {
+    let mut peer = Csms::connect(OcppVersion::V2_1, 100).await;
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    let mut start = peer.handle.start_transaction(1, "driver").unwrap();
+    let started = start.wait_for(DEADLINE).await.unwrap().unwrap();
+    assert_eq!(started.message_id, None);
+
+    let address = peer.listener.local_addr().unwrap();
+    let settings = SimulatorSettings::builder()
+      .protocol(OcppVersion::V1_6)
+      .outbound_queue_limit(1)
+      .connection(format!("ws://{address}/ocpp"), "CP-TEST")
+      .build()
+      .unwrap();
+    let mut connect = peer.handle.connect_with(settings).unwrap();
+    peer.socket = Csms::accept(&peer.listener, OcppVersion::V1_6).await;
+    wait_operation(&mut connect).await.unwrap();
+    peer.register(OcppVersion::V1_6).await;
+
+    let mut online = peer.handle.stop_transaction_online(1, None).unwrap();
+    let error = wait_operation(&mut online).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unavailable);
+    assert_eq!(error.delivery(), Delivery::NotSent);
+    assert!(!error.was_applied());
+    let state = peer.handle.observations().snapshot();
+    assert_eq!(state.protocol, OcppVersion::V1_6);
+    let active = state.connectors[&1].transaction.as_ref().unwrap();
+    assert_eq!(active, &started.transaction);
+
+    peer
+      .send(json!([2, "schedule", "ChangeAvailability", {
+        "connectorId": 0, "type": "Inoperative"
+      }]))
+      .await;
+    assert_eq!(peer.response("schedule").await["status"], "Scheduled");
+    let mut heartbeat = peer.handle.heartbeat().unwrap();
+    let held = peer.call("Heartbeat").await;
+    let queued = if fill_queue {
+      let authorize = peer.handle.authorize("token").unwrap();
+      peer.wait_queued(authorize.id()).await;
+      Some(authorize)
+    } else {
+      None
+    };
+
+    let mut stop = peer.handle.stop_transaction(1, None).unwrap();
+    assert_eq!(
+      wait_operation(&mut stop).await.unwrap(),
+      OperationOutcome::Local
+    );
+    assert!(
+      peer.handle.observations().snapshot().connectors[&1]
+        .transaction
+        .is_none()
+    );
+    assert_eq!(
+      peer.handle.observations().snapshot().controller_status,
+      Some(ocppsim::ConnectorStatus::Unavailable)
+    );
+    peer.reply(&held, json!({"currentTime": NOW})).await;
+    wait_operation(&mut heartbeat).await.unwrap();
+    if let Some(authorize) = queued {
+      peer
+        .exchange(
+          authorize,
+          "Authorize",
+          json!({"idTagInfo": {"status": "Accepted"}}),
+        )
+        .await;
+    }
+    let mut report_ids = Vec::new();
+    for connector in 0..=1 {
+      let report = peer.call("StatusNotification").await;
+      assert_eq!(report[3]["connectorId"], connector);
+      assert_eq!(report[3]["status"], "Unavailable");
+      peer.acknowledge_status(&report).await;
+      report_ids.push(report[1].as_str().unwrap().to_owned());
+    }
+    let history = peer.finish().await;
+    for id in report_ids {
+      assert!(history.iter().any(|event| matches!(&event.kind,
+        EventKind::Protocol(message) if message.direction == Direction::Outgoing
+          && message.message_id.as_ref() == Some(&id)
+          && message.operation_id == Some(stop.id()))));
+    }
+  }
 }
 
 #[tokio::test]

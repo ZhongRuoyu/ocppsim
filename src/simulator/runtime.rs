@@ -156,7 +156,9 @@ impl DisconnectAdmission {
 /// Vendor transfers return a [`DataTransferOperation`] with private reply data.
 /// A full outbound OCPP queue produces [`ErrorKind::QueueFull`] on the receipt.
 ///
-/// Connector arguments use one-based IDs from the [snapshot][crate::Snapshot].
+/// Physical connectors use one-based IDs from the [snapshot][crate::Snapshot].
+/// [`set_connector_status`](Self::set_connector_status) also accepts zero for
+/// the OCPP 1.6 main controller.
 /// Read configuration and meter values through [`Observations::snapshot`].
 #[derive(Clone)]
 pub struct SimulatorHandle {
@@ -335,13 +337,17 @@ impl SimulatorHandle {
   }
 
   /// Changes connector status locally.
+  /// In OCPP 1.6, zero addresses the independent main controller and
+  /// accepts only `Available`, `Unavailable`, and `Faulted`.
+  /// An OCPP 1.6 outage releases reservations on the affected connectors.
   /// When connected and registered, the receipt also covers the resulting
   /// `StatusNotification`.
   /// Otherwise it completes locally.
   ///
   /// # Errors
   ///
-  /// An unknown connector or a full outbound queue prevents the change.
+  /// An unknown connector, invalid controller status, or full outbound
+  /// queue prevents the change.
   /// A deauthorized transaction rejects `Charging` and `Occupied` with
   /// [`ErrorKind::Unavailable`] until it ends.
   pub fn set_connector_status(

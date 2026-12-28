@@ -979,7 +979,7 @@ fn reserve_and_cancel_updates_connector_status() {
 }
 
 #[test]
-fn cancel_reservation_preserves_inoperative_connector_status() {
+fn inoperative_connector_releases_its_reservation() {
   let mut simulator = simulator_for_tests();
   let reserve_payload = json!({
     "connectorId": 1,
@@ -1002,6 +1002,10 @@ fn cancel_reservation_preserves_inoperative_connector_status() {
     ResponseStatus::Accepted
   );
   assert_eq!(
+    simulator.reserve_connector(2, 43).unwrap(),
+    ResponseStatus::Accepted
+  );
+  assert_eq!(
     simulator
       .change_availability_v1_6(&inoperative_payload)
       .expect("inoperative should succeed"),
@@ -1010,8 +1014,8 @@ fn cancel_reservation_preserves_inoperative_connector_status() {
   assert_eq!(
     simulator
       .cancel_reservation_v1_6(&cancel_payload)
-      .expect("cancel should succeed"),
-    ResponseStatus::Accepted
+      .expect("cancel response"),
+    ResponseStatus::Rejected
   );
   assert_eq!(
     simulator
@@ -1020,6 +1024,8 @@ fn cancel_reservation_preserves_inoperative_connector_status() {
       .map(|item| item.status.display()),
     Some("Unavailable")
   );
+  assert_eq!(simulator.connectors[&2].status, ConnectorStatus::Reserved);
+  assert_eq!(simulator.reservations.get(&43), Some(&2));
 }
 
 #[test]
@@ -1062,6 +1068,125 @@ fn duplicate_reservation_id_is_rejected() {
       .map(|item| item.status.display()),
     Some("Available")
   );
+}
+
+#[test]
+fn reserve_now_checks_the_controller_before_selecting_a_connector() {
+  let mut station = simulator_for_tests();
+  for (status, expected) in [
+    ("Faulted", ResponseStatus::Faulted),
+    ("Unavailable", ResponseStatus::Unavailable),
+  ] {
+    station.set_connector_status(0, status, false).unwrap();
+    assert!(station.first_startable_connector().is_none());
+    assert!(
+      station
+        .start_transaction(1, "driver".into(), false, None, false)
+        .is_err()
+    );
+    for connector in [0, 1] {
+      let request = json!({
+        "connectorId": connector, "idTag": "driver",
+        "expiryDate": now_timestamp(), "reservationId": 1
+      });
+      assert_eq!(station.reserve_now_v1_6(&request).unwrap(), expected);
+    }
+  }
+  assert!(station.reservations.is_empty());
+  assert!(station.queue.is_empty());
+  assert_eq!(station.connectors[&1].status, ConnectorStatus::Available);
+}
+
+#[test]
+fn controller_outage_releases_only_statuses_held_by_reservations() {
+  let mut station = simulator_for_tests();
+  for id in 1..=2 {
+    assert_eq!(
+      station.reserve_connector(id, id.into()).unwrap(),
+      ResponseStatus::Accepted
+    );
+  }
+  station.set_connector_status(2, "Preparing", false).unwrap();
+  station.queue.clear();
+  station.config.outbound_queue_limit = 1;
+  station.set_connector_status(0, "Faulted", true).unwrap();
+  assert!(station.reservations.is_empty());
+  assert_eq!(station.connectors[&1].status, ConnectorStatus::Available);
+  assert_eq!(station.connectors[&2].status, ConnectorStatus::Preparing);
+  assert_eq!(queued_status_connector_ids(&station), [0]);
+  station.queue.clear();
+  station.enqueue_deferred_status_notifications();
+  assert_eq!(queued_status_connector_ids(&station), [1]);
+  assert_eq!(station.queue[0].payload["status"], "Available");
+  assert!(station.first_startable_connector().is_none());
+  station.set_connector_status(0, "Available", false).unwrap();
+  assert_eq!(station.first_startable_connector(), Some(1));
+}
+
+#[test]
+fn scheduled_controller_outage_releases_reservations_when_it_takes_effect() {
+  let mut station = simulator_for_tests();
+  station
+    .start_transaction(1, "driver".into(), false, None, false)
+    .unwrap();
+  let change = |station: &mut Engine, id, kind| {
+    station
+      .change_availability_v1_6(&json!({"connectorId":id, "type":kind}))
+      .unwrap()
+  };
+  assert_eq!(
+    change(&mut station, 0, "Inoperative"),
+    ResponseStatus::Scheduled
+  );
+  assert_eq!(
+    change(&mut station, 2, "Operative"),
+    ResponseStatus::Accepted
+  );
+  assert_eq!(
+    station.reserve_connector(2, 42).unwrap(),
+    ResponseStatus::Accepted
+  );
+  assert_eq!(station.connectors[&2].status, ConnectorStatus::Reserved);
+  station.stop_transaction(1, None, false, false).unwrap();
+  assert_eq!(station.controller_status, ConnectorStatus::Unavailable);
+  assert!(station.reservations.is_empty());
+  assert_eq!(station.connectors[&2].status, ConnectorStatus::Available);
+}
+
+#[tokio::test]
+async fn entering_v1_6_reconciles_reservations_with_the_controller() {
+  use crate::simulator::events::Publisher;
+
+  let mut station = simulator_for_tests();
+  station
+    .set_connector_status(0, "Unavailable", false)
+    .unwrap();
+  station.apply_connection_config(connection_config_for_state_tests(
+    OcppVersion::V2_0_1,
+  ));
+  assert_eq!(
+    station.reserve_connector(1, 42).unwrap(),
+    ResponseStatus::Accepted
+  );
+  let (publisher, observations, _) = Publisher::new(station.config.protocol);
+  station.initialize_observations(publisher);
+  let mut target = connection_config_for_state_tests(OcppVersion::V1_6);
+  target.heartbeat_seconds = Some(17);
+  let (event, first) =
+    super::transport::snapshot_at_next_event(&observations, async {
+      station.apply_connection_config(target);
+    })
+    .await;
+  assert!(matches!(
+    event,
+    crate::EventKind::ControllerStatusChanged(Some(
+      crate::ConnectorStatus::Unavailable
+    ))
+  ));
+  assert_eq!(first, observations.snapshot());
+  assert!(station.reservations.is_empty());
+  assert_eq!(station.connectors[&1].status, ConnectorStatus::Available);
+  assert!(station.validate_start_connector(1).is_err());
 }
 
 #[test]
@@ -1243,14 +1368,91 @@ fn change_availability_v1_6_connector_zero_updates_all_connectors() {
       .values()
       .all(|connector| { connector.status == ConnectorStatus::Unavailable })
   );
-  assert_eq!(
-    simulator
-      .queue
-      .iter()
-      .filter(|call| call.action == "StatusNotification")
-      .count(),
-    2
-  );
+  assert_eq!(queued_status_connector_ids(&simulator), [0, 1, 2]);
+  assert_eq!(simulator.queue[0].payload["status"], "Unavailable");
+  simulator.queue.clear();
+  simulator.enqueue_boot_status_notifications().unwrap();
+  assert_eq!(simulator.queue[0].payload["status"], "Unavailable");
+}
+
+#[test]
+fn controller_status_is_independent_of_physical_connectors() {
+  let mut station = simulator_for_tests();
+  for status in ["Faulted", "Unavailable"] {
+    for id in 1..=2 {
+      station.set_connector_status(id, status, false).unwrap();
+    }
+    station.enqueue_boot_status_notifications().unwrap();
+    assert_eq!(station.queue[0].payload["status"], "Available");
+    assert_eq!(station.queue[1].payload["status"], status);
+    station.queue.clear();
+  }
+
+  assert!(station.set_connector_status(0, "Charging", true).is_err());
+  assert!(station.enqueue_triggered_meter_values(0).is_err());
+  assert!(station.queue.is_empty());
+  station.set_connector_status(0, "Faulted", true).unwrap();
+  assert_eq!(station.queue[0].payload["status"], "Faulted");
+  station
+    .change_availability_v1_6(&json!({
+      "connectorId": 0, "type": "Operative"
+    }))
+    .unwrap();
+  assert_eq!(station.controller_status, ConnectorStatus::Faulted);
+  assert_eq!(station.connectors[&1].status, ConnectorStatus::Available);
+  assert_eq!(station.connectors.len(), 2);
+  for_each_v2_x_simulator(|_, mut station| {
+    assert!(station.set_connector_status(0, "Faulted", true).is_err());
+    assert!(station.enqueue_status_notification(0).is_err());
+    assert!(station.queue.is_empty());
+  });
+}
+
+#[test]
+fn controller_availability_waits_for_the_last_transaction_and_can_be_canceled()
+{
+  for cancel in [false, true] {
+    let mut station = simulator_for_tests();
+    station.connected = true;
+    for id in 1..=2 {
+      station
+        .start_transaction(id, "driver".into(), false, None, false)
+        .unwrap();
+    }
+    let change = |station: &mut Engine, target: &str| {
+      station
+        .change_availability_v1_6(&json!({
+          "connectorId": 0, "type": target
+        }))
+        .unwrap()
+    };
+    assert_eq!(
+      change(&mut station, "Inoperative"),
+      ResponseStatus::Scheduled
+    );
+    station.complete_transaction_stop(1, 1).unwrap();
+    assert_eq!(station.controller_status, ConnectorStatus::Available);
+    station.enqueue_deferred_status_notifications();
+    assert_eq!(queued_status_connector_ids(&station), [1]);
+    assert_eq!(station.queue[0].payload["status"], "Unavailable");
+    station.queue.clear();
+    if cancel {
+      assert_eq!(change(&mut station, "Operative"), ResponseStatus::Accepted);
+      station.queue.clear();
+    }
+    station.cancel_transaction_start(2, 2).unwrap();
+    station.enqueue_deferred_status_notifications();
+    if cancel {
+      assert_eq!(station.controller_status, ConnectorStatus::Available);
+      assert!(station.queue.is_empty());
+    } else {
+      assert_eq!(queued_status_connector_ids(&station), [0, 2]);
+      for report in &station.queue {
+        assert_eq!(report.payload["status"], "Unavailable");
+        assert!(!report.triggered_by_csms);
+      }
+    }
+  }
 }
 
 #[test]

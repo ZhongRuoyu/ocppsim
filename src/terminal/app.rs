@@ -860,11 +860,16 @@ impl TerminalApp {
     self.ws_url.clone_from(&snapshot.connection_url);
     self.connected = snapshot.connected;
     self.protocol = snapshot.protocol;
+    let controller = snapshot
+      .controller_status
+      .map_or_else(String::new, |status| {
+        format!(" controller={}", status.as_str())
+      });
 
     self.push_log(
       LogLevel::Info,
       format!(
-        "CP {} protocol={} connected={} heartbeat={} queue={} pending={}",
+        "CP {} protocol={} connected={} heartbeat={} queue={} pending={}{controller}",
         display_taskbar_value(snapshot.cp_id.as_deref().unwrap_or("")),
         snapshot.protocol.label(),
         snapshot.connected,
@@ -1028,10 +1033,13 @@ mod tests {
         .into_iter()
         .map(|entry| entry.message)
         .collect();
-      let summary = format!(
+      let mut summary = format!(
         "CP - protocol={} connected=false heartbeat=- queue=0 pending=-",
         protocol.label()
       );
+      if protocol == OcppVersion::V1_6 {
+        summary.push_str(" controller=Available");
+      }
       let detail = if protocol == OcppVersion::V1_6 {
         "Charging meter=42Wh SoC=75.0Percent tx=local=1 remote=-".to_owned()
       } else {

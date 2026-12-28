@@ -277,6 +277,9 @@ the mouse and remain available after `ocppsim` exits.
 - `start <connector> <idToken>`: start a local transaction.
 - `stop <connector> [reason]`: stop a local transaction.
 - `connector-status <connector> <status>`: set local connector status.
+  In OCPP 1.6, connector `0` sets the main controller independently to
+  `Available`, `Unavailable`, or `Faulted`.
+  Transactions and meter readings still require a physical connector.
 - `meter`: show the local meter counters in Wh for all connectors.
 - `meter <connector>`: show the local meter counter in Wh for one connector.
 - `meter <connector> <wh>`: set the local meter counter.
@@ -445,6 +448,7 @@ The Rust API rejects a submitted status change before updating local state
 if its report cannot be queued.
 While the queue is full, the simulator retains the latest unsent status per
 connector, including the OCPP 1.6 charge point.
+It sends these reports in the order of the surviving changes.
 One extra slot allows a boot retry to unblock calls waiting for registration.
 Set the value to `0` to disable this cap for deliberate stress tests.
 

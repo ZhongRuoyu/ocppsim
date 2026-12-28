@@ -131,6 +131,8 @@ pub struct Snapshot {
   pub pending: Option<PendingRequest>,
   /// Whether a security configuration change has scheduled a reconnect.
   pub pending_reconnect: bool,
+  /// Status of the OCPP 1.6 main controller, or `None` for OCPP 2.x.
+  pub controller_status: Option<ConnectorStatus>,
   /// Physical connectors keyed by their one-based ID.
   pub connectors: BTreeMap<u16, Connector>,
   /// Supported configuration keys, effective values, and their origins.
@@ -151,6 +153,7 @@ impl Snapshot {
       queue_depth: 0,
       pending: None,
       pending_reconnect: false,
+      controller_status: None,
       connectors: BTreeMap::new(),
       configuration: BTreeMap::new(),
     }
@@ -273,6 +276,9 @@ pub enum EventKind {
   ConnectionChanged(ConnectionState),
   /// The engine updated its boot registration state.
   RegistrationChanged(Option<BootRegistrationStatus>),
+  /// The OCPP 1.6 controller changed status or the protocol changed its
+  /// visibility. The value matches [`Snapshot::controller_status`].
+  ControllerStatusChanged(Option<ConnectorStatus>),
   /// A connector was added, removed, or changed status or readings.
   #[non_exhaustive]
   ConnectorChanged {

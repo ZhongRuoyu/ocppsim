@@ -430,21 +430,63 @@ async fn triggered_connector_reports_require_room_for_the_whole_batch() {
     for report in ["StatusNotification", "MeterValues"] {
       let mut station = simulator_for_tests_with_protocol(protocol);
       station.connected = true;
-      station.config.outbound_queue_limit = 2;
+      let controller =
+        protocol == OcppVersion::V1_6 && report == "StatusNotification";
+      let count = 2 + usize::from(controller);
+      station.config.outbound_queue_limit = count;
       station.enqueue_heartbeat();
       let response = trigger(&mut station, action, "partial", report).await;
       assert_eq!(response["status"], "Rejected");
       assert_eq!(station.queue.len(), 1);
       assert!(!station.queue[0].triggered_by_csms);
+      assert!(station.deferred_statuses.is_empty());
 
       station.queue.clear();
       let response = trigger(&mut station, action, "fits", report).await;
       assert_eq!(response["status"], "Accepted");
-      assert_eq!(station.queue.len(), 2);
+      assert_eq!(station.queue.len(), count);
       for call in &station.queue {
         assert!(call.triggered_by_csms);
         assert_eq!(call.action, report);
       }
+      if protocol == OcppVersion::V1_6 {
+        let first = u16::from(!controller);
+        for (id, call) in (first..=2).zip(&station.queue) {
+          assert_eq!(call.payload["connectorId"], id);
+        }
+      }
+    }
+  }
+}
+
+#[tokio::test]
+async fn v1_6_status_triggers_select_the_controller_or_a_physical_connector() {
+  for action in ["TriggerMessage", "ExtendedTriggerMessage"] {
+    let (mut write, _rx, _tx, mut peer) = in_memory_ws_pair().await;
+    let mut station = simulator_for_tests();
+    station.connected = true;
+    station.config.strict = true;
+    station.config.outbound_queue_limit = 1;
+    station.set_connector_status(1, "Faulted", false).unwrap();
+    for (id, expected) in [(0, "Available"), (1, "Faulted")] {
+      let payload = json!({
+        "requestedMessage": "StatusNotification", "connectorId": id
+      });
+      let frame = build_call(&format!("status-{id}"), action, &payload);
+      station.handle_ws_text(frame, &mut write).await.unwrap();
+      let OcppFrame::CallResult { payload, .. } =
+        read_ocpp_frame(&mut peer).await
+      else {
+        panic!("expected trigger response");
+      };
+      assert_eq!(payload["status"], "Accepted");
+      assert_eq!(station.queue.len(), 1);
+      let call = station.queue.pop_front().unwrap();
+      assert!(call.triggered_by_csms);
+      assert_eq!(call.action, "StatusNotification");
+      assert_eq!(call.payload["connectorId"], id);
+      assert_eq!(call.payload["status"], expected);
+      assert_schema_valid("schemas/1.6/StatusNotification.json", &call.payload);
     }
   }
 }
@@ -763,6 +805,64 @@ async fn a_full_boot_retry_reports_every_connector_as_space_opens() {
 }
 
 #[test]
+fn replay_preserves_offline_transitions_across_a_second_disconnect() {
+  let mut station = registered_station();
+  station.handle_disconnect("offline");
+  station
+    .start_transaction(2, "driver".into(), false, None, false)
+    .unwrap();
+  // Give the first change a distinguishable timestamp without a clock delay.
+  let then = "2026-01-01T00:00:00Z";
+  station.latest_statuses.get_mut(&2).unwrap().timestamp = then.into();
+  station.set_connector_status(1, "Preparing", false).unwrap();
+  // Occupied also maps to Charging. The controller returns to its last ACK.
+  station.set_connector_status(2, "Occupied", false).unwrap();
+  station
+    .set_connector_status(0, "Unavailable", false)
+    .unwrap();
+  station.set_connector_status(0, "Available", false).unwrap();
+
+  station.config.outbound_queue_limit = 1;
+  for _ in 0..2 {
+    station.connected = true;
+    station.enqueue_unreported_statuses_v1_6().unwrap();
+    let first = &station.queue[0].payload;
+    assert_eq!(first["connectorId"], 2);
+    assert_eq!(first["status"], "Charging");
+    assert_eq!(first["timestamp"], then);
+    assert_eq!(station.deferred_statuses.len(), 1);
+    station.handle_disconnect("replay interrupted");
+  }
+}
+
+#[test]
+fn deferred_statuses_keep_the_order_of_the_surviving_changes() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    station.connected = true;
+    station.config.outbound_queue_limit = 1;
+    station.enqueue_heartbeat();
+    for (id, status) in [(1, "Preparing"), (2, "Faulted"), (1, "Unavailable")] {
+      station.set_connector_status(id, status, true).unwrap();
+    }
+    station.set_connector_status(2, "Faulted", true).unwrap();
+    assert_eq!(station.queue.pop_front().unwrap().action, "Heartbeat");
+    let (target, field) = if protocol == OcppVersion::V1_6 {
+      ("connectorId", "status")
+    } else {
+      ("evseId", "connectorStatus")
+    };
+    for (id, status) in [(2, "Faulted"), (1, "Unavailable")] {
+      station.enqueue_deferred_status_notifications();
+      let report = station.queue.pop_front().unwrap();
+      assert_eq!(report.payload[target], id);
+      assert_eq!(report.payload[field], status);
+    }
+    assert!(station.deferred_statuses.is_empty());
+  }
+}
+
+#[test]
 fn automatic_status_reports_coalesce_only_while_out_of_space() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     let mut station = simulator_for_tests_with_protocol(protocol);
@@ -782,8 +882,10 @@ fn automatic_status_reports_coalesce_only_while_out_of_space() {
       assert_eq!(result.unwrap(), ResponseStatus::Accepted);
       assert_eq!(station.queue.len(), 1);
     }
+    let first = u16::from(protocol != OcppVersion::V1_6);
+    let deferred = (first..=2).map(|id| (id, "Available"));
     for (connector, expected) in
-      [(1, "Unavailable"), (1, "Available"), (2, "Available")]
+      std::iter::once((first, "Unavailable")).chain(deferred)
     {
       station.enqueue_deferred_status_notifications();
       assert_eq!(station.queue.len(), 1);
@@ -799,4 +901,135 @@ fn automatic_status_reports_coalesce_only_while_out_of_space() {
     station.handle_disconnect("test disconnect");
     assert!(station.deferred_statuses.is_empty());
   }
+}
+
+/// Starts with a fully acknowledged registration, including the controller.
+pub(super) fn registered_station() -> Engine {
+  let mut station = simulator_for_tests();
+  station.connected = true;
+  station.enqueue_boot_status_notifications().unwrap();
+  while let Some(call) = station.queue.pop_front() {
+    station
+      .apply_call_result_context(&call.context, &json!({}))
+      .unwrap();
+  }
+  station
+}
+
+#[tokio::test]
+async fn stop_confirmation_cannot_reorder_unacknowledged_changes() {
+  for full in [false, true] {
+    let mut station = registered_station();
+    station
+      .start_transaction(1, "driver".into(), false, None, true)
+      .unwrap();
+    station.queue.clear();
+    station.set_v1_6_transaction_id(1, 1, 42).unwrap();
+    station.stop_transaction(1, None, false, true).unwrap();
+    let (mut write, _rx, _tx, mut peer) = in_memory_ws_pair().await;
+    station.try_send_next(&mut write).await.unwrap();
+    let OcppFrame::Call { message_id, .. } = read_ocpp_frame(&mut peer).await
+    else {
+      panic!("expected a stop")
+    };
+    if full {
+      station.config.outbound_queue_limit = 1;
+      station.enqueue_heartbeat();
+    }
+    station.set_connector_status(1, "Faulted", true).unwrap();
+    let then = "2024-01-01T00:00:00Z";
+    station.latest_statuses.get_mut(&1).unwrap().timestamp = then.into();
+    station
+      .set_connector_status(2, "Unavailable", true)
+      .unwrap();
+    station.handle_call_result(&message_id, &json!({})).unwrap();
+    if full {
+      assert_eq!(station.queue.pop_front().unwrap().action, "Heartbeat");
+    } else {
+      station.try_send_next(&mut write).await.unwrap();
+      let OcppFrame::Call { payload, .. } = read_ocpp_frame(&mut peer).await
+      else {
+        panic!("expected a status")
+      };
+      assert_eq!(payload["status"], "Faulted");
+      station.handle_disconnect("lost status acknowledgment");
+      station.connected = true;
+      station.enqueue_unreported_statuses_v1_6().unwrap();
+    }
+    for (id, status) in [(1, "Faulted"), (2, "Unavailable")] {
+      station.try_send_next(&mut write).await.unwrap();
+      let OcppFrame::Call {
+        message_id,
+        payload,
+        ..
+      } = read_ocpp_frame(&mut peer).await
+      else {
+        panic!("expected a report")
+      };
+      assert_eq!(payload["connectorId"], id, "full={full}");
+      assert_eq!(payload["status"], status);
+      if id == 1 {
+        assert_eq!(payload["timestamp"], then);
+      }
+      station.handle_call_result(&message_id, &json!({})).unwrap();
+    }
+    assert!(station.queue.is_empty());
+    assert!(station.deferred_statuses.is_empty());
+  }
+}
+
+#[test]
+fn fresh_reports_do_not_move_a_transition_or_survive_a_fresh_boot() {
+  use crate::ocpp::TriggerMessage_V1_6;
+  let mut station = registered_station();
+  station.set_connector_status(0, "Faulted", true).unwrap();
+  let then = "2024-01-01T00:00:00Z";
+  station.latest_statuses.get_mut(&0).unwrap().timestamp = then.into();
+  station.set_connector_status(2, "Charging", true).unwrap();
+  station
+    .set_connector_status(1, "Unavailable", true)
+    .unwrap();
+  station.set_connector_status(2, "Occupied", true).unwrap();
+  station
+    .trigger_message_v1_6_standard(
+      TriggerMessage_V1_6::StatusNotification,
+      Some(0),
+    )
+    .unwrap();
+  let triggered = station.queue.back().unwrap();
+  assert!(triggered.triggered_by_csms);
+  assert_ne!(triggered.payload["timestamp"], then);
+  station.handle_disconnect("replay");
+  station.connected = true;
+  station.enqueue_unreported_statuses_v1_6().unwrap();
+  assert_eq!(station.queue[0].payload["timestamp"], then);
+  assert_eq!(station.queue[1].payload["connectorId"], 2);
+  assert_eq!(station.queue[1].payload["status"], "Charging");
+  station.handle_disconnect("fresh boot");
+  station.connected = true;
+  station.enqueue_boot_status_notifications().unwrap();
+  assert_ne!(station.queue[0].payload["timestamp"], then);
+  assert_eq!(station.queue[1].payload["connectorId"], 1);
+  assert_eq!(station.queue.len(), 3);
+}
+
+#[test]
+fn acknowledging_an_older_status_does_not_lose_a_reversal() {
+  let mut station = registered_station();
+  station.set_connector_status(1, "Faulted", true).unwrap();
+  let older = station.queue.pop_front().unwrap();
+  station
+    .set_connector_status(0, "Unavailable", true)
+    .unwrap();
+  station.set_connector_status(1, "Available", true).unwrap();
+  station
+    .apply_call_result_context(&older.context, &json!({}))
+    .unwrap();
+  station.handle_disconnect("reversal not sent");
+  station.connected = true;
+  station.enqueue_unreported_statuses_v1_6().unwrap();
+  assert_eq!(station.queue[0].payload["connectorId"], 0);
+  assert_eq!(station.queue[1].payload["connectorId"], 1);
+  assert_eq!(station.queue[1].payload["status"], "Available");
+  assert_eq!(station.queue.len(), 2);
 }

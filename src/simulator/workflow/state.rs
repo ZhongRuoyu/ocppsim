@@ -351,6 +351,55 @@ impl Engine {
     self.reservations.values().any(|item| *item == connector)
   }
 
+  /// Restores the idle status only while a reservation still owns it.
+  pub(in crate::simulator) fn release_reserved_status(
+    &mut self,
+    connector: u16,
+  ) -> bool {
+    let state = self
+      .connector_mut(connector)
+      .expect("reserved connector exists");
+    if state.transaction.is_none() && state.status == ConnectorStatus::Reserved
+    {
+      state.status = ConnectorStatus::Available;
+      true
+    } else {
+      false
+    }
+  }
+
+  /// Ends reservations affected by an effective OCPP 1.6 service outage.
+  pub(in crate::simulator) fn reconcile_reservations_v1_6(
+    &mut self,
+    report: bool,
+  ) {
+    if self.config.protocol != OcppVersion::V1_6 {
+      return;
+    }
+    // Section 5.13 applies to both the charge point and individual connectors.
+    // A scheduled outage takes effect only when the transaction has finished.
+    let station_down = self.controller_status.out_of_service();
+    let released: Vec<_> = self
+      .reservations
+      .extract_if(.., |_, id| {
+        station_down || self.connectors[id].status.out_of_service()
+      })
+      .map(|(_, id)| id)
+      .collect();
+    for id in released {
+      if !self.release_reserved_status(id) {
+        continue;
+      }
+      if report {
+        // The command's receipt belongs to its own status report. Additional
+        // physical connector reports can wait for queue capacity.
+        self.defer_status_notification(id, ConnectorStatus::Available);
+      } else {
+        self.remember_status_v1_6(id, ConnectorStatus::Available);
+      }
+    }
+  }
+
   /// Returns whether OCPP 1.6 remote starts must authorize before starting.
   pub(in crate::simulator) fn authorize_remote_tx_requests(&self) -> bool {
     self
@@ -379,6 +428,20 @@ impl Engine {
       .connectors
       .get(&connector)
       .ok_or_else(|| anyhow!("Connector {connector} does not exist."))?;
+    if self.config.protocol == OcppVersion::V1_6
+      && self.controller_status.out_of_service()
+    {
+      return Err(
+        crate::OperationError::new(
+          crate::ErrorKind::Unavailable,
+          format!(
+            "Cannot start a transaction while the controller is {}.",
+            self.controller_status.display()
+          ),
+        )
+        .into(),
+      );
+    }
     if state.transaction.is_some() {
       return Err(anyhow!(
         "Connector {connector} already has an active transaction."
@@ -431,25 +494,55 @@ impl Engine {
     Ok(())
   }
 
-  /// Returns connector status after a transaction is no longer active.
-  pub(in crate::simulator) fn inactive_connector_status(
+  /// Releases a stopped or canceled transaction and applies pending changes.
+  fn clear_transaction(
     &mut self,
     connector: u16,
     default_status: ConnectorStatus,
-  ) -> Result<ConnectorStatus> {
+  ) -> Result<()> {
     let has_reservation = self.connector_has_reservation(connector);
-    let connector_state = self.connector_mut(connector)?;
-    let scheduled = connector_state.scheduled_availability.take();
-    if default_status.out_of_service() {
-      return Ok(default_status);
+    let state = self.connector_mut(connector)?;
+    let scheduled = state.scheduled_availability.take();
+    let status = if default_status.out_of_service() {
+      default_status
+    } else if let Some(status) = scheduled {
+      status
+    } else if has_reservation {
+      ConnectorStatus::Reserved
+    } else {
+      default_status
+    };
+    let availability_changed =
+      scheduled == Some(status) && state.status != status;
+    state.transaction = None;
+    state.meter_values.clear_transaction_readings();
+    state.status = status;
+
+    if self.controller_inoperative_scheduled
+      && self
+        .connectors
+        .values()
+        .all(|state| state.transaction.is_none())
+    {
+      self.controller_inoperative_scheduled = false;
+      if self.controller_status == ConnectorStatus::Available {
+        self.controller_status = ConnectorStatus::Unavailable;
+        if self.config.protocol == OcppVersion::V1_6 && self.connected {
+          self.defer_status_notification(0, self.controller_status);
+        } else {
+          self.remember_status_v1_6(0, self.controller_status);
+        }
+      }
     }
-    if let Some(status) = scheduled {
-      return Ok(status);
+    // A local stop completes independently of its availability reports.
+    // Online stop handlers coalesce this with their normal connector report.
+    if availability_changed && self.connected {
+      self.defer_status_notification(connector, status);
+    } else {
+      self.remember_status_v1_6(connector, status);
     }
-    if has_reservation {
-      return Ok(ConnectorStatus::Reserved);
-    }
-    Ok(default_status)
+    self.reconcile_reservations_v1_6(self.connected);
+    Ok(())
   }
 
   /// Transaction events require an online start and cannot follow an end.
@@ -566,12 +659,7 @@ impl Engine {
       .as_ref()
       .filter(|tx| tx.local_id == local_tx_id)
     {
-      let target_status =
-        self.inactive_connector_status(connector, tx.start_rollback_status)?;
-      let connector_state = self.connector_mut(connector)?;
-      connector_state.transaction = None;
-      connector_state.meter_values.clear_transaction_readings();
-      connector_state.status = target_status;
+      self.clear_transaction(connector, tx.start_rollback_status)?;
     }
     if !canceled.is_empty() {
       self.publish_state();
@@ -608,13 +696,7 @@ impl Engine {
       | ConnectorStatus::Occupied => ConnectorStatus::Finishing,
       status => status,
     };
-    let target_status =
-      self.inactive_connector_status(connector, default_status)?;
-    let connector_state = self.connector_mut(connector)?;
-    connector_state.transaction = None;
-    connector_state.meter_values.clear_transaction_readings();
-    connector_state.status = target_status;
-    Ok(())
+    self.clear_transaction(connector, default_status)
   }
 
   /// Retires rollback state when the CSMS may already have ended the
@@ -636,6 +718,8 @@ impl Engine {
         state.status = ConnectorStatus::SuspendedEvse;
       }
       tx.stop = StopState::Uncertain;
+      let status = state.status;
+      self.remember_status_v1_6(connector, status);
     }
   }
 
@@ -653,11 +737,13 @@ impl Engine {
       && let StopState::Reversible(previous) = tx.stop
     {
       tx.stop = StopState::Idle;
-      state.status = if tx.deauthorized {
+      let status = if tx.deauthorized {
         ConnectorStatus::SuspendedEvse
       } else {
         previous
       };
+      state.status = status;
+      self.remember_status_v1_6(connector, status);
     }
   }
 

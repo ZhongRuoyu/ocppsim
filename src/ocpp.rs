@@ -967,6 +967,10 @@ impl ConnectorStatus {
     Self::Faulted,
   ];
 
+  /// Statuses that OCPP 1.6 permits for its main controller.
+  pub(crate) const CONTROLLER_V1_6: &'static [Self] =
+    &[Self::Available, Self::Unavailable, Self::Faulted];
+
   /// OCPP 2.0.1 and 2.1 `StatusNotification.connectorStatus` values.
   pub const V2_X: &'static [Self] = &[
     Self::Available,

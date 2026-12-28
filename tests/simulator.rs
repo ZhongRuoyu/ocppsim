@@ -14,6 +14,31 @@ use tokio::time::timeout;
 /// Maximum wait for a simulator operation, observation, or connection attempt.
 const DEADLINE: Duration = Duration::from_secs(3);
 
+#[tokio::test]
+async fn offline_controller_status_is_published_separately() {
+  let (simulator, mut events) =
+    Simulator::start(SimulatorSettings::default()).unwrap();
+  let handle = simulator.handle();
+  let before = handle.observations().snapshot();
+  assert_eq!(before.controller_status, Some(ConnectorStatus::Available));
+  let mut change = handle
+    .set_connector_status(0, ConnectorStatus::Faulted)
+    .unwrap();
+  assert_eq!(change.wait().await.unwrap(), OperationOutcome::Local);
+  let after = handle.observations().snapshot();
+  assert_eq!(after.controller_status, Some(ConnectorStatus::Faulted));
+  assert_eq!(after.connectors, before.connectors);
+  timeout(DEADLINE, async {
+    while !matches!(
+      events.recv().await.unwrap().kind,
+      EventKind::ControllerStatusChanged(Some(ConnectorStatus::Faulted))
+    ) {}
+  })
+  .await
+  .unwrap();
+  simulator.shutdown().await.unwrap();
+}
+
 #[test]
 fn meter_validation_errors_can_be_matched_and_propagated() {
   for (measurand, value, expected) in [

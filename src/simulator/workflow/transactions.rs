@@ -81,6 +81,8 @@ impl Engine {
       highest_attempted_seq_no: 0,
     });
     connector_state.status = status;
+    // Preserve the change even for an offline start or a lost start reply.
+    self.remember_status_v1_6(connector, status);
 
     self.log(
       LogLevel::Info,
@@ -279,6 +281,7 @@ impl Engine {
     {
       tx.stop = StopState::Reversible(state.status);
       state.status = ConnectorStatus::Finishing;
+      self.remember_status_v1_6(connector, ConnectorStatus::Finishing);
     }
     self.log_transaction_stopped(connector);
     self.emit_runtime_state();
@@ -510,6 +513,38 @@ impl Engine {
         OutgoingAction::StatusNotification.as_str(),
       )?;
     }
+    if connector == 0 && self.config.protocol == OcppVersion::V1_6 {
+      if !crate::ConnectorStatus::CONTROLLER_V1_6.contains(&status.as_status())
+      {
+        return Err(anyhow!(
+          "The controller status must be Available, Unavailable or Faulted."
+        ));
+      }
+      self.controller_status = status;
+      self.controller_inoperative_scheduled = false;
+    } else {
+      self.set_physical_connector_status(connector, status)?;
+    }
+    self.mark_operation_applied();
+    self.log(
+      LogLevel::Info,
+      format!("Connector {} status set to {}", connector, status.display()),
+    );
+    if is_connected {
+      self.enqueue_status_notification(connector)?;
+    } else {
+      self.remember_status_v1_6(connector, status);
+    }
+    self.reconcile_reservations_v1_6(is_connected);
+    Ok(())
+  }
+
+  /// Preserves operator changes across transaction rollbacks.
+  fn set_physical_connector_status(
+    &mut self,
+    connector: u16,
+    status: ConnectorStatus,
+  ) -> Result<()> {
     let connector_state = self.connector_mut(connector)?;
     if matches!(
       status,
@@ -534,14 +569,6 @@ impl Engine {
       if matches!(tx.stop, StopState::Reversible(_)) {
         tx.stop = StopState::Idle;
       }
-    }
-    self.mark_operation_applied();
-    self.log(
-      LogLevel::Info,
-      format!("Connector {} status set to {}", connector, status.display()),
-    );
-    if is_connected {
-      self.enqueue_status_notification(connector)?;
     }
     Ok(())
   }

@@ -153,6 +153,29 @@ OCPP 1.6 security `ExtendedTriggerMessage` accepts the whitepaper values:
 `LogStatusNotification`, `MeterValues`, `SignChargePointCertificate`, and
 `StatusNotification`.
 
+Both OCPP 1.6 triggers follow section 5.17 for `StatusNotification`.
+Omitting `connectorId` requests the main controller followed by every physical
+connector.
+An explicit zero requests only the controller, despite the positive ID
+constraint in section 6.51.
+The simulator accepts the batch only if all reports fit in the queue.
+Meter reports cover physical connectors only.
+
+The controller has its own `Available`, `Unavailable`, or `Faulted` status.
+Setting connector zero locally changes the controller independently.
+The Rust API exposes it in `Snapshot::controller_status` and emits
+`ControllerStatusChanged` when the value or its visibility changes.
+An OCPP 1.6 `ChangeAvailability` for zero addresses the controller and all
+connectors.
+Each connector reports its scheduled availability change when its transaction
+ends, and the controller reports after the last transaction ends.
+A local stop completes independently of these automatic reports, including
+when they must wait for queue space.
+On a reconnect that skips boot, the station reports the current status of
+each target whose status changed offline or whose report was unacknowledged.
+These reports retain their original timestamps and follow the order of
+the latest changes, even when the queue fills during replay.
+
 OCPP 2.0.1 `TriggerMessage` accepts `BootNotification`,
 `FirmwareStatusNotification`, `Heartbeat`, `LogStatusNotification`,
 `MeterValues`, `SignChargingStationCertificate`, `SignV2GCertificate`,
@@ -562,7 +585,8 @@ has an uncertain outcome.
 
 Transaction starts are accepted only on known, startable connectors.
 Unavailable, faulted, reserved, occupied, and finishing connectors reject
-starts.
+starts. In OCPP 1.6, an unavailable or faulted controller also blocks local
+and remote starts, including a start whose authorization reply arrives later.
 Already-active connectors reject local starts and OCPP 1.6 remote starts.
 For OCPP 2.x `RequestStartTransaction`, an active requested EVSE is accepted
 with the existing `transactionId` only while a transaction started online
@@ -643,6 +667,12 @@ The connector rejects local `Charging` and `Occupied` overrides until the
 deauthorized transaction ends.
 
 Reservations are keyed by reservation ID and duplicate IDs are rejected.
+In OCPP 1.6, a faulted or unavailable main controller returns `Faulted` or
+`Unavailable` for new reservations, including automatic connector selection.
+A fault or unavailability ends existing reservations on the affected connector,
+or on all connectors for a controller outage.
+A connector held in `Reserved` becomes `Available` when its reservation ends,
+unless it has itself gone out of service.
 Reservation support is partial in every version: token ownership and expiry
 fields are checked for presence but are not retained or enforced.
 Reservations do not expire automatically, and even the reservation owner cannot

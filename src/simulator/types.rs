@@ -726,6 +726,8 @@ pub(in crate::simulator) enum PendingContext {
   StatusNotification {
     /// Connector whose status was reported.
     connector: u16,
+    /// State captured when the report was queued.
+    status: ConnectorStatus,
   },
   /// OCPP 1.6 start awaiting a CSMS transaction ID.
   StartTxV1_6 {
@@ -1056,6 +1058,17 @@ pub(in crate::simulator) struct ConfigurationEntry {
   pub(in crate::simulator) origin: ConfigurationOrigin,
 }
 
+/// Captures a transition independently of any reports requested later.
+#[derive(Debug)]
+pub(in crate::simulator) struct StatusReport {
+  /// Orders events even when their wall-clock timestamps are identical.
+  pub(in crate::simulator) sequence: u64,
+  /// Time of the last wire status change.
+  pub(in crate::simulator) timestamp: String,
+  /// Local status before conversion to the active wire protocol.
+  pub(in crate::simulator) status: ConnectorStatus,
+}
+
 /// Mutable protocol state confined to one simulator task.
 pub(in crate::simulator) struct Engine {
   /// Receipt and local outcome tracked during command dispatch.
@@ -1081,6 +1094,13 @@ pub(in crate::simulator) struct Engine {
     BTreeMap<String, jsonschema::Validator>,
   /// IDs already received on this connection for duplicate detection.
   pub(in crate::simulator) incoming_message_ids: BTreeSet<String>,
+  /// Independent main controller status reported as connector zero in 1.6.
+  pub(in crate::simulator) controller_status: ConnectorStatus,
+  /// Last acknowledged OCPP 1.6 wire status for each target, including zero.
+  pub(in crate::simulator) reported_statuses_v1_6:
+    BTreeMap<u16, OcppConnectorStatus>,
+  /// Whether the controller must go offline after the last transaction.
+  pub(in crate::simulator) controller_inoperative_scheduled: bool,
   /// Physical connector state indexed by one-based ID.
   pub(in crate::simulator) connectors: BTreeMap<u16, ConnectorState>,
   /// Current OCPP values, access flags, and origins.
@@ -1099,9 +1119,13 @@ pub(in crate::simulator) struct Engine {
   pub(in crate::simulator) retained_remote_starts: VecDeque<QueuedCall>,
   /// Outbound calls waiting for their turn on the wire.
   pub(in crate::simulator) queue: VecDeque<QueuedCall>,
-  /// Latest automatic report per connector waiting for queue space.
+  /// Latest status per target, including offline changes for 1.6 replay.
+  pub(in crate::simulator) latest_statuses: BTreeMap<u16, StatusReport>,
+  /// Next local order number for a status change.
+  pub(in crate::simulator) next_status_sequence: u64,
+  /// Targets waiting for queue space, in order of their latest changes.
   pub(in crate::simulator) deferred_statuses:
-    BTreeMap<u16, (ConnectorStatus, Option<OperationId>)>,
+    BTreeMap<u64, (u16, Option<OperationId>)>,
   /// Single outstanding call awaiting a response or timeout.
   pub(in crate::simulator) pending: Option<PendingCall>,
   /// Counter used to assign outgoing CALL identifiers.

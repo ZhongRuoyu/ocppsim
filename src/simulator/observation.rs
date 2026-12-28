@@ -142,6 +142,14 @@ impl Engine {
     snapshot.queue_depth = self.queue.len();
     snapshot.pending = self.pending.as_ref().map(pending_request);
     snapshot.pending_reconnect = self.security.pending_reconnect.is_some();
+    let controller = (self.config.protocol == OcppVersion::V1_6)
+      .then(|| self.controller_status.as_status());
+    if controller != snapshot.controller_status {
+      snapshot.controller_status = controller;
+      if let Some(events) = &mut events {
+        events.push(EventKind::ControllerStatusChanged(controller));
+      }
+    }
     for id in changes.connectors {
       let next = self.connectors.get(&id).map(|state| Connector {
         status: state.status.as_status(),

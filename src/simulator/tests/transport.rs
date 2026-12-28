@@ -31,7 +31,8 @@ impl Wake for CaptureSnapshot {
   }
 }
 
-async fn snapshot_at_next_event(
+/// Captures the snapshot as soon as an event wakes the subscriber.
+pub(super) async fn snapshot_at_next_event(
   observations: &Observations,
   work: impl Future<Output = ()>,
 ) -> (EventKind, Snapshot) {
@@ -579,4 +580,22 @@ async fn a_queued_disconnect_interrupts_a_stalled_write() {
     .await
     .is_err()
   );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_status_write_leaves_the_original_change_for_replay() {
+  let mut station = super::boot::registered_station();
+  station.set_connector_status(0, "Faulted", true).unwrap();
+  let then = "2024-01-01T00:00:00Z";
+  station.latest_statuses.get_mut(&0).unwrap().timestamp = then.into();
+  station
+    .set_connector_status(1, "Unavailable", true)
+    .unwrap();
+  station.enqueue_status_notification(0).unwrap();
+  assert!(!station.send_next_or_disconnect(&mut StalledSink).await);
+  station.connected = true;
+  station.enqueue_unreported_statuses_v1_6().unwrap();
+  assert_eq!(station.queue[0].payload["connectorId"], 0);
+  assert_eq!(station.queue[0].payload["timestamp"], then);
+  assert_eq!(station.queue[1].payload["connectorId"], 1);
 }
