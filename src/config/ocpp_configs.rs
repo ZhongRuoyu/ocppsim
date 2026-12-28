@@ -7,7 +7,10 @@ use anyhow::{Result, anyhow, bail};
 use super::{
   ConfigFile, ConfigOverrides, ProfileConfig, normalize_heartbeat_seconds,
 };
-use crate::ocpp::{ConfigurationKey, validate_heartbeat_interval};
+use crate::ocpp::{
+  ConfigurationKey, OcppVersion, basic_auth_passwords_equal,
+  validate_heartbeat_interval,
+};
 
 /// Merged OCPP settings and their typed simulator equivalents.
 pub(super) struct ConfiguredValues {
@@ -37,6 +40,7 @@ struct ValueSource {
 
 /// Merges global, profile, and explicit settings in increasing priority.
 pub(super) fn resolve(
+  protocol: OcppVersion,
   global: &ConfigFile,
   profile: &ProfileConfig,
   profile_name: Option<&str>,
@@ -44,6 +48,7 @@ pub(super) fn resolve(
 ) -> Result<ConfiguredValues> {
   let mut warnings = Vec::new();
   let mut values = scope_values(
+    protocol,
     &global.configs,
     &ConfigOverrides {
       connectors: global.connectors,
@@ -57,6 +62,7 @@ pub(super) fn resolve(
   )?;
   if let Some(name) = profile_name {
     values.extend(scope_values(
+      protocol,
       &profile.configs,
       &ConfigOverrides {
         connectors: profile.connectors,
@@ -70,6 +76,7 @@ pub(super) fn resolve(
     )?);
   }
   values.extend(scope_values(
+    protocol,
     &overrides
       .configs
       .iter()
@@ -81,7 +88,7 @@ pub(super) fn resolve(
     "explicit settings",
     &mut warnings,
   )?);
-  apply_native(&mut values, overrides, None, &mut warnings);
+  apply_native(protocol, &mut values, overrides, None, &mut warnings);
 
   let connectors =
     number::<u16>(&values, ConfigurationKey::NumberOfConnectors)?;
@@ -130,6 +137,7 @@ pub(super) fn resolve(
 
 /// Canonicalizes aliases within one scope and rejects conflicting values.
 fn scope_values(
+  protocol: OcppVersion,
   configs: &BTreeMap<String, toml::Value>,
   native: &ConfigOverrides,
   scope: &str,
@@ -148,7 +156,7 @@ fn scope_values(
       ),
     };
     if let Some(previous) = values.get(&key.canonical()) {
-      if !equivalent(key.canonical(), &previous.value, &value) {
+      if !equivalent(protocol, key.canonical(), &previous.value, &value) {
         bail!(
           "Conflicting OCPP aliases `{}` and `{name}` in {scope}.",
           previous.name
@@ -165,12 +173,13 @@ fn scope_values(
       );
     }
   }
-  apply_native(&mut values, native, Some(scope), warnings);
+  apply_native(protocol, &mut values, native, Some(scope), warnings);
   Ok(values)
 }
 
 /// Applies native options and warns about conflicts in a file scope.
 fn apply_native(
+  protocol: OcppVersion,
   values: &mut BTreeMap<ConfigurationKey, ValueSource>,
   native: &ConfigOverrides,
   scope: Option<&str>,
@@ -201,7 +210,7 @@ fn apply_native(
     let Some(value) = value else { continue };
     if let Some(scope) = scope
       && let Some(previous) = values.get(&key)
-      && !equivalent(key, &previous.value, &value)
+      && !equivalent(protocol, key, &previous.value, &value)
     {
       warnings.push(format!(
         "In {scope}, `configs.{}` conflicts with `{name}`; \
@@ -236,9 +245,16 @@ fn number<T: std::str::FromStr>(
     .transpose()
 }
 
-/// Checks for an exact text match, also accepting equal integer values for
-/// `HeartbeatInterval`, `SecurityProfile`, and `NumberOfConnectors`.
-fn equivalent(key: ConfigurationKey, first: &str, second: &str) -> bool {
+/// Compares a canonical key by credential bytes, integer value, or exact text.
+fn equivalent(
+  protocol: OcppVersion,
+  key: ConfigurationKey,
+  first: &str,
+  second: &str,
+) -> bool {
+  if key == ConfigurationKey::AuthorizationKey {
+    return basic_auth_passwords_equal(protocol, first, second);
+  }
   if first == second {
     return true;
   }
@@ -278,7 +294,9 @@ mod tests {
       }
       profile.heartbeat_seconds = (mask & 8 != 0).then_some(40);
       cli.heartbeat_seconds = (mask & 16 != 0).then_some(50);
-      let resolved = resolve(&global, &profile, Some("example"), &cli).unwrap();
+      let resolved =
+        resolve(OcppVersion::V1_6, &global, &profile, Some("example"), &cli)
+          .unwrap();
       let expected = (0..5)
         .rev()
         .find(|tier| mask & (1 << tier) != 0)
@@ -318,6 +336,7 @@ HeartbeatInterval = 30
     )
     .unwrap();
     let resolved = resolve(
+      OcppVersion::V1_6,
       &global,
       &profile,
       Some("example"),
@@ -362,6 +381,7 @@ AuthorizeRemoteTxRequests = false
     )
     .unwrap();
     let resolved = resolve(
+      OcppVersion::V1_6,
       &global,
       &profile,
       Some("example"),
@@ -399,6 +419,7 @@ NumberOfConnectors = 3
     )
     .unwrap();
     let resolved = resolve(
+      OcppVersion::V1_6,
       &global,
       &profile,
       Some("example"),
@@ -426,7 +447,9 @@ NumberOfConnectors = 3
       basic_auth_password: Some("cli-password".to_string()),
       ..ConfigOverrides::default()
     };
-    let resolved = resolve(&global, &profile, Some("example"), &cli).unwrap();
+    let resolved =
+      resolve(OcppVersion::V1_6, &global, &profile, Some("example"), &cli)
+        .unwrap();
     assert_eq!(resolved.security_profile, Some(3));
     assert_eq!(resolved.connectors, Some(4));
     assert_eq!(
@@ -452,6 +475,7 @@ NumberOfConnectors = 3
       let global = toml::from_str(text).unwrap();
       assert!(
         resolve(
+          OcppVersion::V1_6,
           &global,
           &ProfileConfig::default(),
           None,
@@ -464,6 +488,7 @@ NumberOfConnectors = 3
       toml::from_str("[configs]\nHeartbeatInterval = 'invalid'").unwrap();
     assert_eq!(
       resolve(
+        OcppVersion::V1_6,
         &global,
         &ProfileConfig::default(),
         None,

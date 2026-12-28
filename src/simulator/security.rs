@@ -36,7 +36,7 @@ use url::Url;
 
 use crate::ocpp::{
   SecurityEventType, basic_auth_password_requirement,
-  is_valid_basic_auth_password,
+  basic_auth_passwords_equal, is_valid_basic_auth_password,
 };
 use crate::sensitive::{redact_text_secrets, redact_transfer_location};
 
@@ -253,9 +253,10 @@ impl Engine {
     password: Option<&str>,
   ) -> bool {
     let current = self.security.basic_auth_password.as_deref();
-    match (self.config.protocol, current, password) {
-      // OCPP 1.6 encodes key bytes as hex. OCPP 2.x uses the text directly.
-      (OcppVersion::V1_6, Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+    match (current, password) {
+      (Some(a), Some(b)) => {
+        basic_auth_passwords_equal(self.config.protocol, a, b)
+      }
       _ => current == password,
     }
   }

@@ -679,6 +679,104 @@ NumberOfConnectors = 2
   }
 
   #[test]
+  fn password_aliases_compare_the_effective_credentials() {
+    use OcppVersion::{V1_6, V2_0_1, V2_1};
+
+    let key = "0123456789abcdef0123456789abcdef";
+    let upper = key.to_ascii_uppercase();
+    let aliases = |protocol, other: &str| {
+      SimulatorSettings::builder()
+        .protocol(protocol)
+        .configuration(ConfigurationKey::AuthorizationKey, key)
+        .configuration(ConfigurationKey::BasicAuthPassword, other)
+        .build()
+    };
+    let config = aliases(V1_6, &upper).unwrap().into_config();
+    assert_eq!(config.basic_auth_password.as_deref(), Some(key));
+    assert_eq!(config.ocpp_configs.len(), 1);
+    assert_eq!(
+      config.ocpp_configs[&ConfigurationKey::AuthorizationKey],
+      key
+    );
+    assert_eq!(config.config_warnings, Vec::<String>::new());
+
+    for (protocol, other) in [
+      (V1_6, "1123456789abcdef0123456789abcdef"),
+      (V2_0_1, upper.as_str()),
+      (V2_1, upper.as_str()),
+    ] {
+      assert!(aliases(protocol, key).is_ok());
+      let error = aliases(protocol, other).unwrap_err().to_string();
+      assert!(error.contains("Conflicting OCPP aliases"));
+      assert!(!error.contains(key));
+      assert!(!error.contains(other));
+    }
+  }
+
+  #[test]
+  fn file_password_aliases_ignore_case_only_for_valid_hex_keys() {
+    let key = "0123456789abcdef0123456789abcdef";
+    for (value, equivalent) in [
+      (key, true),
+      ("0123456789abcdef0123456789abcdef0", false),
+      ("0123456789abcdef0123456789abcdeg", false),
+    ] {
+      let source = ConfigFile::new(&format!(
+        "[configs]\nAuthorizationKey = '{value}'\nBasicAuthPassword = '{}'",
+        value.to_ascii_uppercase()
+      ));
+      // A valid override isolates the alias check from final validation.
+      let result = SimulatorSettings::builder()
+        .config_file(&source.0)
+        .basic_auth_password(key)
+        .build();
+      assert_eq!(result.is_ok(), equivalent);
+    }
+  }
+
+  #[test]
+  fn native_password_alias_warnings_use_the_selected_protocol() {
+    let source = ConfigFile::new(
+      r#"
+protocol = "2.1"
+basic-auth-password = "0123456789abcdef0123456789abcdef"
+[configs]
+AuthorizationKey = "0123456789ABCDEF0123456789ABCDEF"
+[charge-points.example]
+ws-url = "ws://localhost/ocpp"
+id = "CP-1"
+protocol = "1.6"
+basic-auth-password = "0123456789ABCDEF0123456789ABCDEF01234567"
+[charge-points.example.configs]
+BasicAuthPassword = "0123456789abcdef0123456789abcdef01234567"
+"#,
+    );
+    let profile = SimulatorSettings::builder().profile(&source.0, "example");
+    let config = profile.clone().build().unwrap().into_config();
+    assert_eq!(config.config_warnings, Vec::<String>::new());
+    assert!(config.ocpp_configs.is_empty());
+    assert_eq!(
+      config.basic_auth_password.as_deref(),
+      Some("0123456789ABCDEF0123456789ABCDEF01234567")
+    );
+
+    let config = profile
+      .protocol(OcppVersion::V2_0_1)
+      .build()
+      .unwrap()
+      .into_config();
+    assert_eq!(config.config_warnings.len(), 2);
+    assert!(config.config_warnings[0].contains("configs.AuthorizationKey"));
+    assert!(config.config_warnings[1].contains("configs.BasicAuthPassword"));
+    assert!(
+      config
+        .config_warnings
+        .iter()
+        .all(|w| !w.contains("01234567"))
+    );
+  }
+
+  #[test]
   fn configuration_aliases_and_invalid_values_use_the_shared_resolver() {
     let settings = SimulatorSettings::builder()
       .configuration(ConfigurationKey::NumberOfConnectors, "2")

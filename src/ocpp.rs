@@ -89,6 +89,20 @@ pub fn is_valid_basic_auth_password(
   }
 }
 
+/// Compares Basic Auth passwords by the bytes used for authentication.
+pub fn basic_auth_passwords_equal(
+  protocol: OcppVersion,
+  first: &str,
+  second: &str,
+) -> bool {
+  // Only valid OCPP 1.6 keys encode bytes as hex. Configuration aliases
+  // can be compared before the winning password has been validated.
+  first == second
+    || (protocol == OcppVersion::V1_6
+      && first.eq_ignore_ascii_case(second)
+      && is_valid_v1_6_authorization_key(first))
+}
+
 /// Validates configured `BootNotification` identity fields against schemas.
 pub fn validate_boot_notification_fields(
   protocol: OcppVersion,

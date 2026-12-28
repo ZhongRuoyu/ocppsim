@@ -303,9 +303,10 @@ fn resolve_values(
   };
 
   let configured =
-    ocpp_configs::resolve(&global, &profile, profile_name, overrides).map_err(
-      |error| anyhow!("{source} in {}: {error}", config_path.display()),
-    )?;
+    ocpp_configs::resolve(protocol, &global, &profile, profile_name, overrides)
+      .map_err(|error| {
+        anyhow!("{source} in {}: {error}", config_path.display())
+      })?;
   let security_profile = configured.security_profile;
   let basic_auth_password = configured.basic_auth_password;
   if let Some(password) = basic_auth_password.as_deref()
