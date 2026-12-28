@@ -240,6 +240,21 @@ impl Csms {
     .expect("expected structured event")
   }
 
+  /// Returns the projected payload of a station-initiated operation.
+  async fn observed_request(&mut self, id: OperationId) -> Value {
+    let event = self
+      .event(|event| {
+        matches!(&event.kind, EventKind::Protocol(message)
+          if message.direction == Direction::Outgoing
+            && message.operation_id == Some(id))
+      })
+      .await;
+    let EventKind::Protocol(message) = event.kind else {
+      unreachable!()
+    };
+    message.payload.expect("expected a projected payload")
+  }
+
   /// Checks that the registration event and the snapshot agree.
   async fn expect_registration(&mut self, expected: BootRegistrationStatus) {
     self
@@ -2761,6 +2776,42 @@ async fn canceled_transaction_events_preserve_the_next_wire_sequence() {
 }
 
 #[tokio::test]
+async fn observations_preserve_exact_meter_values_across_protocols() {
+  let boundary = format!("1.{}1", "0".repeat(77));
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 100).await;
+    for text in ["9007199254740993", "1e-400", "1e+400", &boundary] {
+      let reading =
+        MeterReading::new(Measurand::Voltage, text.parse().unwrap()).unwrap();
+      let operation = peer
+        .handle
+        .send_meter_with_update(1, MeterUpdate::Set(reading.clone()))
+        .unwrap();
+      let (id, frame) =
+        peer.exchange(operation, "MeterValues", json!({})).await;
+      let snapshot = peer.handle.observations().snapshot();
+      assert!(snapshot.connectors[&1].readings.contains(&reading));
+      peer
+        .event(|event| {
+          matches!(&event.kind, EventKind::ConnectorChanged {
+            connector: 1, state: Some(state), ..
+          } if state.readings.contains(&reading))
+        })
+        .await;
+      let path = "/meterValue/0/sampledValue/0/value";
+      let sample = frame[3].pointer(path).unwrap();
+      if protocol == OcppVersion::V1_6 {
+        assert_eq!(sample.as_str(), Some(text));
+      } else {
+        assert_eq!(sample.as_number().unwrap().as_str(), text);
+      }
+      assert_eq!(peer.observed_request(id).await.pointer(path), Some(sample));
+    }
+    peer.finish().await;
+  }
+}
+
+#[tokio::test]
 async fn observed_meter_reports_retain_the_units_on_the_wire() {
   let mut peer = Csms::connect(OcppVersion::V2_1, 100).await;
   for (measurand, unit) in [
@@ -2774,20 +2825,10 @@ async fn observed_meter_reports_retain_the_units_on_the_wire() {
       .send_meter_with_update(1, MeterUpdate::Set(reading))
       .unwrap();
     let (id, frame) = peer.exchange(operation, "MeterValues", json!({})).await;
-    let event = peer
-      .event(|event| {
-        matches!(&event.kind,
-      EventKind::Protocol(message) if message.direction == Direction::Outgoing
-        && message.operation_id == Some(id))
-      })
-      .await;
-    let EventKind::Protocol(message) = event.kind else {
-      unreachable!()
-    };
     let path = "/meterValue/0/sampledValue/0/unitOfMeasure/unit";
     assert_eq!(frame[3].pointer(path), Some(&json!(unit)));
     assert_eq!(
-      message.payload.unwrap().pointer(path),
+      peer.observed_request(id).await.pointer(path),
       frame[3].pointer(path)
     );
   }

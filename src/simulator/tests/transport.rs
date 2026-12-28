@@ -51,6 +51,42 @@ async fn snapshot_at_next_event(
 }
 
 #[tokio::test]
+async fn oversized_number_omits_the_observation_payload_only() {
+  for strict in [false, true] {
+    let (mut write, _read, _tx, mut rx) = in_memory_ws_pair().await;
+    let mut station = simulator_for_tests_with_protocol(OcppVersion::V2_1);
+    let (publisher, observations, _) = Publisher::new(station.config.protocol);
+    station.initialize_observations(publisher);
+    station.config.strict = strict;
+    station.connected = true;
+    let id: Value =
+      serde_json::from_str(&format!("1.{}", "0".repeat(32768))).unwrap();
+    let request = crate::ocpp::build_call(
+      "trigger",
+      "TriggerMessage",
+      &json!({"requestedMessage":"StatusNotification", "evse":{"id":id}}),
+    );
+    let (event, _) = snapshot_at_next_event(&observations, async {
+      station.handle_ws_text(request, &mut write).await.unwrap();
+    })
+    .await;
+    let EventKind::Protocol(message) = event else {
+      panic!("expected a protocol observation");
+    };
+    assert_eq!(message.message_id.as_deref(), Some("trigger"));
+    assert_eq!(message.action.as_deref(), Some("TriggerMessage"));
+    assert!(message.payload.is_none());
+    let crate::ocpp::OcppFrame::CallResult { payload, .. } =
+      super::ws_lifecycle::read_ocpp_frame(&mut rx).await
+    else {
+      panic!("expected a trigger response");
+    };
+    assert_eq!(payload["status"], "Accepted");
+    assert_eq!(station.queue[0].payload["evseId"], 1);
+  }
+}
+
+#[tokio::test]
 async fn outgoing_events_publish_the_pending_request_and_applied_config() {
   let (mut write, _read, _server_write, _server_read) =
     in_memory_ws_pair().await;

@@ -924,6 +924,26 @@ fn json_meter_deltas_preserve_integers_and_reject_out_of_range_numbers() {
 }
 
 #[test]
+fn oversized_meter_values_cannot_replace_a_stored_reading() {
+  let mut readings = MeterReadings::default();
+  let measurand = Measurand::Voltage;
+  let text = format!("1.{}1", "0".repeat(77));
+  let reading = MeterReading::new(measurand, text.parse().unwrap()).unwrap();
+  assert_eq!(reading.value().as_str(), text);
+  readings.set(reading.clone()).unwrap();
+
+  let number = format!("{text}1").parse::<serde_json::Number>().unwrap();
+  assert_eq!(
+    MeterReading::new(measurand, number.clone()),
+    Err(MeterError::ValueTooLong)
+  );
+  let mut oversized = reading.clone();
+  oversized.value = number;
+  assert_eq!(readings.set(oversized), Err(MeterError::ValueTooLong));
+  assert_eq!(readings.get(measurand), Some(&reading));
+}
+
+#[test]
 fn meter_bounds_apply_to_the_stored_decimal() {
   use serde_json::Number;
 

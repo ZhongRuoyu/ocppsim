@@ -1,7 +1,8 @@
 //! Filters protocol payloads before logging or publishing them.
 
-use serde_json::Value;
+use serde_json::{Number, Value};
 
+use crate::metering::MAX_NUMBER_BYTES;
 use crate::ocpp::{BootReason, OcppVersion, StopReason};
 use crate::sensitive::{REDACTED_VALUE, redact_text_secrets};
 
@@ -270,7 +271,7 @@ fn project_object(
           Some(Value::Array(list))
         }
         "value" if !sampled => None,
-        _ => project_scalar(protocol, key, value),
+        _ => project_scalar(protocol, key, value)?,
       };
       if let Some(projected) = projected {
         fields.insert(key.clone(), projected);
@@ -280,8 +281,34 @@ fn project_object(
   Ok(Value::Object(fields))
 }
 
-/// Retains recognized numeric fields and bounded, validated text.
+/// Checks numeric size before copying any arbitrary-precision digits.
+/// An oversized number invalidates the whole projection.
 fn project_scalar(
+  protocol: OcppVersion,
+  key: &str,
+  value: &Value,
+) -> Result<Option<Value>, ()> {
+  let text = match (key, value) {
+    (
+      "connectorId" | "evseId" | "id" | "interval" | "seqNo" | "remoteStartId"
+      | "transactionId" | "meterStart" | "meterStop" | "multiplier" | "value",
+      Value::Number(number),
+    ) => number.as_str(),
+    // OCPP 1.6 encodes sampled values as decimal strings.
+    ("value", Value::String(text)) => text.as_str(),
+    _ => return Ok(project_text(protocol, key, value)),
+  };
+  if text.len() > MAX_NUMBER_BYTES {
+    return Err(());
+  }
+  if value.is_string() && text.parse::<Number>().is_err() {
+    return Ok(None);
+  }
+  Ok(Some(value.clone()))
+}
+
+/// Retains bounded text matching a recognized protocol field.
+fn project_text(
   protocol: OcppVersion,
   key: &str,
   value: &Value,
@@ -290,15 +317,6 @@ fn project_scalar(
     ConnectorStatus, Measurand, MeterUnit, MeterValueLocation, ReadingContext,
     ResponseStatus, TransactionTriggerReason,
   };
-  let number = match key {
-    "connectorId" | "evseId" | "id" | "interval" | "seqNo"
-    | "remoteStartId" | "transactionId" | "meterStart" | "meterStop"
-    | "multiplier" | "value" => value.is_number(),
-    _ => false,
-  };
-  if number {
-    return Some(value.clone());
-  }
   let text = value.as_str()?;
   // All visible strings pass type-specific bounds or protocol value lists.
   if text.len() > 80 {
@@ -338,7 +356,6 @@ fn project_scalar(
           .strip_prefix("tx-")
           .is_some_and(|id| id.parse::<u64>().is_ok())
     }
-    "value" => text.parse::<f64>().is_ok_and(f64::is_finite),
     _ => false,
   };
   safe.then(|| value.clone())
@@ -347,6 +364,37 @@ fn project_scalar(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn oversized_numbers_omit_only_projections_that_would_copy_them() {
+    let number = "1".repeat(MAX_NUMBER_BYTES + 1).parse::<Number>().unwrap();
+    let project = |body: Value| {
+      observed_payload(OcppVersion::V2_1, "TransactionEvent", &body)
+    };
+    for body in [
+      json!({"seqNo": number}),
+      json!({"seqNo": 2, "evse": {"id": number}}),
+      json!({"transactionInfo": {"remoteStartId": number}}),
+      json!({"meterValue": [{"sampledValue": [
+        {"value": 1}, {"value": number}
+      ]}]}),
+    ] {
+      assert_eq!(project(body), None);
+    }
+    let v1 = json!({"meterValue": [{"sampledValue": [
+      {"value": number.as_str()}
+    ]}]});
+    assert_eq!(
+      observed_payload(OcppVersion::V1_6, "MeterValues", &v1),
+      None
+    );
+
+    // Values outside sampledValue and opaque data are never projected.
+    assert_eq!(
+      project(json!({"seqNo": 2, "value": number, "data": number})),
+      Some(json!({"seqNo": 2}))
+    );
+  }
 
   #[test]
   fn projected_reasons_use_the_wire_spelling_for_the_field() {
@@ -389,7 +437,7 @@ mod tests {
   fn observed_transaction_ids_keep_wire_formats_and_omit_free_text() {
     let uuid = uuid::Uuid::new_v4();
     assert!(
-      project_scalar(
+      project_text(
         OcppVersion::V1_6,
         "transactionId",
         &json!(uuid.to_string())
@@ -405,7 +453,7 @@ mod tests {
     ] {
       let value = json!(text);
       assert_eq!(
-        project_scalar(OcppVersion::V2_1, "transactionId", &value),
+        project_text(OcppVersion::V2_1, "transactionId", &value),
         visible.then_some(value)
       );
     }

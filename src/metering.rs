@@ -8,10 +8,16 @@ use serde_json::Number;
 
 use crate::ocpp::{Measurand, MeterUnit, MeterValueLocation, OcppVersion};
 
+/// Maximum size of a stored reading or projected number in JSON notation.
+/// Includes the sign, decimal point and exponent.
+pub(crate) const MAX_NUMBER_BYTES: usize = 80;
+
 /// Why a meter reading or delta could not be constructed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MeterError {
+  /// The JSON representation of the reading exceeds 80 bytes.
+  ValueTooLong,
   /// The imported energy register requires signed 64-bit whole watt-hours.
   InvalidEnergyRegister,
   /// State of charge must be between 0 and 100 percent inclusive.
@@ -29,6 +35,9 @@ pub enum MeterError {
 impl fmt::Display for MeterError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.write_str(match self {
+      Self::ValueTooLong => {
+        return write!(f, "Meter values must fit in {MAX_NUMBER_BYTES} bytes.");
+      }
       Self::InvalidEnergyRegister => {
         "The energy register must be an integer in Wh."
       }
@@ -179,11 +188,13 @@ impl MeterReading {
   }
 
   /// Builds a reading in the measurand's canonical OCPP unit and location.
+  /// Retains the supplied JSON number without rounding or truncating it.
   /// Check [`Measurand::is_supported`] for the version of the simulator
   /// that will receive the reading.
   ///
   /// # Errors
   ///
+  /// Returns [`MeterError::ValueTooLong`] if the JSON number exceeds 80 bytes.
   /// Returns an error for a non-integer imported energy register or a value
   /// outside its signed 64-bit range, a state of charge outside 0 through 100,
   /// a display flag other than 0 or 1, or a power factor outside -1 through 1.
@@ -224,6 +235,10 @@ impl MeterReading {
 
   /// Checks the invariants needed by the built-in measurement commands.
   fn validate(&self) -> Result<(), MeterError> {
+    // Snapshots and connector events copy readings outside payload projection.
+    if self.value.as_str().len() > MAX_NUMBER_BYTES {
+      return Err(MeterError::ValueTooLong);
+    }
     match self.measurand {
       Measurand::Soc
       | Measurand::DisplayPresentSoc

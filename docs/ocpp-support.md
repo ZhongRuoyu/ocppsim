@@ -432,7 +432,11 @@ Use integer operands for large integer readings; lossy mixed conversions
 and nonzero adjustments too small to change the stored value are rejected.
 
 OCPP 1.6 encodes values as strings and OCPP 2.x uses JSON numbers.
-Integer readings retain their precision.
+The Rust API preserves the supplied JSON number in stored readings,
+outgoing samples, and observations.
+`MeterReading::new` rejects numbers longer than 80 bytes in JSON notation
+with `MeterError::ValueTooLong`.
+The limit counts the sign, decimal point, and exponent.
 OCPP 1.6 omits the unit field for frequency, RPM, and power factor because
 its unit enumeration cannot represent Hz, RPM, or a unitless ratio.
 OCPP 2.x also omits the unit for unitless readings.
