@@ -182,10 +182,20 @@ Each connector reports its scheduled availability change when its transaction
 ends, and the controller reports after the last transaction ends.
 A local stop completes independently of these automatic reports, including
 when they must wait for queue space.
-On a reconnect that skips boot, the station reports the current status of
-each target whose status changed offline or whose report was unacknowledged.
+When an OCPP 1.6 station resumes an accepted registration, it checks the
+controller and each connector.
+It reports the current status if it differs from the last acknowledged
+status or has never been acknowledged.
 These reports retain their original timestamps and follow the order of
 the latest changes, even when the queue fills during replay.
+
+When an OCPP 2.0.1 station resumes an accepted registration, it reports every
+connector if the outage lasted longer than `OfflineThreshold` seconds.
+For shorter outages and at the threshold, it reports the latest status of
+each connector whose status changed offline or remains unacknowledged.
+A change counts even if the connector returns to its previous status.
+Local transitions that map to the same OCPP status do not count.
+OCPP 2.1 does not implement offline status replay via `NotifyEvent`.
 
 OCPP 2.0.1 `TriggerMessage` accepts `BootNotification`,
 `FirmwareStatusNotification`, `Heartbeat`, `LogStatusNotification`,
@@ -354,9 +364,10 @@ and expiry limitations described below.
 
 ## Configuration Mapping
 
-OCPP 1.6 configuration keys are stored in one backing map.
-For OCPP 2.0.1 and OCPP 2.1, `GetVariables` and `SetVariables` expose that map
-as component `ChargingStation` or `SecurityCtrlr` variables.
+All versions use one configuration map.
+For OCPP 2.0.1 and OCPP 2.1, `GetVariables` and `SetVariables` expose shared
+keys on `ChargingStation` or `SecurityCtrlr` (also accepted as `SecurityCtrl`).
+Only OCPP 2.0.1 supports `OfflineThreshold`, exclusively on `OCPPCommCtrlr`.
 OCPP 2.1 `NetworkConfiguration` variables are not implemented; Basic Auth
 password changes use the backwards-compatible `SecurityCtrlr` mapping.
 
@@ -406,6 +417,7 @@ Variable monitoring remains unsupported.
 | `MaxCertificateChainSize`        | No       | Read-only certificate chain size limit, max 10000. |
 | `MeterValueSampleInterval`       | Yes      | Stored as configuration only.                      |
 | `NumberOfConnectors`             | No       | Derived from startup configuration.                |
+| `OfflineThreshold`               | Yes      | OCPP 2.0.1 only. Defaults to 300 seconds.          |
 | `OrganizationName`               | Yes      | Alias for stored security organization name.       |
 | `SecurityProfile`                | 1.6 only | 2.x reports active profile as read-only.           |
 | `SupportedFeatureProfiles`       | No       | Advertises implemented feature families.           |

@@ -695,7 +695,7 @@ async fn a_failed_status_write_leaves_the_original_change_for_replay() {
   station.enqueue_status_notification(0).unwrap();
   assert!(!station.send_next_or_disconnect(&mut StalledSink).await);
   station.connected = true;
-  station.enqueue_unreported_statuses_v1_6().unwrap();
+  station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
   assert_eq!(station.queue[0].payload["connectorId"], 0);
   assert_eq!(station.queue[0].payload["timestamp"], then);
   assert_eq!(station.queue[1].payload["connectorId"], 1);

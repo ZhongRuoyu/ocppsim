@@ -145,8 +145,11 @@ Conflicting aliases within one `[configs]` table are rejected.
 An explicitly loaded value replaces an existing local edit or CSMS value.
 Native connection settings continue to be reapplied on profile load.
 For other OCPP items, values owned by the previous profile return to defaults
-when omitted by the new profile; unrelated local or CSMS overrides remain
-intact.
+when omitted by the new profile.
+Local and CSMS overrides survive only for keys the new protocol supports.
+For example, switching away from OCPP 2.0.1 discards `OfflineThreshold`.
+Returning to 2.0.1 restores the 300-second default unless the new profile
+supplies a value.
 If a retained override is invalid for the destination protocol, the simulator
 rejects the switch before applying any settings.
 Set a compatible value locally or supply one in the destination profile.
@@ -261,6 +264,8 @@ the mouse and remain available after `ocppsim` exits.
   through `GetConfiguration` in OCPP 1.6 or `GetVariables` in OCPP 2.x.
   Existing effects still apply: heartbeat changes restart an active timer, and
   security password/profile changes reconnect an active connection.
+  In OCPP 2.0.1, `config set OfflineThreshold 30` makes the station report
+  every connector on reconnect after more than 30 seconds offline.
 - `connect`: open the configured WebSocket target.
   A new `BootNotification` is sent when registration is not accepted yet or the
   boot payload changed since the previous connection.

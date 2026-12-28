@@ -64,10 +64,10 @@ impl Engine {
         );
       }
       PendingContext::StatusNotification { connector, status } => {
-        if self.config.protocol == OcppVersion::V1_6 {
+        if self.config.protocol != OcppVersion::V2_1 {
           self
-            .reported_statuses_v1_6
-            .insert(*connector, status.as_v1_6());
+            .reported_statuses
+            .insert(*connector, status.wire_status(self.config.protocol));
         }
         self.log_status_notification_call_result(*connector);
       }
@@ -142,7 +142,7 @@ impl Engine {
       if let Some(seconds) = interval {
         self.apply_boot_heartbeat_interval(seconds);
       }
-      self.enqueue_boot_status_notifications()?;
+      self.enqueue_all_status_notifications()?;
       self.enqueue_pending_security_event_notifications();
     } else {
       self.apply_boot_retry_interval(interval);
@@ -335,6 +335,9 @@ impl Engine {
       && !matches!(tx.stop, StopState::Pending(Some(_)))
     {
       state.status = ConnectorStatus::SuspendedEvse;
+      // A queued stop or a full queue can leave this as the last change
+      // before disconnect, even if an older report is acknowledged later.
+      self.remember_status(connector, ConnectorStatus::SuspendedEvse);
     }
 
     // Every queued 1.6 attempt can reach the wire. Preserve the samples,

@@ -83,7 +83,7 @@ impl Engine {
     });
     connector_state.status = status;
     // Preserve the change even for an offline start or a lost start reply.
-    self.remember_status_v1_6(connector, status);
+    self.remember_status(connector, status);
 
     self.log(
       LogLevel::Info,
@@ -276,7 +276,7 @@ impl Engine {
       {
         tx.stop = StopState::Pending(Some(state.status));
         state.status = ConnectorStatus::Finishing;
-        self.remember_status_v1_6(connector, ConnectorStatus::Finishing);
+        self.remember_status(connector, ConnectorStatus::Finishing);
       } else if tx.stop == StopState::Idle {
         // A duplicate stop must retain the original rollback status.
         tx.stop = StopState::Pending(None);
@@ -534,7 +534,7 @@ impl Engine {
     if is_connected {
       self.enqueue_status_notification(connector)?;
     } else {
-      self.remember_status_v1_6(connector, status);
+      self.remember_status(connector, status);
     }
     self.reconcile_reservations(is_connected);
     Ok(())

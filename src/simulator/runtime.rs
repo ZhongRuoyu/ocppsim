@@ -231,6 +231,7 @@ impl SimulatorHandle {
   /// until the next successful handshake.
   /// A target change fails with [`ErrorKind::Unavailable`] before applying
   /// settings, including when a transaction request's delivery is uncertain.
+  /// Switching protocols discards keys outside the new protocol's scope.
   /// If a retained local or CSMS override is invalid for the new protocol,
   /// the operation fails with [`ErrorKind::InvalidInput`] before any change.
   /// The new settings can explicitly replace the incompatible value.

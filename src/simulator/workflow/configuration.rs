@@ -176,7 +176,8 @@ pub(in crate::simulator) fn validate_configuration_value(
         .map_err(|_| anyhow!("Expected a positive integer."))?;
       validate_heartbeat_interval(seconds).map_err(anyhow::Error::msg)?;
     }
-    ConfigurationKey::MeterValueSampleInterval
+    ConfigurationKey::OfflineThreshold
+    | ConfigurationKey::MeterValueSampleInterval
     | ConfigurationKey::WebSocketPingInterval
     | ConfigurationKey::CertSigningRepeatTimes
     | ConfigurationKey::CertSigningWaitMinimum => {

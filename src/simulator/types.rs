@@ -513,6 +513,17 @@ impl ConnectorStatus {
     }
   }
 
+  /// Returns the status visible to the CSMS in the active protocol.
+  pub(in crate::simulator) fn wire_status(
+    self,
+    protocol: OcppVersion,
+  ) -> OcppConnectorStatus {
+    match protocol {
+      OcppVersion::V1_6 => self.as_v1_6(),
+      OcppVersion::V2_0_1 | OcppVersion::V2_1 => self.as_v2_x(),
+    }
+  }
+
   /// Maps connector status to an OCPP 1.6 `StatusNotification.status` value.
   pub(in crate::simulator) fn as_v1_6(self) -> OcppConnectorStatus {
     match self {
@@ -1202,8 +1213,8 @@ pub(in crate::simulator) struct Engine {
   pub(in crate::simulator) station_max_profile: Option<StoredChargingProfile>,
   /// Independent main controller status reported as connector zero in 1.6.
   pub(in crate::simulator) controller_status: ConnectorStatus,
-  /// Last acknowledged OCPP 1.6 wire status for each target, including zero.
-  pub(in crate::simulator) reported_statuses_v1_6:
+  /// Last acknowledged wire status for each target eligible for replay.
+  pub(in crate::simulator) reported_statuses:
     BTreeMap<u16, OcppConnectorStatus>,
   /// Whether the controller must go offline after the last transaction.
   pub(in crate::simulator) controller_inoperative_scheduled: bool,
@@ -1222,7 +1233,7 @@ pub(in crate::simulator) struct Engine {
   pub(in crate::simulator) retained_remote_starts: VecDeque<QueuedCall>,
   /// Outbound calls waiting for their turn on the wire.
   pub(in crate::simulator) queue: VecDeque<QueuedCall>,
-  /// Latest status per target, including offline changes for 1.6 replay.
+  /// Latest status per target, including offline changes for replay.
   pub(in crate::simulator) latest_statuses: BTreeMap<u16, StatusReport>,
   /// Next local order number for a status change.
   pub(in crate::simulator) next_status_sequence: u64,
@@ -1243,6 +1254,8 @@ pub(in crate::simulator) struct Engine {
   pub(super) last_connected_url: Option<url::Url>,
   /// Whether the WebSocket handshake has completed and the session is live.
   pub(in crate::simulator) connected: bool,
+  /// Start of the outage, retained across unsuccessful reconnect attempts.
+  pub(in crate::simulator) disconnected_at: Option<Instant>,
   /// Current registration decision used to gate outgoing calls.
   pub(in crate::simulator) boot_registration_status: BootRegistrationStatus,
   /// Earliest time at which boot registration may be retried.

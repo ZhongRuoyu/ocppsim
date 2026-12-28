@@ -825,7 +825,7 @@ fn replay_preserves_offline_transitions_across_a_second_disconnect() {
   station.config.outbound_queue_limit = 1;
   for _ in 0..2 {
     station.connected = true;
-    station.enqueue_unreported_statuses_v1_6().unwrap();
+    station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
     let first = &station.queue[0].payload;
     assert_eq!(first["connectorId"], 2);
     assert_eq!(first["status"], "Charging");
@@ -896,18 +896,67 @@ fn automatic_status_reports_coalesce_only_while_out_of_space() {
     }
     assert!(station.deferred_statuses.is_empty());
 
-    station.enqueue_boot_status_notifications().unwrap();
+    station.enqueue_all_status_notifications().unwrap();
     assert!(!station.deferred_statuses.is_empty());
     station.handle_disconnect("test disconnect");
     assert!(station.deferred_statuses.is_empty());
   }
 }
 
+#[test]
+fn offline_threshold_is_exceeded_only_after_the_configured_duration() {
+  for seconds in [0, 300] {
+    let mut station = registered_station_for(OcppVersion::V2_0_1);
+    if seconds == 0 {
+      station
+        .set_local_configuration("OfflineThreshold", "0")
+        .unwrap();
+    }
+    let threshold = Duration::from_secs(seconds);
+    station.enqueue_unreported_statuses(threshold).unwrap();
+    assert!(station.queue.is_empty());
+    station
+      .enqueue_unreported_statuses(threshold + Duration::from_millis(1))
+      .unwrap();
+    assert_eq!(station.queue.len(), 2);
+  }
+}
+
+#[tokio::test]
+async fn offline_changes_start_from_the_status_at_disconnect() {
+  for sent in [false, true] {
+    let mut station = registered_station_for(OcppVersion::V2_0_1);
+    station
+      .start_transaction(1, "driver".into(), false, None, true)
+      .unwrap();
+    if sent {
+      let (mut write, _rx, _tx, _peer) = in_memory_ws_pair().await;
+      station.try_send_next(&mut write).await.unwrap();
+    }
+    station.handle_disconnect("lost connection during start");
+    // An unsent start rolls back before offline operation begins. A sent
+    // start leaves the EVSE occupied even without a status report yet.
+    assert_eq!(station.connectors[&1].transaction.is_some(), sent);
+    station.set_connector_status(1, "Available", false).unwrap();
+    station.connected = true;
+    station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
+    assert_eq!(station.queue.len(), usize::from(sent));
+    if sent {
+      assert_eq!(station.queue[0].payload["connectorStatus"], "Available");
+    }
+  }
+}
+
 /// Starts with a fully acknowledged registration, including the controller.
 pub(super) fn registered_station() -> Engine {
-  let mut station = simulator_for_tests();
+  registered_station_for(OcppVersion::V1_6)
+}
+
+/// Acknowledges every initial status for the selected version.
+fn registered_station_for(protocol: OcppVersion) -> Engine {
+  let mut station = simulator_for_tests_with_protocol(protocol);
   station.connected = true;
-  station.enqueue_boot_status_notifications().unwrap();
+  station.enqueue_all_status_notifications().unwrap();
   while let Some(call) = station.queue.pop_front() {
     station
       .apply_call_result_context(&call.context, &json!({}))
@@ -954,7 +1003,7 @@ async fn stop_confirmation_cannot_reorder_unacknowledged_changes() {
       assert_eq!(payload["status"], "Faulted");
       station.handle_disconnect("lost status acknowledgment");
       station.connected = true;
-      station.enqueue_unreported_statuses_v1_6().unwrap();
+      station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
     }
     for (id, status) in [(1, "Faulted"), (2, "Unavailable")] {
       station.try_send_next(&mut write).await.unwrap();
@@ -1001,13 +1050,13 @@ fn fresh_reports_do_not_move_a_transition_or_survive_a_fresh_boot() {
   assert_ne!(triggered.payload["timestamp"], then);
   station.handle_disconnect("replay");
   station.connected = true;
-  station.enqueue_unreported_statuses_v1_6().unwrap();
+  station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
   assert_eq!(station.queue[0].payload["timestamp"], then);
   assert_eq!(station.queue[1].payload["connectorId"], 2);
   assert_eq!(station.queue[1].payload["status"], "Charging");
   station.handle_disconnect("fresh boot");
   station.connected = true;
-  station.enqueue_boot_status_notifications().unwrap();
+  station.enqueue_all_status_notifications().unwrap();
   assert_ne!(station.queue[0].payload["timestamp"], then);
   assert_eq!(station.queue[1].payload["connectorId"], 1);
   assert_eq!(station.queue.len(), 3);
@@ -1027,7 +1076,7 @@ fn acknowledging_an_older_status_does_not_lose_a_reversal() {
     .unwrap();
   station.handle_disconnect("reversal not sent");
   station.connected = true;
-  station.enqueue_unreported_statuses_v1_6().unwrap();
+  station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
   assert_eq!(station.queue[0].payload["connectorId"], 0);
   assert_eq!(station.queue[1].payload["connectorId"], 1);
   assert_eq!(station.queue[1].payload["status"], "Available");

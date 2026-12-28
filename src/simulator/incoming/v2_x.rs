@@ -327,11 +327,20 @@ impl Engine {
       }
     }
 
+    let communication_controller = self.config.protocol
+      == crate::OcppVersion::V2_0_1
+      && component
+        .is_some_and(|name| name.eq_ignore_ascii_case("OCPPCommCtrlr"));
     let key = variable
       .and_then(ConfigurationKey::parse_variable_name)
+      .filter(|key| match key {
+        ConfigurationKey::OfflineThreshold => communication_controller,
+        _ => !communication_controller,
+      })
       .filter(|key| self.configuration.contains_key(key));
     let status = if evse.is_some()
-      || !component.is_some_and(is_supported_variable_component)
+      || !(communication_controller
+        || component.is_some_and(is_supported_variable_component))
     {
       ResponseStatus::UnknownComponent
     } else if key.is_none() {

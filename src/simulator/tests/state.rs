@@ -35,6 +35,50 @@ fn connection_config_for_state_tests(
 }
 
 #[test]
+fn offline_threshold_follows_the_active_protocol_in_snapshots() {
+  use crate::simulator::events::Publisher;
+
+  let mut station = simulator_for_tests();
+  let (publisher, observations, _) = Publisher::new(station.config.protocol);
+  station.initialize_observations(publisher);
+  let key = ConfigurationKey::OfflineThreshold;
+  let mut target = connection_config_for_state_tests(OcppVersion::V2_0_1);
+  target.ocpp_configs.insert(key, "45".into());
+  station.apply_connection_config(target);
+  assert_eq!(
+    observations.snapshot().configuration[&key].value.as_deref(),
+    Some("45")
+  );
+
+  let value = "0".repeat(1000);
+  for protocol in [OcppVersion::V2_1, OcppVersion::V1_6] {
+    station
+      .set_local_configuration(key.as_str(), &value)
+      .unwrap();
+    let same = connection_config_for_state_tests(OcppVersion::V2_0_1);
+    station.validate_connection_target(&same).unwrap();
+    station.apply_connection_config(same);
+    let snapshot = observations.snapshot();
+    let entry = &snapshot.configuration[&key];
+    assert_eq!(entry.origin, ConfigurationOrigin::Local);
+    assert_eq!(entry.value.as_deref(), Some(value.as_str()));
+
+    let target = connection_config_for_state_tests(protocol);
+    station.validate_connection_target(&target).unwrap();
+    station.apply_connection_config(target);
+    assert!(!observations.snapshot().configuration.contains_key(&key));
+
+    let back = connection_config_for_state_tests(OcppVersion::V2_0_1);
+    station.validate_connection_target(&back).unwrap();
+    station.apply_connection_config(back);
+    let snapshot = observations.snapshot();
+    let entry = &snapshot.configuration[&key];
+    assert_eq!(entry.origin, ConfigurationOrigin::Default);
+    assert_eq!(entry.value.as_deref(), Some("300"));
+  }
+}
+
+#[test]
 fn offline_transaction_stops_locally_after_switching_protocols() {
   for v2_x in v2_x_protocols() {
     for (start, target) in
@@ -1498,7 +1542,7 @@ fn change_availability_v1_6_connector_zero_updates_all_connectors() {
   assert_eq!(queued_status_connector_ids(&simulator), [0, 1, 2]);
   assert_eq!(simulator.queue[0].payload["status"], "Unavailable");
   simulator.queue.clear();
-  simulator.enqueue_boot_status_notifications().unwrap();
+  simulator.enqueue_all_status_notifications().unwrap();
   assert_eq!(simulator.queue[0].payload["status"], "Unavailable");
 }
 
@@ -1509,7 +1553,7 @@ fn controller_status_is_independent_of_physical_connectors() {
     for id in 1..=2 {
       station.set_connector_status(id, status, false).unwrap();
     }
-    station.enqueue_boot_status_notifications().unwrap();
+    station.enqueue_all_status_notifications().unwrap();
     assert_eq!(station.queue[0].payload["status"], "Available");
     assert_eq!(station.queue[1].payload["status"], status);
     station.queue.clear();

@@ -160,7 +160,11 @@ impl Engine {
       snapshot.set_connector(id, next, events.as_deref_mut());
     }
     for key in changes.configuration {
-      let entry = &self.configuration[&key];
+      let Some(entry) = self.configuration.get(&key) else {
+        // Switching protocols can remove version-specific settings.
+        snapshot.configuration.remove(&key);
+        continue;
+      };
       snapshot.configuration.insert(
         key,
         ConfigurationValue {

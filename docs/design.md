@@ -171,9 +171,9 @@ helpers, which keeps reservations and scheduled availability coordinated.
 Configuration is stored as a map of OCPP 1.6-style keys.
 OCPP 1.6 exposes that map through `GetConfiguration` and
 `ChangeConfiguration`.
-OCPP 2.0.1 and OCPP 2.1 expose the same backing values through
-`GetVariables` and `SetVariables` for component `ChargingStation` or
-`SecurityCtrlr`.
+OCPP 2.0.1 and OCPP 2.1 expose shared keys through `GetVariables` and
+`SetVariables` on `ChargingStation` or `SecurityCtrlr`.
+OCPP 2.0.1 also exposes `OfflineThreshold` on `OCPPCommCtrlr`.
 Each entry tracks the origin of its current value: a built-in default, a value
 from local simulator settings or a `config set` command, a TOML OCPP config, or
 a value supplied by the CSMS.
@@ -184,8 +184,12 @@ Rejected writes preserve it, and security-profile rollback restores the previous
 origin along with the value.
 Snapshots expose these origins to local callers.
 TOML values are validated before startup or a connection-profile change.
-Explicit profile values replace runtime overrides; omitted values from the
-previous profile fall back to defaults without clearing unrelated runtime edits.
+Explicit profile values replace runtime overrides.
+Omitted values from the previous profile fall back to defaults.
+The same protocol rules govern which keys the simulator validates for
+retention and which keys it installs in the new configuration.
+This lets it discard version-specific keys while rejecting incompatible
+overrides of shared keys before changing any state.
 The mapping table and unsupported variable scope live in
 [`ocpp-support.md`](ocpp-support.md).
 

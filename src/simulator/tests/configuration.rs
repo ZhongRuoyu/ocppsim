@@ -556,6 +556,41 @@ fn variable_addresses_must_fit_the_echoed_descriptors() {
 }
 
 #[test]
+fn offline_threshold_accepts_only_its_2_0_1_device_model_address() {
+  let mut station = simulator_for_tests_with_protocol(OcppVersion::V2_0_1);
+  let address = json!({
+    "component": {"name": "OCPPCommCtrlr"},
+    "variable": {"name": "OfflineThreshold"}
+  });
+  let mut wrong_component = address.clone();
+  wrong_component["component"]["name"] = json!("SecurityCtrlr");
+  let mut wrong_variable = address.clone();
+  wrong_variable["variable"]["name"] = json!("BasicAuthPassword");
+  for (value, expected) in [
+    ("42", "Accepted"),
+    ("-1", "Rejected"),
+    ("1.5", "Rejected"),
+    ("2147483648", "Rejected"),
+  ] {
+    let mut write = address.clone();
+    write["attributeValue"] = json!(value);
+    let result = station
+      .set_variables_v2_x(&json!({"setVariableData": [write]}))
+      .unwrap();
+    assert_eq!(result["setVariableResult"][0]["attributeStatus"], expected);
+  }
+  let response = station
+    .get_variables_v2_x(&json!({
+      "getVariableData": [address, wrong_component, wrong_variable]
+    }))
+    .unwrap();
+  let result = &response["getVariableResult"];
+  assert_eq!(result[0]["attributeValue"], "42");
+  assert_eq!(result[1]["attributeStatus"], "UnknownVariable");
+  assert_eq!(result[2]["attributeStatus"], "UnknownVariable");
+}
+
+#[test]
 fn get_variables_v2_x_reports_component_and_attribute_errors() {
   for_each_v2_x_simulator(|protocol, simulator| {
     let response = simulator

@@ -568,6 +568,9 @@ pub enum ConfigurationKey {
   /// A simulator configuration write restarts an active timer.
   /// A paused timer remains paused.
   HeartbeatInterval,
+  /// OCPP 2.0.1 outage duration in seconds above which all connectors
+  /// report their current status on reconnect. Defaults to 300 seconds.
+  OfflineThreshold,
   /// Indicator-light brightness as a percentage of maximum intensity.
   LightIntensity,
   /// Whether cached or locally listed tokens may authorize an offline start.
@@ -787,6 +790,7 @@ impl ConfigurationKey {
       Self::CertSigningWaitMinimum => "CertSigningWaitMinimum",
       Self::GetConfigurationMaxKeys => "GetConfigurationMaxKeys",
       Self::HeartbeatInterval => "HeartbeatInterval",
+      Self::OfflineThreshold => "OfflineThreshold",
       Self::LightIntensity => "LightIntensity",
       Self::LocalAuthorizeOffline => "LocalAuthorizeOffline",
       Self::LocalPreAuthorize => "LocalPreAuthorize",
@@ -888,6 +892,7 @@ impl ConfigurationKey {
       "certsigningwaitminimum" => Some(Self::CertSigningWaitMinimum),
       "getconfigurationmaxkeys" => Some(Self::GetConfigurationMaxKeys),
       "heartbeatinterval" => Some(Self::HeartbeatInterval),
+      "offlinethreshold" => Some(Self::OfflineThreshold),
       "lightintensity" => Some(Self::LightIntensity),
       "localauthorizeoffline" => Some(Self::LocalAuthorizeOffline),
       "localpreauthorize" => Some(Self::LocalPreAuthorize),

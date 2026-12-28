@@ -384,7 +384,7 @@ impl Engine {
         // physical connector reports can wait for queue capacity.
         self.defer_status_notification(id, ConnectorStatus::Available);
       } else {
-        self.remember_status_v1_6(id, ConnectorStatus::Available);
+        self.remember_status(id, ConnectorStatus::Available);
       }
     }
   }
@@ -520,23 +520,19 @@ impl Engine {
         if self.config.protocol == OcppVersion::V1_6 && registered {
           self.defer_status_notification(0, self.controller_status);
         } else {
-          self.remember_status_v1_6(0, self.controller_status);
+          self.remember_status(0, self.controller_status);
         }
       }
     }
     // A local stop has no CSMS reply to trigger a status report. Keep the
     // receipt independent and compare the states the CSMS actually sees.
     // In 2.x, both charging and finishing map to Occupied.
-    let changed = match self.config.protocol {
-      OcppVersion::V1_6 => previous.as_v1_6() != status.as_v1_6(),
-      OcppVersion::V2_0_1 | OcppVersion::V2_1 => {
-        previous.as_v2_x() != status.as_v2_x()
-      }
-    };
+    let changed = previous.wire_status(self.config.protocol)
+      != status.wire_status(self.config.protocol);
     if registered && changed && (local_only || scheduled.is_some()) {
       self.defer_status_notification(connector, status);
     } else {
-      self.remember_status_v1_6(connector, status);
+      self.remember_status(connector, status);
     }
     self.reconcile_reservations(registered);
     Ok(())
@@ -715,7 +711,7 @@ impl Engine {
       }
       tx.stop = StopState::Uncertain;
       let status = state.status;
-      self.remember_status_v1_6(connector, status);
+      self.remember_status(connector, status);
     }
   }
 
@@ -742,7 +738,7 @@ impl Engine {
         previous
       };
       state.status = status;
-      self.remember_status_v1_6(connector, status);
+      self.remember_status(connector, status);
     }
   }
 
@@ -898,7 +894,7 @@ impl Engine {
     if self.connected {
       self.enqueue_status_notification(connector)?;
     } else {
-      self.remember_status_v1_6(connector, target);
+      self.remember_status(connector, target);
     }
     Ok(true)
   }

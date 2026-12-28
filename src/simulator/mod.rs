@@ -608,7 +608,7 @@ impl Engine {
       default_profiles: BTreeMap::new(),
       station_max_profile: None,
       controller_status: ConnectorStatus::Available,
-      reported_statuses_v1_6: BTreeMap::new(),
+      reported_statuses: BTreeMap::new(),
       controller_inoperative_scheduled: false,
       connectors,
       configuration,
@@ -629,6 +629,7 @@ impl Engine {
       heartbeat: None,
       last_connected_url: None,
       connected: false,
+      disconnected_at: None,
       boot_registration_status: BootRegistrationStatus::Accepted,
       boot_retry_after: None,
     }
@@ -1163,6 +1164,7 @@ impl Engine {
     }
     for (&key, entry) in &self.configuration {
       if key != key.canonical()
+        || !support::configuration_key_in_scope(key, target.protocol)
         || Self::profile_replaces_entry(
           key,
           entry,
@@ -1286,7 +1288,7 @@ impl Engine {
 
     if count > current {
       for connector in current.saturating_add(1)..=count {
-        self.remember_status_v1_6(connector, ConnectorStatus::Available);
+        self.remember_status(connector, ConnectorStatus::Available);
         self.connectors.insert(
           connector,
           ConnectorState {
@@ -1301,7 +1303,7 @@ impl Engine {
       self.connectors.retain(|connector, _| *connector <= count);
       self.latest_statuses.retain(|id, _| *id <= count);
       self.deferred_statuses.retain(|_, (id, _)| *id <= count);
-      self.reported_statuses_v1_6.retain(|id, _| *id <= count);
+      self.reported_statuses.retain(|id, _| *id <= count);
       self.default_profiles.retain(|target, _| *target <= count);
       self.reservations.retain(|_, connector| *connector <= count);
     }
@@ -1349,8 +1351,13 @@ impl Engine {
       .configuration
       .extend(self.configuration.keys());
     let derived_name = self.security.cpo_name_is_derived;
-    for (key, replacement) in default_configuration_entries(&self.config) {
+    let defaults = default_configuration_entries(&self.config);
+    self
+      .configuration
+      .retain(|key, _| defaults.contains_key(key));
+    for (key, replacement) in defaults {
       let Some(entry) = self.configuration.get_mut(&key) else {
+        self.configuration.insert(key, replacement);
         continue;
       };
       if !Self::profile_replaces_entry(
@@ -1550,6 +1557,10 @@ impl Engine {
     let subprotocol = self.config.protocol.subprotocol();
     validate_websocket_response(subprotocol, response.headers())?;
 
+    let offline = self
+      .disconnected_at
+      .take()
+      .map_or(Duration::ZERO, |start| start.elapsed());
     self.connected = true;
     self.activate_csms_root();
     self.pending = None;
@@ -1570,9 +1581,7 @@ impl Engine {
         LogLevel::Info,
         "Skipping BootNotification on reconnect; boot payload is unchanged.",
       );
-      if self.config.protocol == OcppVersion::V1_6 {
-        self.enqueue_unreported_statuses_v1_6()?;
-      }
+      self.enqueue_unreported_statuses(offline)?;
       self.enqueue_pending_security_event_notifications();
     }
     self.emit_snapshot();
@@ -1668,6 +1677,8 @@ impl Engine {
     self.security.pending_reconnect = None;
     self.reset_inflight_security_event_notifications();
     let interrupted = self.take_interrupted_calls();
+    // Unsent transaction changes roll back before offline operation begins.
+    self.disconnected_at = Some(Instant::now());
     self.log(LogLevel::Warn, message);
     self.emit_snapshot();
     for call in interrupted {
@@ -1759,7 +1770,7 @@ impl Engine {
     }
     if let PendingContext::StatusNotification { connector, .. } = call.context {
       // A partial write can reach the CSMS even if its response is lost.
-      self.reported_statuses_v1_6.remove(&connector);
+      self.reported_statuses.remove(&connector);
     }
     if let Err(error) = self
       .send_text(

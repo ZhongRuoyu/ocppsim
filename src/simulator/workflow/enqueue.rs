@@ -1,5 +1,7 @@
 //! Builds version-specific request payloads and queues outbound calls.
 
+use std::time::Duration;
+
 use crate::metering::MeterReading;
 
 use super::super::payloads::{
@@ -14,9 +16,9 @@ use super::super::payloads::{
 };
 use super::super::types::{StatusReport, StopState};
 use super::super::{
-  BootReason, ConnectorStatus, Engine, IdTokenType, LogLevel, OcppVersion,
-  OutgoingAction, PendingContext, QueuedCall, ReadingContext, ResponseStatus,
-  Result, StatusNotificationErrorCode, TransactionEventRequest,
+  BootReason, ConfigurationKey, ConnectorStatus, Engine, IdTokenType, LogLevel,
+  OcppVersion, OutgoingAction, PendingContext, QueuedCall, ReadingContext,
+  ResponseStatus, Result, StatusNotificationErrorCode, TransactionEventRequest,
   TransactionState, TransactionTriggerReason, TxEventType, Value, anyhow,
   now_timestamp, validate_boot_notification_fields,
   validate_data_transfer_fields, validate_outbound_id_token,
@@ -394,12 +396,11 @@ impl Engine {
       .collect()
   }
 
-  /// Enqueues the initial status report required after an accepted boot.
-  pub(in crate::simulator) fn enqueue_boot_status_notifications(
+  /// Starts a fresh reporting baseline after boot or a long outage.
+  pub(in crate::simulator) fn enqueue_all_status_notifications(
     &mut self,
   ) -> Result<()> {
-    // A newly accepted boot starts a new reporting baseline.
-    self.reported_statuses_v1_6.clear();
+    self.reported_statuses.clear();
     self.latest_statuses.clear();
     self.deferred_statuses.clear();
     for connector in self.status_targets() {
@@ -408,19 +409,32 @@ impl Engine {
     Ok(())
   }
 
-  /// Resends current statuses in event order when 1.6 resumes registration.
-  pub(in crate::simulator) fn enqueue_unreported_statuses_v1_6(
+  /// Resumes status reporting when registration survives a disconnect.
+  pub(in crate::simulator) fn enqueue_unreported_statuses(
     &mut self,
+    offline: Duration,
   ) -> Result<()> {
+    let protocol = self.config.protocol;
+    if protocol == OcppVersion::V2_1 {
+      // B04 uses NotifyEvent in 2.1, which is not implemented.
+      return Ok(());
+    }
+    if protocol == OcppVersion::V2_0_1 {
+      let seconds = self.configuration[&ConfigurationKey::OfflineThreshold]
+        .value
+        .parse::<i32>()?;
+      if offline > Duration::from_secs(seconds.try_into()?) {
+        return self.enqueue_all_status_notifications();
+      }
+    }
     for id in self.status_targets() {
       let status = self.status_for_report(id)?;
-      if self.reported_statuses_v1_6.get(&id) != Some(&status.as_v1_6()) {
-        // Section 4.9 requires the surviving events in occurrence order.
-        // A replay is independent of the original operation's receipt.
-        self.remember_status_v1_6(id, status);
-        self
-          .deferred_statuses
-          .insert(self.latest_statuses[&id].sequence, (id, None));
+      if self.reported_statuses.get(&id) != Some(&status.wire_status(protocol))
+      {
+        // Preserve occurrence order (1.6 section 4.9) without linking
+        // the replay to the original operation's receipt.
+        let sequence = self.record_transition(id, status, &now_timestamp());
+        self.deferred_statuses.insert(sequence, (id, None));
       }
     }
     self.enqueue_deferred_status_notifications();
@@ -428,13 +442,14 @@ impl Engine {
   }
 
   /// Records a transition that may precede its report or happen offline.
-  /// Repeating the same wire status leaves the original event in place.
-  pub(in crate::simulator) fn remember_status_v1_6(
+  pub(in crate::simulator) fn remember_status(
     &mut self,
     connector: u16,
     status: ConnectorStatus,
   ) {
-    if self.config.protocol == OcppVersion::V1_6 {
+    if self.config.protocol == OcppVersion::V1_6
+      || (self.config.protocol == OcppVersion::V2_0_1 && connector != 0)
+    {
       self.record_transition(connector, status, &now_timestamp());
     }
   }
@@ -447,16 +462,16 @@ impl Engine {
     status: ConnectorStatus,
     timestamp: &str,
   ) -> u64 {
-    if let Some(previous) = self.latest_statuses.get(&connector) {
-      let unchanged = match self.config.protocol {
-        OcppVersion::V1_6 => previous.status.as_v1_6() == status.as_v1_6(),
-        OcppVersion::V2_0_1 | OcppVersion::V2_1 => {
-          previous.status.as_v2_x() == status.as_v2_x()
-        }
-      };
-      if unchanged {
-        return previous.sequence;
-      }
+    let protocol = self.config.protocol;
+    if let Some(previous) = self.latest_statuses.get(&connector)
+      && previous.status.wire_status(protocol) == status.wire_status(protocol)
+    {
+      return previous.sequence;
+    }
+    if protocol == OcppVersion::V2_0_1 && self.disconnected_at.is_some() {
+      // B04.FR.02 includes a connector that changes while offline and
+      // later returns to its previously acknowledged wire status.
+      self.reported_statuses.remove(&connector);
     }
     let sequence = self.next_status_sequence;
     self.next_status_sequence += 1;

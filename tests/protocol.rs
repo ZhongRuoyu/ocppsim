@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use http::HeaderValue;
-use http::header::SEC_WEBSOCKET_PROTOCOL;
+use http::header::{
+  SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_EXTENSIONS, SEC_WEBSOCKET_PROTOCOL,
+  UPGRADE,
+};
 use ocppsim::{
   BootRegistrationStatus, ConfigurationKey, ConfigurationOrigin,
   ConnectionState, Delivery, Direction, ErrorKind, Event, EventKind, Events,
@@ -27,6 +30,13 @@ use tokio_tungstenite::{WebSocketStream, accept_hdr_async};
 const DEADLINE: Duration = Duration::from_secs(3);
 /// Fixed CSMS clock value for reproducible responses.
 const NOW: &str = "2026-12-01T00:00:00Z";
+
+/// A response field appended to the server's normal handshake.
+type ResponseHeader = (http::HeaderName, &'static str);
+const SECOND_ACCEPT: ResponseHeader = (SEC_WEBSOCKET_ACCEPT, "second-accept");
+const UNREQUESTED_EXTENSION: ResponseHeader =
+  (SEC_WEBSOCKET_EXTENSIONS, "permessage-deflate");
+const OTHER_UPGRADE: ResponseHeader = (UPGRADE, "h2c");
 
 /// Local CSMS peer paired with the simulator and its observation stream.
 struct Csms {
@@ -151,6 +161,15 @@ impl Csms {
     listener: &TcpListener,
     protocol: OcppVersion,
   ) -> WebSocketStream<TcpStream> {
+    Self::accept_with_extra_header(listener, protocol, None).await
+  }
+
+  /// Optionally appends a field after the expected handshake headers.
+  async fn accept_with_extra_header(
+    listener: &TcpListener,
+    protocol: OcppVersion,
+    extra: Option<ResponseHeader>,
+  ) -> WebSocketStream<TcpStream> {
     let (stream, _) =
       timeout(DEADLINE, listener.accept()).await.unwrap().unwrap();
     // Tungstenite requires its unboxed HTTP error response in this callback.
@@ -164,6 +183,11 @@ impl Csms {
         SEC_WEBSOCKET_PROTOCOL,
         HeaderValue::from_static(protocol.subprotocol()),
       );
+      if let Some((name, value)) = extra {
+        response
+          .headers_mut()
+          .append(name, HeaderValue::from_static(value));
+      }
       Ok(response)
     };
     timeout(DEADLINE, accept_hdr_async(stream, callback))
@@ -598,6 +622,75 @@ async fn connection_receipts_distinguish_local_tls_and_http_refusal() {
 }
 
 #[tokio::test]
+async fn protocol_switch_drops_the_2_0_1_offline_threshold() {
+  use ConfigurationKey::{MeterValueSampleInterval, OfflineThreshold};
+
+  let mut peer = Csms::connect(OcppVersion::V2_0_1, 10).await;
+  let handle = peer.handle.clone();
+  // Both values represent zero but exceed the OCPP 1.6 length limit.
+  let value = "0".repeat(501);
+  set_offline_threshold(&mut peer, &value).await;
+  handle.disconnect().unwrap().wait().await.unwrap();
+  handle
+    .set_configuration(MeterValueSampleInterval, &value)
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+  let before = handle.observations().snapshot();
+  assert_eq!(
+    before.configuration[&OfflineThreshold].origin,
+    ConfigurationOrigin::Csms
+  );
+  let target = SimulatorSettings::builder()
+    .connection(
+      format!("ws://{}/ocpp", peer.listener.local_addr().unwrap()),
+      "CP-TEST",
+    )
+    .protocol(OcppVersion::V1_6);
+  // Explicitly supplying the key in a 1.6 profile is still invalid.
+  assert!(
+    target
+      .clone()
+      .configuration(OfflineThreshold, "30")
+      .build()
+      .is_err()
+  );
+  let mut connect = handle
+    .connect_with(target.clone().build().unwrap())
+    .unwrap();
+  let error = wait_operation(&mut connect).await.unwrap_err();
+  assert_eq!(error.kind(), ErrorKind::InvalidInput);
+  assert!(
+    error.message().contains(MeterValueSampleInterval.as_str()),
+    "{error}"
+  );
+  assert!(!error.was_applied());
+  assert_eq!(handle.observations().snapshot(), before);
+
+  // Replacing the shared key is sufficient. OCPP 1.6 has no threshold.
+  let settings = target
+    .configuration(MeterValueSampleInterval, "44")
+    .build()
+    .unwrap();
+  let mut retry = handle.connect_with(settings).unwrap();
+  peer.socket = tokio::select! {
+    res = wait_operation(&mut retry) => panic!("switch failed: {res:?}"),
+    socket = Csms::accept(&peer.listener, OcppVersion::V1_6) => socket,
+  };
+  wait_operation(&mut retry).await.unwrap();
+  let after = handle.observations().snapshot();
+  assert!(!after.configuration.contains_key(&OfflineThreshold));
+  assert_eq!(
+    after.configuration[&MeterValueSampleInterval]
+      .value
+      .as_deref(),
+    Some("44")
+  );
+  peer.finish().await;
+}
+
+#[tokio::test]
 async fn protocol_changes_validate_retained_overrides_before_applying() {
   use ConfigurationKey::{
     CpoName, MeterValueSampleInterval, OrganizationName,
@@ -763,9 +856,13 @@ async fn reconnected_offline_transactions_keep_local_stop_receipts() {
     let mut start = peer.handle.start_transaction(1, "driver").unwrap();
     let started = start.wait_for(DEADLINE).await.unwrap().unwrap();
     assert_eq!(started.message_id, None);
-    let mut reconnect = peer.handle.connect().unwrap();
-    peer.socket = Csms::accept(&peer.listener, protocol).await;
-    wait_operation(&mut reconnect).await.unwrap();
+    reconnect(&mut peer).await;
+    if protocol == OcppVersion::V2_0_1 {
+      let report = peer.frame().await;
+      assert_eq!(report[2], "StatusNotification");
+      assert_eq!(report[3]["connectorStatus"], "Occupied");
+      peer.acknowledge_status(&report).await;
+    }
 
     let mut online = peer.handle.stop_transaction_online(1, None).unwrap();
     let error = wait_operation(&mut online).await.unwrap_err();
@@ -835,11 +932,210 @@ async fn controller_outage_blocks_an_already_authorized_remote_start() {
   peer.finish().await;
 }
 
-/// Resumes an accepted OCPP 1.6 registration on the same socket address.
-async fn reconnect_v1_6(peer: &mut Csms) {
+/// Resumes an accepted registration on the same socket address.
+async fn reconnect(peer: &mut Csms) {
+  let protocol = peer.handle.observations().snapshot().protocol;
   let mut connect = peer.handle.connect().unwrap();
-  peer.socket = Csms::accept(&peer.listener, OcppVersion::V1_6).await;
+  peer.socket = Csms::accept(&peer.listener, protocol).await;
   wait_operation(&mut connect).await.unwrap();
+}
+
+#[tokio::test]
+async fn short_outages_report_only_changed_2_0_1_wire_statuses() {
+  use ocppsim::ConnectorStatus::{Available, Faulted, Finishing, Preparing};
+
+  let settings = SimulatorSettings::builder()
+    .protocol(OcppVersion::V2_0_1)
+    .connectors(3);
+  let mut peer = Csms::connect_with(settings, 1).await;
+  for id in 2..=3 {
+    let report = peer.frame().await;
+    assert_eq!(report[3]["evseId"], id);
+    peer.acknowledge_status(&report).await;
+  }
+  let change = peer.handle.set_connector_status(3, Preparing).unwrap();
+  peer.exchange(change, "StatusNotification", json!({})).await;
+  peer.handle.disconnect().unwrap().wait().await.unwrap();
+
+  // EVSE 1 returns to its original status. EVSE 3 stays Occupied on the wire.
+  for (id, status) in
+    [(1, Faulted), (2, Faulted), (1, Available), (3, Finishing)]
+  {
+    let mut change = peer.handle.set_connector_status(id, status).unwrap();
+    wait_operation(&mut change).await.unwrap();
+  }
+  reconnect(&mut peer).await;
+  for (id, status) in [(2, "Faulted"), (1, "Available")] {
+    let report = peer.frame().await;
+    assert_eq!(report[2], "StatusNotification");
+    assert_eq!(report[3]["evseId"], id);
+    assert_eq!(report[3]["connectorId"], 1);
+    assert_eq!(report[3]["connectorStatus"], status);
+    peer.acknowledge_status(&report).await;
+  }
+  let mut heartbeat = peer.handle.heartbeat().unwrap();
+  let frame = peer.frame().await;
+  assert_eq!(frame[2], "Heartbeat");
+  peer.reply(&frame, json!({"currentTime": NOW})).await;
+  wait_operation(&mut heartbeat).await.unwrap();
+  peer.finish().await;
+}
+
+#[tokio::test]
+async fn a_denial_before_disconnect_preserves_the_offline_status_change() {
+  use ocppsim::ConnectorStatus::{Available, SuspendedEvse};
+
+  let mut peer = Csms::connect(OcppVersion::V2_0_1, 1).await;
+  let mut start = peer.handle.start_transaction(1, "driver").unwrap();
+  let request = peer.call("TransactionEvent").await;
+  // The historical report fills the queue, so the denial cannot queue an
+  // Ended event that would otherwise record the transition to Occupied.
+  let earlier = peer.handle.set_connector_status(1, Available).unwrap();
+  peer.wait_queued(earlier.id()).await;
+  peer
+    .reply(&request, json!({"idTokenInfo": {"status": "Blocked"}}))
+    .await;
+  let error = start.wait_for(DEADLINE).await.unwrap().unwrap_err();
+  assert_eq!(error.kind(), ErrorKind::Rejected);
+  let (_, report) = peer
+    .exchange(earlier, "StatusNotification", json!({}))
+    .await;
+  assert_eq!(report[3]["connectorStatus"], "Available");
+  assert_eq!(
+    peer.handle.observations().snapshot().connectors[&1].status,
+    SuspendedEvse
+  );
+
+  peer.handle.disconnect().unwrap().wait().await.unwrap();
+  let mut change = peer.handle.set_connector_status(1, Available).unwrap();
+  wait_operation(&mut change).await.unwrap();
+  reconnect(&mut peer).await;
+  let mut heartbeat = peer.handle.heartbeat().unwrap();
+  let replay = peer.frame().await;
+  assert_eq!(replay[2], "StatusNotification");
+  assert_eq!(replay[3]["evseId"], 1);
+  assert_eq!(replay[3]["connectorStatus"], "Available");
+  peer.acknowledge_status(&replay).await;
+  let frame = peer.frame().await;
+  assert_eq!(frame[2], "Heartbeat");
+  peer.reply_background(&frame).await;
+  wait_operation(&mut heartbeat).await.unwrap();
+  peer.finish().await;
+}
+
+#[tokio::test]
+async fn a_second_disconnect_excludes_an_unsent_start_from_offline_changes() {
+  let mut peer = Csms::connect(OcppVersion::V2_0_1, 1).await;
+  peer.handle.disconnect().unwrap().wait().await.unwrap();
+  reconnect(&mut peer).await;
+  let _held = peer.handle.heartbeat().unwrap();
+  assert_eq!(peer.frame().await[2], "Heartbeat");
+  let mut queued = peer.handle.start_transaction(1, "driver").unwrap();
+  peer.wait_queued(queued.id()).await;
+  peer.handle.disconnect().unwrap().wait().await.unwrap();
+  let failure = queued.wait_for(DEADLINE).await.unwrap().unwrap_err();
+  assert_eq!(failure.delivery(), Delivery::NotSent);
+
+  reconnect(&mut peer).await;
+  let mut heartbeat = peer.handle.heartbeat().unwrap();
+  let frame = peer.frame().await;
+  assert_eq!(frame[2], "Heartbeat");
+  peer.reply(&frame, json!({"currentTime": NOW})).await;
+  wait_operation(&mut heartbeat).await.unwrap();
+  peer.finish().await;
+}
+
+async fn set_offline_threshold(peer: &mut Csms, value: &str) {
+  peer
+    .send(json!([2, "threshold", "SetVariables", {
+      "setVariableData": [{
+        "component": {"name": "OCPPCommCtrlr"},
+        "variable": {"name": "OfflineThreshold"},
+        "attributeValue": value
+      }]
+    }]))
+    .await;
+  let result = peer.response("threshold").await;
+  assert_eq!(
+    result["setVariableResult"][0]["attributeStatus"],
+    "Accepted"
+  );
+}
+
+/// Advances the outage clock without auto-advancing network deadlines.
+async fn advance_offline_time(seconds: u64) {
+  tokio::time::pause();
+  tokio::time::advance(Duration::from_secs(seconds)).await;
+  tokio::time::resume();
+}
+
+#[tokio::test]
+async fn failed_handshakes_do_not_restart_the_2_0_1_outage() {
+  let protocol = OcppVersion::V2_0_1;
+  let mut peer = Csms::connect(protocol, 2).await;
+  set_offline_threshold(&mut peer, "30").await;
+  peer.handle.disconnect().unwrap().wait().await.unwrap();
+
+  // Only the full outage exceeds the threshold. The connector never changes.
+  advance_offline_time(20).await;
+  for extra in [
+    SECOND_ACCEPT,
+    UNREQUESTED_EXTENSION,
+    OTHER_UPGRADE,
+    (SEC_WEBSOCKET_PROTOCOL, "ocpp1.6"),
+  ] {
+    let mut connect = peer.handle.connect().unwrap();
+    let _socket =
+      Csms::accept_with_extra_header(&peer.listener, protocol, Some(extra))
+        .await;
+    let error = wait_operation(&mut connect).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Protocol);
+    assert_eq!(
+      peer.handle.observations().snapshot().connection,
+      ConnectionState::Disconnected
+    );
+  }
+  advance_offline_time(20).await;
+  reconnect(&mut peer).await;
+  let mut heartbeat = peer.handle.heartbeat().unwrap();
+  let report = peer.frame().await;
+  assert_eq!(report[2], "StatusNotification");
+  assert_eq!(report[3]["evseId"], 1);
+  assert_eq!(report[3]["connectorStatus"], "Available");
+  peer.acknowledge_status(&report).await;
+  let frame = peer.frame().await;
+  assert_eq!(frame[2], "Heartbeat");
+  peer.reply(&frame, json!({"currentTime": NOW})).await;
+  wait_operation(&mut heartbeat).await.unwrap();
+  peer.finish().await;
+}
+
+#[tokio::test]
+async fn long_outages_refresh_all_2_0_1_statuses_even_across_interruptions() {
+  let settings = SimulatorSettings::builder()
+    .protocol(OcppVersion::V2_0_1)
+    .connectors(2);
+  let mut peer = Csms::connect_with(settings, 1).await;
+  let last = peer.frame().await;
+  peer.acknowledge_status(&last).await;
+  set_offline_threshold(&mut peer, "30").await;
+  peer.handle.disconnect().unwrap().wait().await.unwrap();
+  advance_offline_time(31).await;
+
+  // Lose the first reply while the other report is still queued.
+  reconnect(&mut peer).await;
+  let first = peer.frame().await;
+  assert_eq!(first[3]["evseId"], 1);
+  peer.handle.disconnect().unwrap().wait().await.unwrap();
+  reconnect(&mut peer).await;
+  for id in 1..=2 {
+    let report = peer.frame().await;
+    assert_eq!(report[2], "StatusNotification");
+    assert_eq!(report[3]["evseId"], id);
+    assert_eq!(report[3]["connectorStatus"], "Available");
+    peer.acknowledge_status(&report).await;
+  }
+  peer.finish().await;
 }
 
 #[tokio::test]
@@ -865,7 +1161,7 @@ async fn resumed_registration_reports_the_latest_changes_in_event_order() {
       );
     }
 
-    reconnect_v1_6(&mut peer).await;
+    reconnect(&mut peer).await;
     for (id, status) in [(2, "Faulted"), (1, "Unavailable"), (0, "Faulted")] {
       let report = peer.frame().await;
       assert_eq!(report[2], "StatusNotification");
@@ -902,7 +1198,7 @@ async fn resumed_registration_reports_unacknowledged_1_6_statuses() {
     .await
     .unwrap();
   // Interrupt first the controller report and then the connector report.
-  reconnect_v1_6(&mut peer).await;
+  reconnect(&mut peer).await;
   for id in 0..=1 {
     for acknowledge in [false, true] {
       let report = peer.frame().await;
@@ -913,14 +1209,14 @@ async fn resumed_registration_reports_unacknowledged_1_6_statuses() {
         peer.acknowledge_status(&report).await;
       } else {
         peer.handle.disconnect().unwrap().wait().await.unwrap();
-        reconnect_v1_6(&mut peer).await;
+        reconnect(&mut peer).await;
       }
     }
   }
 
   // Both unchanged statuses were acknowledged on the previous connections.
   peer.handle.disconnect().unwrap().wait().await.unwrap();
-  reconnect_v1_6(&mut peer).await;
+  reconnect(&mut peer).await;
   let mut heartbeat = peer.handle.heartbeat().unwrap();
   let frame = peer.frame().await;
   assert_eq!(frame[2], "Heartbeat");
@@ -1352,7 +1648,6 @@ async fn recover_transaction(
 /// Exercises the point where a negotiated TLS endpoint takes ownership.
 #[cfg(feature = "tls-aws-lc-rs")]
 mod tls_upgrade {
-  use http::header::{SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_EXTENSIONS, UPGRADE};
   use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
   use rustls::server::WebPkiClientVerifier;
   use rustls::{RootCertStore, ServerConfig};
@@ -1364,15 +1659,8 @@ mod tls_upgrade {
   const CSMS: &str = "tests/loopback-csms.pem";
   const STATION: &str = "tests/loopback-station.pem";
 
-  /// A response field appended to the server's normal handshake.
-  type ResponseHeader = (http::HeaderName, &'static str);
   const OCPP_16: ResponseHeader = (SEC_WEBSOCKET_PROTOCOL, "ocpp1.6");
   const OCPP_201: ResponseHeader = (SEC_WEBSOCKET_PROTOCOL, "ocpp2.0.1");
-
-  const SECOND_ACCEPT: ResponseHeader = (SEC_WEBSOCKET_ACCEPT, "second-accept");
-  const UNREQUESTED_EXTENSION: ResponseHeader =
-    (SEC_WEBSOCKET_EXTENSIONS, "permessage-deflate");
-  const OTHER_UPGRADE: ResponseHeader = (UPGRADE, "h2c");
 
   /// Malformed responses to the station's OCPP 1.6 WebSocket request.
   const INVALID_HANDSHAKES: &[&[ResponseHeader]] = &[

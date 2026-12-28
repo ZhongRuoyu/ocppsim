@@ -22,12 +22,21 @@ use super::{
 /// Display value substituted for sensitive configuration entries.
 pub(in crate::simulator) const REDACTED_SENSITIVE_VALUE: &str = REDACTED_VALUE;
 
+/// Checks the protocol scope of a key in the simulator's configuration map.
+pub(in crate::simulator) fn configuration_key_in_scope(
+  key: ConfigurationKey,
+  protocol: OcppVersion,
+) -> bool {
+  key != ConfigurationKey::OfflineThreshold || protocol == OcppVersion::V2_0_1
+}
+
 /// Builds the baseline OCPP configuration key map exposed by the simulator.
 pub(in crate::simulator) fn default_configuration_entries(
   config: &SimulatorConfig,
 ) -> BTreeMap<ConfigurationKey, ConfigurationEntry> {
   let mut entries = core_configuration_entries(config);
   entries.extend(security_configuration_entries(config));
+  entries.retain(|key, _| configuration_key_in_scope(*key, config.protocol));
   for (key, entry) in &mut entries {
     if let Some(value) = config.ocpp_configs.get(&key.canonical()) {
       if !key.is_sensitive() {
@@ -115,6 +124,14 @@ fn core_configuration_entries(
         value: config.connectors.to_string(),
         read_only: true,
         origin: ConfigurationOrigin::Local,
+      },
+    ),
+    (
+      ConfigurationKey::OfflineThreshold,
+      ConfigurationEntry {
+        value: "300".to_string(),
+        read_only: false,
+        origin: ConfigurationOrigin::Default,
       },
     ),
     (
