@@ -94,6 +94,7 @@ synthetic.
   stay in the store but are omitted from the response.
   `DeleteCertificate` returns `Failed` for the station certificate and the
   simulated CSMS root in use, and `NotFound` for an unknown hash.
+  Issuer hashes and serial numbers accept uppercase or lowercase hex digits.
   A successful profile 2 or 3 connection without a configured CA file selects
   the newest installed CSMS root for this simulation.
   Actual TLS verification still uses the bundled roots and configured CA file.

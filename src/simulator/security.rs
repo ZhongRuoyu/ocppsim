@@ -1137,16 +1137,17 @@ fn certificate_hash_payload(
   }
 }
 
-/// Reads the issuer hashes and serial number used for certificate lookup.
+/// Normalizes the hexadecimal fields to the lowercase used in the inventory.
 fn parse_certificate_hash_data(payload: &Value) -> Result<CertificateHashData> {
   Ok(CertificateHashData {
     hash_algorithm: required_string_field(payload, "hashAlgorithm")?
       .to_string(),
     issuer_name_hash: required_string_field(payload, "issuerNameHash")?
-      .to_string(),
+      .to_ascii_lowercase(),
     issuer_key_hash: required_string_field(payload, "issuerKeyHash")?
-      .to_string(),
-    serial_number: required_string_field(payload, "serialNumber")?.to_string(),
+      .to_ascii_lowercase(),
+    serial_number: required_string_field(payload, "serialNumber")?
+      .to_ascii_lowercase(),
   })
 }
 

@@ -70,11 +70,8 @@ fn certificate_install_list_and_delete_v1_6() {
     &listed,
   );
 
-  let delete_status = simulator
-    .delete_certificate_from_payload(&json!({
-      "certificateHashData": listed["certificateHashData"][0].clone()
-    }))
-    .expect("delete certificate");
+  let hash = uppercase_certificate_hex(&listed["certificateHashData"][0]);
+  let delete_status = delete_certificate(&mut simulator, &hash);
   assert_eq!(delete_status, ResponseStatus::Accepted);
 
   let empty = simulator
@@ -103,11 +100,17 @@ fn delete_certificate(station: &mut Engine, hash: &Value) -> ResponseStatus {
     .unwrap()
 }
 
+fn uppercase_certificate_hex(hash: &Value) -> Value {
+  let mut hash = hash.clone();
+  for key in ["issuerNameHash", "issuerKeyHash", "serialNumber"] {
+    hash[key] = json!(hash[key].as_str().unwrap().to_ascii_uppercase());
+  }
+  hash
+}
+
 fn delete_listed_certificate(station: &mut Engine, entry: &Value) {
-  assert_eq!(
-    delete_certificate(station, &entry["certificateHashData"]),
-    ResponseStatus::Accepted
-  );
+  let hash = uppercase_certificate_hex(&entry["certificateHashData"]);
+  assert_eq!(delete_certificate(station, &hash), ResponseStatus::Accepted);
 }
 
 #[test]
@@ -932,7 +935,7 @@ async fn station_certificate_renewals_share_one_protected_slot() {
     );
     assert_eq!(sign(&mut station, "invalid"), ResponseStatus::Rejected);
     assert_eq!(
-      delete_certificate(&mut station, &current),
+      delete_certificate(&mut station, &uppercase_certificate_hex(&current)),
       ResponseStatus::Failed
     );
     assert_eq!(station_certificate_hash(&station), current);
