@@ -352,6 +352,10 @@ During an active OCPP 2.x transaction started online, these sends use
 Other readings use `MeterValues`.
 An OCPP 2.x transaction started offline can still be stopped locally after
 connecting, including when the new profile uses OCPP 1.6.
+The registered station reports any change in the connector's OCPP status
+separately from the local stop.
+For example, OCPP 1.6 reports a transition from `Charging` to `Finishing`.
+OCPP 2.x represents both phases as `Occupied`.
 
 Tab and Shift-Tab complete at the cursor and cycle through matching candidates.
 When multiple candidates match, a list highlights the current selection.

@@ -921,7 +921,11 @@ async fn resumed_registration_reports_unacknowledged_1_6_statuses() {
 
 #[tokio::test]
 async fn offline_stop_receipts_survive_a_switch_to_ocpp_1_6() {
-  for fill_queue in [false, true] {
+  use ocppsim::ConnectorStatus::{Available, Unavailable};
+
+  for (scheduled, fill_queue) in
+    [(false, false), (false, true), (true, false), (true, true)]
+  {
     let mut peer = Csms::connect(OcppVersion::V2_1, 100).await;
     peer.handle.disconnect().unwrap().wait().await.unwrap();
     let mut start = peer.handle.start_transaction(1, "driver").unwrap();
@@ -950,12 +954,14 @@ async fn offline_stop_receipts_survive_a_switch_to_ocpp_1_6() {
     let active = state.connectors[&1].transaction.as_ref().unwrap();
     assert_eq!(active, &started.transaction);
 
-    peer
-      .send(json!([2, "schedule", "ChangeAvailability", {
-        "connectorId": 0, "type": "Inoperative"
-      }]))
-      .await;
-    assert_eq!(peer.response("schedule").await["status"], "Scheduled");
+    if scheduled {
+      peer
+        .send(json!([2, "schedule", "ChangeAvailability", {
+          "connectorId": 0, "type": "Inoperative"
+        }]))
+        .await;
+      assert_eq!(peer.response("schedule").await["status"], "Scheduled");
+    }
     let mut heartbeat = peer.handle.heartbeat().unwrap();
     let held = peer.call("Heartbeat").await;
     let queued = if fill_queue {
@@ -971,14 +977,11 @@ async fn offline_stop_receipts_survive_a_switch_to_ocpp_1_6() {
       wait_operation(&mut stop).await.unwrap(),
       OperationOutcome::Local
     );
-    assert!(
-      peer.handle.observations().snapshot().connectors[&1]
-        .transaction
-        .is_none()
-    );
+    let state = peer.handle.observations().snapshot();
+    assert!(state.connectors[&1].transaction.is_none());
     assert_eq!(
-      peer.handle.observations().snapshot().controller_status,
-      Some(ocppsim::ConnectorStatus::Unavailable)
+      state.controller_status,
+      Some(if scheduled { Unavailable } else { Available })
     );
     peer.reply(&held, json!({"currentTime": NOW})).await;
     wait_operation(&mut heartbeat).await.unwrap();
@@ -992,10 +995,16 @@ async fn offline_stop_receipts_survive_a_switch_to_ocpp_1_6() {
         .await;
     }
     let mut report_ids = Vec::new();
-    for connector in 0..=1 {
-      let report = peer.call("StatusNotification").await;
+    for connector in u16::from(!scheduled)..=1 {
+      let report = peer.frame().await;
+      assert_eq!(report[2], "StatusNotification");
       assert_eq!(report[3]["connectorId"], connector);
-      assert_eq!(report[3]["status"], "Unavailable");
+      let status = if scheduled {
+        "Unavailable"
+      } else {
+        "Finishing"
+      };
+      assert_eq!(report[3]["status"], status);
       peer.acknowledge_status(&report).await;
       report_ids.push(report[1].as_str().unwrap().to_owned());
     }

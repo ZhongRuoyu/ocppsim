@@ -491,6 +491,8 @@ impl Engine {
     connector: u16,
     default_status: ConnectorStatus,
   ) -> Result<()> {
+    let registered = self.connected && self.post_boot_ocpp_requests_allowed();
+    let local_only = self.has_local_only_transaction(connector);
     let has_reservation = self.connector_has_reservation(connector);
     let state = self.connector_mut(connector)?;
     let scheduled = state.scheduled_availability.take();
@@ -503,8 +505,7 @@ impl Engine {
     } else {
       default_status
     };
-    let availability_changed =
-      scheduled == Some(status) && state.status != status;
+    let previous = state.status;
     state.transaction = None;
     state.meter_values.clear_transaction_readings();
     state.status = status;
@@ -518,21 +519,28 @@ impl Engine {
       self.controller_inoperative_scheduled = false;
       if self.controller_status == ConnectorStatus::Available {
         self.controller_status = ConnectorStatus::Unavailable;
-        if self.config.protocol == OcppVersion::V1_6 && self.connected {
+        if self.config.protocol == OcppVersion::V1_6 && registered {
           self.defer_status_notification(0, self.controller_status);
         } else {
           self.remember_status_v1_6(0, self.controller_status);
         }
       }
     }
-    // A local stop completes independently of its availability reports.
-    // Online stop handlers coalesce this with their normal connector report.
-    if availability_changed && self.connected {
+    // A local stop has no CSMS reply to trigger a status report. Keep the
+    // receipt independent and compare the states the CSMS actually sees.
+    // In 2.x, both charging and finishing map to Occupied.
+    let changed = match self.config.protocol {
+      OcppVersion::V1_6 => previous.as_v1_6() != status.as_v1_6(),
+      OcppVersion::V2_0_1 | OcppVersion::V2_1 => {
+        previous.as_v2_x() != status.as_v2_x()
+      }
+    };
+    if registered && changed && (local_only || scheduled.is_some()) {
       self.defer_status_notification(connector, status);
     } else {
       self.remember_status_v1_6(connector, status);
     }
-    self.reconcile_reservations_v1_6(self.connected);
+    self.reconcile_reservations_v1_6(registered);
     Ok(())
   }
 

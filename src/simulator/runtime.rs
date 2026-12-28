@@ -514,6 +514,8 @@ impl SimulatorHandle {
   /// Offline stops complete locally.
   /// An OCPP 2.x transaction started offline also stops locally after
   /// reconnecting, including when the new connection uses OCPP 1.6.
+  /// A registered station reports any resulting connector status change
+  /// separately, without delaying the local receipt.
   /// Use [`Self::stop_transaction_online`] to require a CSMS acknowledgement.
   /// For an online stop, registration must be accepted and the receipt covers
   /// `StopTransaction` (1.6) or the `Ended` transaction event (2.x).

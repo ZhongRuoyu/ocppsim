@@ -62,6 +62,50 @@ fn offline_transaction_stops_locally_after_switching_protocols() {
         .unwrap();
       assert!(simulator.connectors[&1].transaction.is_none());
       assert!(simulator.queue.is_empty());
+      simulator.enqueue_deferred_status_notifications();
+      if target == OcppVersion::V1_6 {
+        assert_eq!(queued_status_connector_ids(&simulator), [1]);
+        assert_eq!(simulator.queue[0].payload["status"], "Finishing");
+      } else {
+        // Both Charging and Finishing are Occupied in OCPP 2.x.
+        assert!(simulator.queue.is_empty());
+      }
+    }
+  }
+}
+
+#[test]
+fn local_stops_report_only_visible_changes_after_registration() {
+  for (status, expected) in [
+    ("SuspendedEV", "Finishing"),
+    ("SuspendedEVSE", "Finishing"),
+    ("Unavailable", "Unavailable"),
+    ("Faulted", "Faulted"),
+  ] {
+    for registered in [false, true] {
+      let mut station = simulator_for_tests_with_protocol(OcppVersion::V2_1);
+      station
+        .start_transaction(1, "driver".into(), false, None, false)
+        .unwrap();
+      station.apply_connection_config(connection_config_for_state_tests(
+        OcppVersion::V1_6,
+      ));
+      station.set_connector_status(1, status, false).unwrap();
+      station.connected = true;
+      station.boot_registration_status = if registered {
+        BootRegistrationStatus::Accepted
+      } else {
+        BootRegistrationStatus::AwaitingResponse
+      };
+      station.stop_transaction(1, None, false, false).unwrap();
+      assert_eq!(station.connectors[&1].status.display(), expected);
+      station.enqueue_deferred_status_notifications();
+      if registered && expected != status {
+        assert_eq!(queued_status_connector_ids(&station), [1]);
+        assert_eq!(station.queue[0].payload["status"], expected);
+      } else {
+        assert!(station.queue.is_empty());
+      }
     }
   }
 }
