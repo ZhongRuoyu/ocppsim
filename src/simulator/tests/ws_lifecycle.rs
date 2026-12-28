@@ -29,6 +29,7 @@ async fn local_security_configuration_reconnects_without_exposing_passwords() {
         Command::SetConfiguration {
           key: "BasicAuthPassword".to_string(),
           value: password.to_string(),
+          policy: crate::PasswordPolicy::AllowPlaintext,
         }
         .into(),
         &mut write,
@@ -250,16 +251,47 @@ fn assert_log_contains(events: &[Diagnostic], expected: &str) {
 }
 
 #[test]
-fn validates_negotiated_subprotocol() {
-  assert_eq!(
-    validate_negotiated_subprotocol("ocpp1.6", Some("ocpp1.6"))
-      .expect("subprotocol should match"),
-    "ocpp1.6"
-  );
-  assert!(validate_negotiated_subprotocol("ocpp1.6", None).is_err());
-  assert!(
-    validate_negotiated_subprotocol("ocpp1.6", Some("ocpp2.0.1")).is_err()
-  );
+fn validates_websocket_response() {
+  use http::header::{
+    SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_EXTENSIONS, SEC_WEBSOCKET_PROTOCOL,
+    UPGRADE,
+  };
+  use http::{HeaderMap, HeaderValue};
+
+  let mut base = HeaderMap::new();
+  base.insert(UPGRADE, HeaderValue::from_static("WebSocket"));
+  base.insert(SEC_WEBSOCKET_ACCEPT, HeaderValue::from_static("verified"));
+  let validate = |values: &[&[u8]]| {
+    let mut headers = base.clone();
+    for value in values {
+      headers.append(
+        SEC_WEBSOCKET_PROTOCOL,
+        HeaderValue::from_bytes(value).unwrap(),
+      );
+    }
+    validate_websocket_response("ocpp1.6", &headers)
+  };
+  let valid = b"ocpp1.6";
+  validate(&[valid]).unwrap();
+  assert!(validate(&[]).is_err());
+  assert!(validate(&[valid, valid]).is_err());
+  for invalid in [b"ocpp2.0.1".as_slice(), b"ocpp1.6, ocpp2.0.1", b"\x80"] {
+    assert!(validate(&[invalid]).is_err());
+    assert!(validate(&[valid, invalid]).is_err());
+    assert!(validate(&[invalid, valid]).is_err());
+  }
+
+  base.insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static("ocpp1.6"));
+  for name in [UPGRADE, SEC_WEBSOCKET_ACCEPT] {
+    let mut headers = base.clone();
+    let value = headers.remove(&name).unwrap();
+    assert!(validate_websocket_response("ocpp1.6", &headers).is_err());
+    headers.append(&name, value.clone());
+    headers.append(name, value);
+    assert!(validate_websocket_response("ocpp1.6", &headers).is_err());
+  }
+  base.insert(SEC_WEBSOCKET_EXTENSIONS, HeaderValue::from_static(""));
+  assert!(validate_websocket_response("ocpp1.6", &base).is_err());
 }
 
 #[tokio::test]

@@ -57,6 +57,7 @@ tokio = { version = "1.52.3", features = [
   "sync",
   "time",
 ] }
+tokio-rustls = { version = "0.26.6", default-features = false }
 tokio-tungstenite = { version = "0.30.0", features = [
   "rustls-tls-webpki-roots",
 ] }

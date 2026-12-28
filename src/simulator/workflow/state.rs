@@ -1,7 +1,8 @@
 //! Maintains live configuration, charging limits, and connector state.
 
+use super::super::security::validate_configured_connection;
 use super::super::types::{
-  SecurityProfileFallback, SecurityReconnectPlan, StopState,
+  SecurityProfileFallback, SecurityReconnectPlan, SimulatorConfig, StopState,
 };
 use super::super::{
   ConfigurationKey, ConfigurationOrigin, ConnectorState, ConnectorStatus,
@@ -160,14 +161,16 @@ impl Engine {
     {
       return ResponseStatus::Rejected;
     }
-    if profile != 0 && !self.security_profile_prerequisites_met(profile) {
+    let Some(target) = self.security_profile_target(profile) else {
       return ResponseStatus::Rejected;
-    }
+    };
     let previous_profile = self.security.security_profile;
-    let previous_origin =
-      self.configuration[&ConfigurationKey::SecurityProfile].origin;
-    self.security.security_profile = (profile != 0).then_some(profile);
-    self.config.security_profile = self.security.security_profile;
+    let previous_entry =
+      self.configuration[&ConfigurationKey::SecurityProfile].clone();
+    let ws_url = std::mem::replace(&mut self.config.ws_url, target.ws_url);
+    self.snapshot_changes.all |= ws_url != self.config.ws_url;
+    self.security.security_profile = target.security_profile;
+    self.config.security_profile = target.security_profile;
     self.reset_boot_registration_state();
     self.update_configuration_value(
       ConfigurationKey::SecurityProfile,
@@ -182,47 +185,45 @@ impl Engine {
     }
     self.request_security_reconnect(SecurityProfileFallback::Restore {
       profile: previous_profile,
-      origin: previous_origin,
+      ws_url,
+      entry: previous_entry,
     });
+    // A connected station publishes the target on disconnect. Offline and
+    // connecting stations must show it before acknowledging the change.
+    if !self.connected {
+      self.emit_snapshot();
+    }
     ResponseStatus::Accepted
   }
 
-  /// Checks credentials and certificates required by the new profile.
-  fn security_profile_prerequisites_met(&self, profile: u8) -> bool {
+  /// Validates the proposed transport before changing the live settings.
+  fn security_profile_target(&self, profile: u8) -> Option<SimulatorConfig> {
+    let mut target = self.config.clone();
+    target.security_profile = Some(profile);
     if matches!(profile, 1 | 2) {
-      if self.validated_basic_auth_identity(profile).is_err() {
-        return false;
-      }
-      if !self
-        .security
-        .basic_auth_password
-        .as_deref()
-        .is_some_and(|password| {
-          is_valid_basic_auth_password(self.config.protocol, password)
-        })
+      let password = target.basic_auth_password.as_deref()?;
+      if target.cp_id.is_none()
+        || !is_valid_basic_auth_password(target.protocol, password)
       {
-        return false;
+        return None;
       }
     }
-    if matches!(profile, 2 | 3) && !self.has_central_system_root_certificate() {
-      return false;
+    if matches!(profile, 2 | 3) {
+      if target.ca_cert_path.is_none()
+        && self.security.latest_csms_root().is_none()
+      {
+        return None;
+      }
+      if let Some(url) = &mut target.ws_url
+        && url::Url::parse(url).ok()?.scheme() == "ws"
+      {
+        // Change the configured spelling. Parsing and reserializing first
+        // would lose an explicit :80 and silently switch it to port 443.
+        url.replace_range(..url.find(':')?, "wss");
+      }
     }
-    if profile == 3 && !self.has_charge_point_certificate() {
-      return false;
-    }
-    true
-  }
-
-  /// Checks for a configured CA file or a simulated CSMS root certificate.
-  fn has_central_system_root_certificate(&self) -> bool {
-    self.config.ca_cert_path.is_some()
-      || self.security.latest_csms_root().is_some()
-  }
-
-  /// Checks that both client certificate and private key paths are configured.
-  fn has_charge_point_certificate(&self) -> bool {
-    self.config.client_cert_path.is_some()
-      && self.config.client_key_path.is_some()
+    validate_configured_connection(&target).ok()?;
+    Some(target)
   }
 
   /// Updates the policy for retaining a fallback CSMS root.

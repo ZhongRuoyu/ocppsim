@@ -299,6 +299,8 @@ impl SimulatorSettingsBuilder {
   /// point ID as the Basic Auth username and final URL path segment. Profile
   /// 1 uses `ws://`. Profiles 2 and 3 use `wss://`. Profile 3 requires a
   /// [`client_certificate`](Self::client_certificate) and matching key.
+  /// The TLS handshake must use that certificate before the simulator
+  /// sends a WebSocket request.
   pub fn security_profile(mut self, profile: u8) -> Self {
     self.overrides.security_profile = Some(profile);
     self

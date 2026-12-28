@@ -9,7 +9,7 @@ use tokio::task::JoinHandle;
 
 use super::events::Publisher;
 use super::operation::Submission;
-use super::{Command, Diagnostic, EngineMessage, MeterInput};
+use super::{Command, Diagnostic, EngineMessage, MeterInput, PasswordPolicy};
 use crate::{
   ConfigurationKey, ConnectorStatus, DataTransferOperation, ErrorKind, Events,
   Measurand, MeterUpdate, Observations, Operation, OperationError, OperationId,
@@ -225,8 +225,10 @@ impl SimulatorHandle {
   /// Reducing the connector count requires every removed connector to be idle.
   /// An active transaction on a removed connector rejects the operation before
   /// any settings change, including when reconnecting to the same target.
-  /// A retained connector with a transaction reported to the CSMS must keep
-  /// the same effective URL, charge point ID, and protocol.
+  /// A transaction reported to the CSMS must keep its charge point ID,
+  /// protocol and effective URL. During an OCPP 1.6 security upgrade, both
+  /// the configured URL and the last successfully negotiated URL are valid
+  /// until the next successful handshake.
   /// A target change fails with [`ErrorKind::Unavailable`] before applying
   /// settings, including when a transaction request's delivery is uncertain.
   /// If a retained local or CSMS override is invalid for the new protocol,
@@ -319,12 +321,20 @@ impl SimulatorHandle {
   /// Observe any subsequent security reconnect through the event stream.
   /// Changing the security profile or password clears cached registration.
   /// During a handshake, it also restarts the connection attempt with the
-  /// new settings and the original deadline.
+  /// new settings and the original deadline, canceling any pending fallback
+  /// to the previous profile.
+  ///
+  /// [`ConfigurationKey::AuthorizationKey`] and
+  /// [`ConfigurationKey::BasicAuthPassword`] both use
+  /// [`PasswordPolicy::RequireTls`].
+  /// Use [`Self::set_basic_auth_password`] to specify another policy.
   ///
   /// # Errors
   ///
   /// The receipt reports unsupported keys, read-only entries, invalid values,
   /// and unmet security prerequisites.
+  /// A password change fails with [`ErrorKind::Unavailable`] outside
+  /// security profiles 2 and 3.
   pub fn set_configuration(
     &self,
     key: ConfigurationKey,
@@ -333,6 +343,47 @@ impl SimulatorHandle {
     self.submit(Command::SetConfiguration {
       key: key.as_str().to_owned(),
       value: value.into(),
+      policy: PasswordPolicy::RequireTls,
+    })
+  }
+
+  /// Changes the Basic Auth password under the supplied transport policy.
+  ///
+  /// OCPP 1.6 takes a hexadecimal authorization key. OCPP 2.x takes text.
+  /// The receipt covers the local write. Observe any subsequent reconnect
+  /// through the event stream, as for [`Self::set_configuration`].
+  /// Reapplying an equivalent password only updates its origin, even
+  /// under profile 1.
+  ///
+  /// # Errors
+  ///
+  /// The receipt reports [`ErrorKind::InvalidInput`] for an invalid password.
+  /// With [`PasswordPolicy::RequireTls`], a change fails with
+  /// [`ErrorKind::Unavailable`] unless profile 2 or 3 is configured when
+  /// the engine processes it. A rejected write leaves credentials intact.
+  ///
+  /// ```
+  /// use ocppsim::{OperationError, PasswordPolicy, SimulatorHandle};
+  ///
+  /// async fn rotate_password(
+  ///   handle: &SimulatorHandle,
+  ///   password: String,
+  /// ) -> Result<(), OperationError> {
+  ///   let mut change =
+  ///     handle.set_basic_auth_password(password, PasswordPolicy::RequireTls)?;
+  ///   change.wait().await?;
+  ///   Ok(())
+  /// }
+  /// ```
+  pub fn set_basic_auth_password(
+    &self,
+    password: impl Into<String>,
+    policy: PasswordPolicy,
+  ) -> Result<Operation, OperationError> {
+    self.submit(Command::SetConfiguration {
+      key: ConfigurationKey::BasicAuthPassword.as_str().to_owned(),
+      value: password.into(),
+      policy,
     })
   }
 
@@ -645,6 +696,24 @@ impl SimulatorHandle {
         data,
       })
       .map(DataTransferOperation::new)
+  }
+
+  /// Preserves the TLS requirement of either view across a fallback.
+  #[cfg(feature = "terminal")]
+  pub(crate) fn terminal_configuration(
+    &self,
+    key: String,
+    value: String,
+    displayed_requires_tls: bool,
+  ) -> Command {
+    // The engine can upgrade or fall back between drawing the prompt and
+    // submitting the command. Neither transition should weaken the policy.
+    let policy = if displayed_requires_tls || self.observations.requires_tls() {
+      PasswordPolicy::RequireTls
+    } else {
+      PasswordPolicy::AllowPlaintext
+    };
+    Command::SetConfiguration { key, value, policy }
   }
 
   /// Queues an interactive command in order with the engine's other work.

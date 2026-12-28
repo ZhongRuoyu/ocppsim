@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context;
 
@@ -27,11 +28,19 @@ use super::{
 use base64::Engine as _;
 use http::HeaderValue;
 use rustls::crypto::CryptoProvider;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::{ClientConfig, PeerIncompatible, RootCertStore};
-use tokio_tungstenite::Connector;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey};
+use rustls::{
+  ClientConfig, PeerIncompatible, RootCertStore, SignatureAlgorithm,
+  SignatureScheme,
+};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_tungstenite::MaybeTlsStream;
 use tokio_tungstenite::tungstenite::Error as WsError;
+use tokio_tungstenite::tungstenite::client::uri_mode;
 use tokio_tungstenite::tungstenite::error::TlsError;
+use tokio_tungstenite::tungstenite::stream::Mode;
 use url::Url;
 
 use crate::ocpp::{
@@ -48,6 +57,42 @@ const SIMULATED_CSR: &str = concat!(
 );
 /// Maximum certificate size in bytes accepted by `InstallCertificate`.
 const MAX_INSTALL_CERTIFICATE_LENGTH: usize = 5_500;
+
+/// Tracks client authentication for one TLS handshake.
+///
+/// A certificate request alone is insufficient. Rustls can send an empty
+/// chain if the key cannot sign with any scheme offered by the server.
+/// Once it selects a signer, the handshake must sign successfully to finish.
+#[derive(Debug)]
+struct ClientAuthKey {
+  /// Key loaded and validated by the host's provider.
+  key: Arc<dyn SigningKey>,
+  /// Whether rustls selected a signer for this connection.
+  selected: AtomicBool,
+}
+
+impl SigningKey for ClientAuthKey {
+  fn choose_scheme(
+    &self,
+    offered: &[SignatureScheme],
+  ) -> Option<Box<dyn Signer>> {
+    let signer = self.key.choose_scheme(offered)?;
+    self.selected.store(true, Ordering::Relaxed);
+    Some(signer)
+  }
+
+  fn algorithm(&self) -> SignatureAlgorithm {
+    self.key.algorithm()
+  }
+}
+
+/// Pairs a fresh TLS configuration with its own client authentication state.
+struct PreparedTls {
+  /// Trust and identity material for this attempt.
+  config: ClientConfig,
+  /// Key selected only if the server requests a compatible certificate.
+  key: Option<Arc<ClientAuthKey>>,
+}
 
 /// Extracts a direct TLS error or one wrapped by the async I/O transport.
 pub(super) fn rustls_error(error: &WsError) -> Option<&rustls::Error> {
@@ -308,29 +353,65 @@ impl Engine {
     validated_basic_auth_identity(profile, self.config.cp_id.as_deref())
   }
 
-  /// Own the TLS inputs so the engine can service commands during file I/O.
-  pub(super) fn websocket_connector(
+  /// Opens the transport and checks profile 3 before sending the HTTP request.
+  pub(super) fn websocket_transport(
     &self,
-    url: &Url,
-  ) -> impl Future<Output = Result<Connector>> + use<> {
-    let files = (url.scheme() == "wss").then(|| {
-      (
-        self.config.ca_cert_path.clone(),
-        self.config.client_cert_path.clone(),
-        self.config.client_key_path.clone(),
-      )
-    });
+    uri: &http::Uri,
+  ) -> impl Future<Output = Result<MaybeTlsStream<TcpStream>>> + use<> {
+    // Both the socket address tuple and rustls expect unbracketed IPv6.
+    let host = uri
+      .host()
+      .map(|name| name.trim_matches(['[', ']']).to_owned());
+    let port = uri.port_u16();
+    let mode = uri_mode(uri);
+    let require_client_auth = self.security.security_profile == Some(3);
+    let prepare = self.prepare_tls();
+    async move {
+      let host = host.context("Missing WebSocket host.")?;
+      let tls = match mode? {
+        Mode::Plain => None,
+        Mode::Tls => Some(prepare.await?),
+      };
+      let port = port.unwrap_or(if tls.is_some() { 443 } else { 80 });
+      let socket = TcpStream::connect((host.as_str(), port))
+        .await
+        .map_err(WsError::Io)?;
+      let Some(PreparedTls { config, key }) = tls else {
+        return Ok(MaybeTlsStream::Plain(socket));
+      };
+      let name = ServerName::try_from(host.as_str())
+        .map_err(|_| WsError::Tls(TlsError::InvalidDnsName))?
+        .to_owned();
+      let stream = TlsConnector::from(Arc::new(config))
+        .connect(name, socket)
+        .await
+        .map_err(WsError::Io)?;
+      if require_client_auth
+        && !key.is_some_and(|key| key.selected.load(Ordering::Relaxed))
+      {
+        return Err(crate::OperationError::new(
+          crate::ErrorKind::Protocol,
+          "Security profile 3 requires TLS client certificate authentication.",
+        )
+        .into());
+      }
+      Ok(MaybeTlsStream::Rustls(stream))
+    }
+  }
+
+  /// Owns the TLS inputs so the engine can service commands during file I/O.
+  fn prepare_tls(&self) -> impl Future<Output = Result<PreparedTls>> + use<> {
+    let ca = self.config.ca_cert_path.clone();
+    let cert = self.config.client_cert_path.clone();
+    let key = self.config.client_key_path.clone();
     let diagnostics = self.diagnostics.clone();
     async move {
-      let Some((ca, cert, key)) = files else {
-        return Ok(Connector::Plain);
-      };
       // Dropping the attempt also cancels preparation still waiting for a
       // blocking worker. An OS file read already in progress can finish there.
       let mut preparation = tokio::task::JoinSet::new();
       preparation.spawn_blocking(move || {
         let mut warning = None;
-        let result = Self::tls_connector(
+        let result = Self::tls_config(
           ca.as_deref(),
           cert.as_deref(),
           key.as_deref(),
@@ -351,12 +432,12 @@ impl Engine {
   }
 
   /// Loads trust roots and optional client credentials into a TLS connector.
-  fn tls_connector(
+  fn tls_config(
     ca: Option<&Path>,
     client_cert: Option<&Path>,
     client_key: Option<&Path>,
     warning: &mut Option<String>,
-  ) -> Result<Connector> {
+  ) -> Result<PreparedTls> {
     let mut root_store = RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
@@ -390,26 +471,38 @@ impl Engine {
     let builder = ClientConfig::builder_with_provider(provider)
       .with_safe_default_protocol_versions()?
       .with_root_certificates(root_store);
-    let config = match (client_cert, client_key) {
-      (Some(cert_path), Some(key_path)) => builder
-        .with_client_auth_cert(
+    match (client_cert, client_key) {
+      (Some(cert_path), Some(key_path)) => {
+        let mut identity = CertifiedKey::from_der(
           load_certificates(cert_path).context(
             "Could not load the configured client certificate file.",
           )?,
           load_private_key(key_path).context(
             "Could not load the configured client private key file.",
           )?,
+          builder.crypto_provider(),
         )
-        .context("Invalid client certificate or private key.")?,
-      (None, None) => builder.with_no_client_auth(),
-      _ => {
-        return Err(anyhow!(
-          "Client certificate authentication requires both --client-cert and \
-          --client-key."
-        ));
+        .context("Invalid client certificate or private key.")?;
+        let key = Arc::new(ClientAuthKey {
+          key: identity.key,
+          selected: AtomicBool::new(false),
+        });
+        identity.key = key.clone();
+        let resolver = Arc::new(SingleCertAndKey::from(identity));
+        Ok(PreparedTls {
+          config: builder.with_client_cert_resolver(resolver),
+          key: Some(key),
+        })
       }
-    };
-    Ok(Connector::Rustls(Arc::new(config)))
+      (None, None) => Ok(PreparedTls {
+        config: builder.with_no_client_auth(),
+        key: None,
+      }),
+      _ => Err(anyhow!(
+        "Client certificate authentication requires both --client-cert and \
+        --client-key."
+      )),
+    }
   }
 
   /// Records a security event for a recognized TLS handshake failure.
@@ -417,7 +510,7 @@ impl Engine {
     &mut self,
     error: &WsError,
   ) {
-    if matches!(self.security.security_profile, Some(2 | 3))
+    if self.security.requires_tls()
       && let Some(cause) = rustls_error(error)
       && let Some(event_type) = self.rustls_security_event_type(cause)
     {
@@ -694,9 +787,7 @@ impl Engine {
   /// Real TLS uses the configured file or bundled trust anchors. Only the
   /// simulated profile prerequisite depends on an installed CSMS root.
   pub(super) fn activate_csms_root(&mut self) {
-    if self.config.ca_cert_path.is_some()
-      || !matches!(self.security.security_profile, Some(2 | 3))
-    {
+    if self.config.ca_cert_path.is_some() || !self.security.requires_tls() {
       return;
     }
     self.security.active_csms_root = self.security.latest_csms_root().cloned();

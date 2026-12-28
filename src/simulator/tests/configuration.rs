@@ -79,6 +79,7 @@ fn local_configuration_queries_show_origins_without_side_effects() {
         Command::SetConfiguration {
           key: "authorizeremotetxrequests".to_string(),
           value: "false".to_string(),
+          policy: crate::PasswordPolicy::RequireTls,
         },
         connected,
       )
@@ -149,6 +150,7 @@ fn local_configuration_changes_are_visible_to_csms_queries() {
           Command::SetConfiguration {
             key: key.to_string(),
             value: value.to_string(),
+            policy: crate::PasswordPolicy::RequireTls,
           },
           true,
         )
@@ -216,6 +218,7 @@ fn invalid_local_configuration_changes_preserve_state() {
             Command::SetConfiguration {
               key: key.to_string(),
               value: value.to_string(),
+              policy: crate::PasswordPolicy::RequireTls,
             },
             false
           )
@@ -251,6 +254,7 @@ async fn local_configuration_write_restarts_active_heartbeat() {
       Command::SetConfiguration {
         key: "HeartbeatInterval".to_string(),
         value: "25".to_string(),
+        policy: crate::PasswordPolicy::RequireTls,
       },
       true,
     )

@@ -137,6 +137,14 @@ after `--` to exercise the connection.
 Run `cargo doc --no-deps --open` for the API reference for this checkout,
 including command outcomes, meter units, and event subscriptions.
 
+For runtime password changes, use
+`handle.set_basic_auth_password(password, PasswordPolicy::RequireTls)`
+and await the operation.
+Both password aliases in `set_configuration` use this policy.
+Changing the password under profile 1 requires an explicit
+[`PasswordPolicy::AllowPlaintext`](docs/usage.md#password-changes) because
+that profile sends credentials over an unencrypted WebSocket.
+
 For `wss://` connections, the simulator uses the host application's installed
 rustls 0.23 provider when available.
 Otherwise, the default `tls-aws-lc-rs` feature supplies AWS-LC for the

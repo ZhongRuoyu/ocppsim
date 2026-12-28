@@ -597,12 +597,14 @@ mod tests {
     app.set_connection_target(
       Some(format!("{}old", "profile".repeat(10))),
       None,
+      false,
     );
     renderer.draw(&mut app, (30, 24)).unwrap();
     output(&mut renderer);
     app.set_connection_target(
       Some(format!("{}new", "profile".repeat(10))),
       None,
+      false,
     );
     renderer.draw(&mut app, (30, 24)).unwrap();
     assert_eq!(output(&mut renderer), "");
@@ -652,7 +654,7 @@ mod tests {
     press(&mut app, KeyCode::Tab);
     renderer.draw(&mut app, (80, 24)).unwrap();
     output(&mut renderer);
-    app.set_connection_target(Some("demo".to_string()), None);
+    app.set_connection_target(Some("demo".to_string()), None, false);
     renderer.draw(&mut app, (80, 24)).unwrap();
     let frame = output(&mut renderer);
     assert!(frame.contains("profile demo | disconnected"));
@@ -894,7 +896,7 @@ mod tests {
   #[test]
   fn resizing_a_below_menu_uses_its_height_instead_of_the_hidden_taskbar() {
     let (mut renderer, mut app) = cleared_fixture();
-    app.set_connection_target(Some("profile".repeat(20)), None);
+    app.set_connection_target(Some("profile".repeat(20)), None, false);
     app.input = "sta".to_string();
     app.cursor = 3;
     press(&mut app, KeyCode::Tab);

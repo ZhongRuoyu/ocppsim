@@ -142,6 +142,7 @@ impl Engine {
     snapshot.queue_depth = self.queue.len();
     snapshot.pending = self.pending.as_ref().map(pending_request);
     snapshot.pending_reconnect = self.security.pending_reconnect.is_some();
+    snapshot.requires_tls = self.security.requires_tls();
     let controller = (self.config.protocol == OcppVersion::V1_6)
       .then(|| self.controller_status.as_status());
     if controller != snapshot.controller_status {

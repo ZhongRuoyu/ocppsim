@@ -12,7 +12,7 @@ use super::{
   OcppVersion, PendingCall, PendingContext, ResponseStatus,
   SecurityProfileFallback, SimulatorConfig, SimulatorConnectionConfig,
   TxEventType, now_timestamp, sanitized_trace_frame_text,
-  validate_negotiated_subprotocol,
+  validate_websocket_response,
 };
 
 mod boot;

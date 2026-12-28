@@ -218,8 +218,8 @@ pub struct TerminalApp {
   profile_name: Option<String>,
   /// WebSocket URL displayed in the inline taskbar without a profile name.
   ws_url: String,
-  /// Latest simulator connection state displayed in the inline taskbar.
-  connected: bool,
+  /// Transport requirement of the last target shown to the operator.
+  requires_tls: bool,
   /// Lines waiting to be drawn in arrival order.
   pending_logs: VecDeque<LogEntry>,
   /// Command line currently being edited.
@@ -255,7 +255,7 @@ impl TerminalApp {
       protocol,
       profile_name: None,
       ws_url: String::new(),
-      connected: false,
+      requires_tls: false,
       pending_logs: VecDeque::new(),
       input: String::new(),
       cursor: 0,
@@ -272,20 +272,27 @@ impl TerminalApp {
     }
   }
 
-  /// Sets the connection target shown in the inline taskbar.
+  /// Sets the initial taskbar target and its password requirement together.
   pub fn set_connection_target(
     &mut self,
     profile_name: Option<String>,
     ws_url: Option<String>,
+    requires_tls: bool,
   ) {
     self.invalidate_view();
     self.profile_name = profile_name;
     self.ws_url = ws_url.map_or_default(|url| redact_url_secrets(&url));
+    self.requires_tls = requires_tls;
   }
 
   /// Returns the active protocol for command help and completions.
   pub fn protocol(&self) -> OcppVersion {
     self.protocol
+  }
+
+  /// Reports whether the profile shown at the prompt requires TLS.
+  pub(super) fn requires_tls(&self) -> bool {
+    self.requires_tls
   }
 
   /// Sets profile names offered for `connect <profile>` completion.
@@ -748,7 +755,6 @@ impl TerminalApp {
     {
       self.exit_confirmation = None;
     }
-    self.connected = state.connected;
     self.runtime_state = state;
   }
 
@@ -782,11 +788,11 @@ impl TerminalApp {
   }
 
   /// Builds the compact taskbar text shown below the command composer.
-  fn taskbar_line(&self) -> String {
+  pub(super) fn taskbar_line(&self) -> String {
     format_taskbar_line(
       self.profile_name.as_deref(),
       &self.ws_url,
-      self.connected,
+      self.runtime_state.connected,
     )
   }
 
@@ -858,7 +864,7 @@ impl TerminalApp {
     self.configuration = snapshot.configuration;
     self.profile_name.clone_from(&snapshot.profile);
     self.ws_url.clone_from(&snapshot.connection_url);
-    self.connected = snapshot.connected;
+    self.requires_tls = snapshot.requires_tls;
     self.protocol = snapshot.protocol;
     let controller = snapshot
       .controller_status
@@ -1264,11 +1270,12 @@ mod tests {
     app.set_connection_target(
       Some("demo".to_string()),
       Some("ws://example.test/ocpp".to_string()),
+      false,
     );
 
     assert_eq!(app.taskbar_line(), " profile demo | disconnected");
 
-    app.connected = true;
+    app.runtime_state.connected = true;
     assert_eq!(app.taskbar_line(), " profile demo | connected");
   }
 
@@ -1276,7 +1283,11 @@ mod tests {
   /// Verifies the taskbar falls back to the WebSocket URL.
   fn taskbar_uses_ws_url_without_profile() {
     let mut app = TerminalApp::new(OcppVersion::V2_1);
-    app.set_connection_target(None, Some("ws://example.test/ocpp".to_string()));
+    app.set_connection_target(
+      None,
+      Some("ws://example.test/ocpp".to_string()),
+      false,
+    );
 
     assert_eq!(
       app.taskbar_line(),
@@ -1291,8 +1302,10 @@ mod tests {
     app.set_connection_target(
       None,
       Some("wss://user:secret@example.test/ocpp?token=SECRET".to_string()),
+      true,
     );
 
+    assert!(app.requires_tls());
     assert_eq!(
       app.taskbar_line(),
       " url wss://<redacted>@example.test/ocpp?token=<redacted> | disconnected"

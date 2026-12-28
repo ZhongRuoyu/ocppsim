@@ -503,6 +503,7 @@ fn basic_auth_password_v2_x_uses_password_string_rules() {
 #[test]
 fn security_profile_v1_6_enforces_upgrade_prerequisites() {
   let mut simulator = simulator_for_tests();
+  simulator.config.append_cp_id = true;
 
   assert_change_configuration_status(
     &mut simulator,
@@ -585,6 +586,67 @@ fn security_profile_v1_6_enforces_upgrade_prerequisites() {
     "3",
     ResponseStatus::Accepted,
   );
+}
+
+#[test]
+fn profile_upgrades_preserve_the_configured_endpoint() {
+  for (address, port) in [
+    ("example.test", 443),
+    ("example.test:80", 80),
+    ("[::1]:9000", 9000),
+  ] {
+    for profile in [2, 3] {
+      let mut config = simulator_test_config(OcppVersion::V1_6);
+      let path = format!("{address}/a%2Fb/CP-TEST?x=1&y=2");
+      config.ws_url = Some(format!("WS://{path}"));
+      config.security_profile = Some(1);
+      config.basic_auth_password =
+        Some("0123456789abcdef0123456789abcdef".into());
+      config.ca_cert_path = Some("ca.pem".into());
+      config.client_cert_path = Some("cp.pem".into());
+      config.client_key_path = Some("cp-key.pem".into());
+      let mut station = simulator_for_tests();
+      station.apply_connection_config(
+        SimulatorConnectionConfig::from_config(config).unwrap(),
+      );
+      assert_change_configuration_status(
+        &mut station,
+        "SecurityProfile",
+        &profile.to_string(),
+        ResponseStatus::Accepted,
+      );
+      assert_eq!(station.config.ws_url, Some(format!("wss://{path}")));
+      let url = station.config.connection_url().unwrap();
+      assert_eq!(url.port_or_known_default(), Some(port));
+      station.validate_connection_security(&url).unwrap();
+    }
+  }
+}
+
+#[test]
+fn invalid_profile_target_keeps_the_previous_settings() {
+  let mut station = simulator_for_tests();
+  station.config.ca_cert_path = Some("ca.pem".into());
+  station
+    .set_configuration_with_policy(
+      "AuthorizationKey",
+      "0123456789abcdef0123456789abcdef",
+      crate::PasswordPolicy::AllowPlaintext,
+    )
+    .unwrap();
+  let original = station.config.ws_url.clone();
+  station.connected = true;
+  // The configured path does not end in the Basic Auth identity.
+  assert_change_configuration_status(
+    &mut station,
+    "SecurityProfile",
+    "2",
+    ResponseStatus::Rejected,
+  );
+  assert_eq!(station.config.ws_url, original);
+  assert_eq!(station.security.security_profile, None);
+  assert!(station.security.pending_reconnect.is_none());
+  assert!(station.security.events.is_empty());
 }
 
 #[test]
@@ -741,7 +803,11 @@ fn repeated_password_writes_only_update_the_masked_origins() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     let mut station = simulator_for_tests_with_protocol(protocol);
     station
-      .set_local_configuration("AuthorizationKey", password)
+      .set_configuration_with_policy(
+        "AuthorizationKey",
+        password,
+        crate::PasswordPolicy::AllowPlaintext,
+      )
       .unwrap();
     station.connected = true;
     for (key, origin) in [(BasicAuthPassword, Csms), (AuthorizationKey, Local)]
@@ -776,6 +842,7 @@ fn repeated_password_writes_only_update_the_masked_origins() {
 #[test]
 fn security_configuration_changes_request_reconnect_when_connected() {
   let mut simulator = simulator_for_tests();
+  simulator.config.append_cp_id = true;
   simulator.connected = true;
 
   assert_change_configuration_status(
@@ -787,6 +854,7 @@ fn security_configuration_changes_request_reconnect_when_connected() {
   let reconnect = simulator
     .security
     .pending_reconnect
+    .as_ref()
     .expect("password reconnect");
   assert_eq!(
     reconnect.fallback_security_profile,
@@ -805,6 +873,8 @@ fn security_configuration_changes_request_reconnect_when_connected() {
     ResponseStatus::Accepted
   );
   simulator.connected = true;
+  let previous =
+    simulator.configuration[&ConfigurationKey::SecurityProfile].clone();
   assert_change_configuration_status(
     &mut simulator,
     "SecurityProfile",
@@ -814,12 +884,14 @@ fn security_configuration_changes_request_reconnect_when_connected() {
   let reconnect = simulator
     .security
     .pending_reconnect
+    .as_ref()
     .expect("profile reconnect");
   assert_eq!(
     reconnect.fallback_security_profile,
     SecurityProfileFallback::Restore {
       profile: None,
-      origin: ConfigurationOrigin::Default,
+      ws_url: Some("ws://localhost:9000/ocpp".to_string()),
+      entry: previous,
     }
   );
   assert_eq!(
@@ -1633,7 +1705,7 @@ async fn local_tls_setup_failure_does_not_record_security_event() {
     Some("0123456789abcdef0123456789abcdef".to_string());
 
   let (_cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-  let result = simulator.connect(&mut cmd_rx).await;
+  let result = simulator.connect(&mut cmd_rx, None).await;
   assert!(result.is_err());
   assert!(simulator.security.events.is_empty());
 

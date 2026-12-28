@@ -83,8 +83,12 @@ pub async fn run() -> Result<()> {
   app.set_profile_completions(args::profile_completion_names(
     resolved.config_path.as_deref(),
   ));
-  // Seed taskbar metadata before the simulator emits its first snapshot.
-  app.set_connection_target(resolved.profile.clone(), resolved.ws_url.clone());
+  // The first prompt can precede the first diagnostic snapshot.
+  app.set_connection_target(
+    resolved.profile.clone(),
+    resolved.ws_url.clone(),
+    runtime.handle().observations().requires_tls(),
+  );
   if let Some(path) = resolved.log_path.as_ref() {
     app.enable_log_path(path)?;
     app.push_info(format!("Appending logs to {}", path.display()));
@@ -220,7 +224,7 @@ fn handle_user_command(
     UserCommand::Status => Command::Status,
     UserCommand::GetConfiguration { key } => Command::GetConfiguration { key },
     UserCommand::SetConfiguration { key, value } => {
-      Command::SetConfiguration { key, value }
+      handle.terminal_configuration(key, value, app.requires_tls())
     }
     UserCommand::Connect { target } => {
       match resolve_connect_target(target, cli_args) {
@@ -350,6 +354,7 @@ fn resolve_connect_target(
 #[cfg(test)]
 mod tests {
   mod local;
+  mod security;
 
   use std::path::PathBuf;
   use std::time::Duration;

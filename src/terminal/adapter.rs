@@ -63,6 +63,8 @@ pub(super) struct SimulatorSnapshot {
   pub protocol: OcppVersion,
   /// Display form of the target URL with secrets masked.
   pub connection_url: String,
+  /// Whether the displayed configuration requires TLS for password changes.
+  pub requires_tls: bool,
   /// Whether the simulator has an established connection.
   pub connected: bool,
   /// Current periodic heartbeat interval, if enabled.
@@ -158,6 +160,7 @@ fn terminal_snapshot(snapshot: Arc<Snapshot>) -> SimulatorSnapshot {
     cp_id: state.cp_id,
     protocol: state.protocol,
     connection_url: state.connection_url.unwrap_or_default(),
+    requires_tls: state.requires_tls,
     connected: state.connection == ConnectionState::Connected,
     heartbeat_seconds: state
       .heartbeat_interval

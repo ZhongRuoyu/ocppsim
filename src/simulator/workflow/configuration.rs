@@ -4,7 +4,7 @@ use anyhow::{Result, anyhow, bail};
 
 use super::super::{
   ConfigurationEntry, ConfigurationKey, ConfigurationOrigin, Engine, LogLevel,
-  OcppVersion, REDACTED_SENSITIVE_VALUE, ResponseStatus,
+  OcppVersion, PasswordPolicy, REDACTED_SENSITIVE_VALUE, ResponseStatus,
 };
 use crate::ocpp::{is_valid_basic_auth_password, validate_heartbeat_interval};
 
@@ -44,11 +44,21 @@ impl Engine {
     Ok(())
   }
 
-  /// Validates and applies a local write, then displays its resulting value.
+  /// Applies a local write with the default password policy.
   pub(in crate::simulator) fn set_local_configuration(
     &mut self,
     name: &str,
     value: &str,
+  ) -> Result<()> {
+    self.set_configuration_with_policy(name, value, PasswordPolicy::RequireTls)
+  }
+
+  /// Validates and applies a local write, then displays its resulting value.
+  pub(in crate::simulator) fn set_configuration_with_policy(
+    &mut self,
+    name: &str,
+    value: &str,
+    policy: PasswordPolicy,
   ) -> Result<()> {
     let key = self.resolve_local_configuration_key(name)?;
     if self.configuration[&key].read_only {
@@ -57,6 +67,21 @@ impl Engine {
     validate_configuration_value(self.config.protocol, key, value).map_err(
       |error| anyhow!("Invalid value for {}: {error}", key.as_str()),
     )?;
+    // Fallback can complete while this write is queued. Check the live
+    // profile before changing either alias, registration, or reconnect state.
+    if key.is_sensitive()
+      && policy == PasswordPolicy::RequireTls
+      && !self.security.requires_tls()
+      && !self.matches_basic_auth_password(Some(value))
+    {
+      return Err(
+        crate::OperationError::new(
+          crate::ErrorKind::Unavailable,
+          "Password change requires TLS security profile 2 or 3.",
+        )
+        .into(),
+      );
+    }
     let status =
       self.set_configuration_value(key, value, ConfigurationOrigin::Local);
     if status != ResponseStatus::Accepted {

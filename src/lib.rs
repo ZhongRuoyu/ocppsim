@@ -58,6 +58,11 @@
 //! local ID to [`SimulatorHandle::stop_transaction_if_current`] or
 //! [`SimulatorHandle::stop_transaction_online_if_current`].
 //!
+//! Use [`SimulatorHandle::set_basic_auth_password`] to change credentials
+//! at runtime. Both password aliases in [`SimulatorHandle::set_configuration`]
+//! use [`PasswordPolicy::RequireTls`]. For a profile 1 lab connection, pass
+//! [`PasswordPolicy::AllowPlaintext`] explicitly to the password setter.
+//!
 //! # Choose what to observe
 //!
 //! - **One command:** [`Operation::wait`] returns its [`OperationOutcome`] or
@@ -106,8 +111,8 @@ pub use simulator::{
   DataTransferResponse, Delivery, Direction, ErrorKind, Event, EventKind,
   Events, InstanceId, MessageKind, ObservationError, Observations, Operation,
   OperationError, OperationEvent, OperationId, OperationOutcome,
-  OperationStage, PendingRequest, ProtocolObservation, RuntimeFault,
-  SettingsError, Simulator, SimulatorHandle, SimulatorSettings,
+  OperationStage, PasswordPolicy, PendingRequest, ProtocolObservation,
+  RuntimeFault, SettingsError, Simulator, SimulatorHandle, SimulatorSettings,
   SimulatorSettingsBuilder, Snapshot, StartTransactionOperation, Transaction,
   TransactionStart,
 };

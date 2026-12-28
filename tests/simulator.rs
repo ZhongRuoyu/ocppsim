@@ -6,13 +6,79 @@ use ocppsim::{
   ConfigurationKey, ConfigurationOrigin, ConnectionState, ConnectorStatus,
   Delivery, ErrorKind, EventKind, Measurand, MeterDelta, MeterError,
   MeterReading, MeterUpdate, ObservationError, OcppVersion, OperationOutcome,
-  OperationStage, Simulator, SimulatorSettings,
+  OperationStage, PasswordPolicy, Simulator, SimulatorSettings,
 };
 use tokio::net::TcpListener;
 use tokio::time::timeout;
 
 /// Maximum wait for a simulator operation, observation, or connection attempt.
 const DEADLINE: Duration = Duration::from_secs(3);
+
+#[tokio::test]
+async fn password_policy_checks_the_configured_profile_while_offline() {
+  use ConfigurationKey::{AuthorizationKey, BasicAuthPassword};
+  use PasswordPolicy::{AllowPlaintext, RequireTls};
+
+  assert_eq!(PasswordPolicy::default(), RequireTls);
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for profile in [None, Some(1), Some(2), Some(3)] {
+      let mut builder = SimulatorSettings::builder()
+        .protocol(protocol)
+        .basic_auth_password("ab".repeat(16));
+      if let Some(profile) = profile {
+        builder = builder.security_profile(profile);
+      }
+      if profile == Some(3) {
+        builder = builder.client_certificate(
+          "tests/loopback-station.pem",
+          "tests/loopback-station.pem",
+        );
+      }
+      let (simulator, _) = Simulator::start(builder.build().unwrap()).unwrap();
+      let handle = simulator.handle();
+      let before = handle.observations().snapshot();
+      let changes = [
+        handle.set_configuration(AuthorizationKey, "41".repeat(16)),
+        handle.set_configuration(BasicAuthPassword, "42".repeat(16)),
+        handle.set_basic_auth_password("43".repeat(16), RequireTls),
+      ];
+      for change in changes {
+        let result = change.unwrap().wait().await;
+        if matches!(profile, Some(2 | 3)) {
+          assert_eq!(result.unwrap(), OperationOutcome::Local);
+        } else {
+          let error = result.unwrap_err();
+          assert_eq!(error.kind(), ErrorKind::Unavailable);
+          assert!(!error.was_applied());
+          assert_eq!(handle.observations().snapshot(), before);
+        }
+      }
+      for policy in [RequireTls, AllowPlaintext] {
+        let mut invalid =
+          handle.set_basic_auth_password("bad", policy).unwrap();
+        let error = invalid.wait().await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(!error.was_applied());
+        assert!(!error.message().contains("bad"));
+      }
+      let mut change = handle
+        .set_basic_auth_password("44".repeat(16), AllowPlaintext)
+        .unwrap();
+      assert_eq!(change.wait().await.unwrap(), OperationOutcome::Local);
+      let after = handle.observations().snapshot();
+      assert_eq!(after.connection, ConnectionState::Disconnected);
+      assert!(!after.pending_reconnect);
+      for key in [AuthorizationKey, BasicAuthPassword] {
+        assert_eq!(
+          after.configuration[&key].origin,
+          ConfigurationOrigin::Local
+        );
+        assert!(after.configuration[&key].value.is_none());
+      }
+      simulator.shutdown().await.unwrap();
+    }
+  }
+}
 
 #[tokio::test]
 async fn offline_controller_status_is_published_separately() {
@@ -495,9 +561,9 @@ fn tls_file_preparation_shares_the_connection_deadline_and_cancellation() {
     );
     tokio::time::advance(Duration::from_secs(4)).await;
     handle
-      .set_configuration(
-        ConfigurationKey::AuthorizationKey,
+      .set_basic_auth_password(
         "0123456789abcdef0123456789abcdef",
+        PasswordPolicy::RequireTls,
       )
       .unwrap()
       .wait()

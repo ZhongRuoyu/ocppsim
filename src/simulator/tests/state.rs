@@ -870,7 +870,11 @@ fn registration_tracks_the_current_password_across_profile_changes() {
   let mut station = simulator_for_tests();
   let password = "0123456789abcdef0123456789abcdef";
   station
-    .set_local_configuration("AuthorizationKey", password)
+    .set_configuration_with_policy(
+      "AuthorizationKey",
+      password,
+      crate::PasswordPolicy::AllowPlaintext,
+    )
     .unwrap();
   station.enqueue_boot_notification().unwrap();
   station.queue.clear();

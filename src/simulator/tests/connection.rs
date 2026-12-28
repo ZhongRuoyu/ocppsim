@@ -13,7 +13,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, accept_hdr_async};
 
 use super::*;
 use crate::ocpp::{OcppFrame, parse_frame};
-use crate::simulator::types::SecurityReconnectPlan;
+use crate::simulator::types::{ConfigurationEntry, SecurityReconnectPlan};
 use crate::simulator::{
   Connection, OfflineOutcome, reconnect_after_security_change,
 };
@@ -210,6 +210,21 @@ async fn handshake_deadline_is_not_reset_by_incoming_commands() {
   }
 }
 
+/// Opens the existing session that a security reconnect will close.
+async fn initial_connection(listener: &TcpListener) -> (Connection, TcpStream) {
+  let address = listener.local_addr().unwrap();
+  let client = TcpStream::connect(address).await.unwrap();
+  let (server, _) = listener.accept().await.unwrap();
+  let stream = WebSocketStream::from_raw_socket(
+    MaybeTlsStream::Plain(client),
+    Role::Client,
+    None,
+  )
+  .await;
+  let (write, read) = stream.split();
+  (Connection { write, read }, server)
+}
+
 #[tokio::test]
 async fn failed_security_reconnect_restores_configuration_origin() {
   for origin in [
@@ -218,17 +233,7 @@ async fn failed_security_reconnect_restores_configuration_origin() {
     ConfigurationOrigin::Csms,
   ] {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-    let address = listener.local_addr().expect("address");
-    let client = TcpStream::connect(address).await.expect("initial client");
-    let (_server, _) = listener.accept().await.expect("initial server");
-    let stream = WebSocketStream::from_raw_socket(
-      MaybeTlsStream::Plain(client),
-      Role::Client,
-      None,
-    )
-    .await;
-    let (write, read) = stream.split();
-    let mut connection = Connection { write, read };
+    let (mut connection, _server) = initial_connection(&listener).await;
     let mut simulator = simulator_for_tests();
     let (publisher, observations, _) =
       crate::simulator::events::Publisher::new(simulator.config.protocol);
@@ -245,8 +250,13 @@ async fn failed_security_reconnect_restores_configuration_origin() {
     );
     simulator.security.pending_reconnect = Some(SecurityReconnectPlan {
       fallback_security_profile: SecurityProfileFallback::Restore {
+        ws_url: simulator.config.ws_url.clone(),
         profile: None,
-        origin,
+        entry: ConfigurationEntry {
+          value: "0".to_string(),
+          read_only: false,
+          origin,
+        },
       },
     });
     let (_commands, mut cmd_rx) = mpsc::unbounded_channel();
@@ -271,29 +281,224 @@ async fn failed_security_reconnect_restores_configuration_origin() {
   }
 }
 
+/// Verifies that the fallback request uses the original profile 1 key.
+#[cfg(feature = "tls-aws-lc-rs")]
+async fn accept_fallback(plain: TcpStream) -> WebSocketStream<TcpStream> {
+  use base64::prelude::{BASE64_STANDARD, Engine as _};
+
+  let mut credentials = b"CP-TEST:".to_vec();
+  credentials.extend([0xab; 16]);
+  let expected = format!("Basic {}", BASE64_STANDARD.encode(credentials));
+  #[allow(clippy::result_large_err)]
+  let accept = |request: &Request, mut response: Response| {
+    assert_eq!(request.headers()[http::header::AUTHORIZATION], expected);
+    response
+      .headers_mut()
+      .insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static("ocpp1.6"));
+    Ok(response)
+  };
+  accept_hdr_async(plain, accept).await.unwrap()
+}
+
+#[cfg(feature = "tls-aws-lc-rs")]
+#[tokio::test]
+async fn queued_passwords_cannot_follow_an_upgrade_back_to_plaintext() {
+  use crate::simulator::events::Publisher;
+  use crate::{ConnectionState, SimulatorHandle};
+
+  for profile in ["2", "3"] {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut connection, _server) = initial_connection(&listener).await;
+    let address = listener.local_addr().unwrap();
+    let mut config = simulator_test_config(OcppVersion::V1_6);
+    config.ws_url = Some(format!("ws://{address}/ocpp/CP-TEST"));
+    config.security_profile = Some(1);
+    config.basic_auth_password = Some("ab".repeat(16));
+    config.ca_cert_path = Some("tests/loopback-csms.pem".into());
+    config.client_cert_path = Some("tests/loopback-station.pem".into());
+    config.client_key_path = config.client_cert_path.clone();
+    let (publisher, observations, _) = Publisher::new(config.protocol);
+    let (logs, mut diagnostics) = mpsc::unbounded_channel();
+    let (commands, mut rx) = mpsc::unbounded_channel();
+    let mut station = Engine::new(config, logs, commands.clone());
+    station.connected = true;
+    station.initialize_observations(publisher);
+    let key = ConfigurationKey::SecurityProfile;
+    assert_eq!(
+      station.set_configuration_value(key, profile, ConfigurationOrigin::Csms),
+      ResponseStatus::Accepted
+    );
+
+    // Hold admitted commands until fallback starts. This forces the race
+    // without depending on the scheduler or filling the command queue.
+    let (sender, mut held) = mpsc::unbounded_channel();
+    let (interrupt, _) = tokio::sync::watch::channel(None);
+    let handle = SimulatorHandle::new(sender, interrupt, observations.clone());
+    let peer = async {
+      let (mut tls, _) = listener.accept().await.unwrap();
+      let mut prefix = [0; 2];
+      tls.read_exact(&mut prefix).await.unwrap();
+      assert_eq!(prefix, [0x16, 0x03]);
+      let snapshot = observations.snapshot();
+      assert_eq!(snapshot.connection, ConnectionState::Connecting);
+      assert_eq!(snapshot.configuration[&key].value.as_deref(), Some(profile));
+      let mut receipts = Vec::new();
+      for alias in [
+        ConfigurationKey::AuthorizationKey,
+        ConfigurationKey::BasicAuthPassword,
+      ] {
+        receipts
+          .push(handle.set_configuration(alias, "41".repeat(16)).unwrap());
+        #[cfg(feature = "terminal")]
+        handle
+          .submit_for_diagnostics(handle.terminal_configuration(
+            alias.as_str().to_ascii_lowercase(),
+            "42".repeat(16),
+            false,
+          ))
+          .unwrap();
+      }
+      let mut equivalent = handle
+        .set_configuration(ConfigurationKey::AuthorizationKey, "AB".repeat(16))
+        .unwrap();
+      drop(tls);
+      let (plain, _) = listener.accept().await.unwrap();
+      assert_eq!(
+        observations.snapshot().configuration[&key].value.as_deref(),
+        Some("1")
+      );
+      while let Ok(message) = held.try_recv() {
+        commands.send(message).unwrap();
+      }
+      for mut receipt in receipts {
+        let error = receipt.wait().await.unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::Unavailable);
+        assert!(!error.was_applied());
+        assert_eq!(error.delivery(), crate::Delivery::NotSent);
+      }
+      equivalent.wait().await.unwrap();
+      accept_fallback(plain).await
+    };
+    let reconnect = Box::pin(reconnect_after_security_change(
+      &mut station,
+      &mut connection,
+      &mut rx,
+    ));
+    let (outcome, _socket) =
+      timeout(TEST_DEADLINE, async { tokio::join!(reconnect, peer) })
+        .await
+        .unwrap();
+    assert!(matches!(outcome, OfflineOutcome::Connect(_)));
+    let logs = drain_log_messages(&mut diagnostics);
+    assert_eq!(
+      logs
+        .iter()
+        .filter(|line| line.contains("requires TLS"))
+        .count(),
+      if cfg!(feature = "terminal") { 4 } else { 2 }
+    );
+    assert!(
+      !logs.iter().any(|line| line.contains(&"41".repeat(16))
+        || line.contains(&"42".repeat(16)))
+    );
+  }
+}
+
+#[tokio::test]
+async fn profile_one_password_changes_require_explicit_permission() {
+  use crate::simulator::CommandOutcome;
+  use crate::simulator::events::Publisher;
+  use crate::{SimulatorHandle, SimulatorSettings};
+
+  let mut station = simulator_for_tests();
+  let (publisher, observations, _) = Publisher::new(station.config.protocol);
+  station.initialize_observations(publisher);
+  let (commands, mut queue) = mpsc::unbounded_channel();
+  let (interrupt, _) = tokio::sync::watch::channel(None);
+  let handle = SimulatorHandle::new(commands, interrupt, observations);
+  let target = |scheme, profile| {
+    SimulatorSettings::builder()
+      .protocol(OcppVersion::V1_6)
+      .connection(format!("{scheme}://localhost/ocpp"), "CP-TEST")
+      .security_profile(profile)
+      .basic_auth_password("ab".repeat(16))
+      .build()
+      .unwrap()
+      .connection_config()
+      .unwrap()
+  };
+  station.apply_connection_config(target("wss", 2));
+  let key = ConfigurationKey::BasicAuthPassword;
+  let mut stale = handle.set_configuration(key, "41".repeat(16)).unwrap();
+  let mut ordinary = handle
+    .set_configuration(ConfigurationKey::HeartbeatInterval, "60")
+    .unwrap();
+  let mut permitted = handle
+    .set_basic_auth_password(
+      "42".repeat(16),
+      crate::PasswordPolicy::AllowPlaintext,
+    )
+    .unwrap();
+  // Only the caller's explicit permission survives the switch to profile 1.
+  station.apply_connection_config(target("ws", 1));
+  station.connected = true;
+  station.publish_state();
+  let (mut write, _read, _tx, _peer) =
+    super::ws_lifecycle::in_memory_ws_pair().await;
+  for _ in 0..2 {
+    let result = station
+      .handle_connected_command(queue.try_recv().unwrap(), &mut write)
+      .await
+      .unwrap();
+    assert!(matches!(result, CommandOutcome::Continue));
+  }
+  assert!(!stale.wait().await.unwrap_err().was_applied());
+  ordinary.wait().await.unwrap();
+  assert!(station.matches_basic_auth_password(Some(&"ab".repeat(16))));
+  let result = station
+    .handle_connected_command(queue.try_recv().unwrap(), &mut write)
+    .await
+    .unwrap();
+  assert!(matches!(result, CommandOutcome::Reconnect));
+  permitted.wait().await.unwrap();
+  assert!(station.matches_basic_auth_password(Some(&"42".repeat(16))));
+
+  #[cfg(feature = "terminal")]
+  {
+    station.handle_disconnect("Disconnected.");
+    let command = handle.terminal_configuration(
+      "AuthorizationKey".into(),
+      "43".repeat(16),
+      false,
+    );
+    handle.submit_for_diagnostics(command).unwrap();
+    station
+      .handle_offline_command(queue.try_recv().unwrap(), &mut queue)
+      .await
+      .unwrap();
+    assert!(station.matches_basic_auth_password(Some(&"43".repeat(16))));
+  }
+}
+
 #[tokio::test]
 async fn canceling_security_reconnect_does_not_start_fallback() {
   for command in [Command::Disconnect.into(), EngineMessage::Shutdown] {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
     let address = listener.local_addr().expect("address");
-    let client = TcpStream::connect(address).await.expect("initial client");
-    let (_old_server, _) = listener.accept().await.expect("initial server");
-    let stream = WebSocketStream::from_raw_socket(
-      MaybeTlsStream::Plain(client),
-      Role::Client,
-      None,
-    )
-    .await;
-    let (write, read) = stream.split();
-    let mut connection = Connection { write, read };
+    let (mut connection, _server) = initial_connection(&listener).await;
     let (mut simulator, mut events) =
       simulator_for_tests_with_protocol_and_ui(OcppVersion::V1_6);
     simulator.connected = true;
     simulator.config.ws_url = Some(format!("ws://{address}/ocpp/CP-TEST"));
     simulator.security.pending_reconnect = Some(SecurityReconnectPlan {
       fallback_security_profile: SecurityProfileFallback::Restore {
+        ws_url: simulator.config.ws_url.clone(),
         profile: Some(1),
-        origin: ConfigurationOrigin::Local,
+        entry: ConfigurationEntry {
+          value: "1".to_string(),
+          read_only: false,
+          origin: ConfigurationOrigin::Local,
+        },
       },
     });
     let (commands, mut cmd_rx) = mpsc::unbounded_channel();
@@ -332,6 +537,7 @@ async fn password_change_restarts_the_pending_handshake() {
   runtime.send(Command::SetConfiguration {
     key: "AuthorizationKey".into(),
     value: "0123456789abcdef0123456789abcdef".into(),
+    policy: crate::PasswordPolicy::AllowPlaintext,
   });
   let (mut second, _) = timeout(TEST_DEADLINE, listener.accept())
     .await

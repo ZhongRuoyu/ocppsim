@@ -131,6 +131,8 @@ pub struct Snapshot {
   pub pending: Option<PendingRequest>,
   /// Whether a security configuration change has scheduled a reconnect.
   pub pending_reconnect: bool,
+  /// Transport requirement for password writes submitted against this state.
+  pub(crate) requires_tls: bool,
   /// Status of the OCPP 1.6 main controller, or `None` for OCPP 2.x.
   pub controller_status: Option<ConnectorStatus>,
   /// Physical connectors keyed by their one-based ID.
@@ -153,6 +155,7 @@ impl Snapshot {
       queue_depth: 0,
       pending: None,
       pending_reconnect: false,
+      requires_tls: false,
       controller_status: None,
       connectors: BTreeMap::new(),
       configuration: BTreeMap::new(),
@@ -434,6 +437,17 @@ pub struct Observations {
 }
 
 impl Observations {
+  /// Reads the published transport requirement without copying the snapshot.
+  #[cfg(feature = "terminal")]
+  pub(crate) fn requires_tls(&self) -> bool {
+    self
+      .latest
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .snapshot
+      .requires_tls
+  }
+
   /// Returns this simulator's process-local identity.
   #[must_use]
   pub fn id(&self) -> InstanceId {

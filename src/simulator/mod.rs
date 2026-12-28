@@ -19,7 +19,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::Response;
 use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 use tokio_tungstenite::{
-  MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+  MaybeTlsStream, WebSocketStream, client_async_with_config,
 };
 
 use crate::metering::MeterReadings;
@@ -61,7 +61,7 @@ pub use runtime::{Simulator, SimulatorHandle};
 pub use settings::{
   SettingsError, SimulatorSettings, SimulatorSettingsBuilder,
 };
-pub use types::{BootRegistrationStatus, ConfigurationOrigin};
+pub use types::{BootRegistrationStatus, ConfigurationOrigin, PasswordPolicy};
 // Commands and diagnostics are the in-process interface to the engine.
 #[cfg(feature = "terminal")]
 pub(crate) use types::ConnectionTarget;
@@ -75,7 +75,7 @@ pub(in crate::simulator) use support::{
   REDACTED_SENSITIVE_VALUE, authorize_status, default_configuration_entries,
   map_stop_reason_v1_6, map_stop_reason_v2_x, now_timestamp,
   optional_u16_field, required_i64_field, required_string_field,
-  required_u16_field, required_u64_field, validate_negotiated_subprotocol,
+  required_u16_field, required_u64_field, validate_websocket_response,
 };
 pub(in crate::simulator) use types::{
   ConfigurationEntry, ConnectorState, ConnectorStatus, Engine, HeartbeatTask,
@@ -84,7 +84,8 @@ pub(in crate::simulator) use types::{
   normalize_identifier,
 };
 use types::{
-  EngineMessage, SimulatorConfig, SimulatorConnectionConfig, WorkState,
+  EngineMessage, SecurityReconnectPlan, SimulatorConfig,
+  SimulatorConnectionConfig, WorkState,
 };
 
 /// Negotiated WebSocket over either plain TCP or TLS.
@@ -518,7 +519,7 @@ async fn reconnect_after_security_change(
   connection: &mut Connection,
   cmd_rx: &mut UnboundedReceiver<EngineMessage>,
 ) -> OfflineOutcome {
-  let Some(plan) = simulator.security.pending_reconnect.take() else {
+  let Some(mut plan) = simulator.security.pending_reconnect.take() else {
     return OfflineOutcome::Continue;
   };
   simulator.emit_runtime_state();
@@ -529,29 +530,32 @@ async fn reconnect_after_security_change(
   }
   simulator.handle_disconnect("Reconnecting after security parameter change.");
 
-  match simulator.connect(cmd_rx).await {
+  match simulator.connect(cmd_rx, Some(&mut plan)).await {
     Ok(outcome) => outcome,
     Err(error) => {
       simulator.log(
         LogLevel::Error,
         format!("Reconnect after security parameter change failed: {error}"),
       );
-      if let SecurityProfileFallback::Restore { profile, origin } =
-        plan.fallback_security_profile
+      if let SecurityProfileFallback::Restore {
+        profile,
+        ws_url,
+        entry,
+      } = plan.fallback_security_profile
       {
         simulator.security.security_profile = profile;
         simulator.config.security_profile = profile;
-        simulator.update_configuration_value(
-          ConfigurationKey::SecurityProfile,
-          &profile.unwrap_or(0).to_string(),
-          origin,
-        );
-        simulator.publish_state();
+        simulator.config.ws_url = ws_url;
+        simulator
+          .configuration
+          .insert(ConfigurationKey::SecurityProfile, entry);
+        simulator.snapshot_changes.all = true;
+        simulator.emit_snapshot();
         simulator.log(
           LogLevel::Warn,
           "Falling back to the previous security profile.",
         );
-        match simulator.connect(cmd_rx).await {
+        match simulator.connect(cmd_rx, None).await {
           Ok(outcome) => outcome,
           Err(error) => {
             simulator.log(
@@ -623,6 +627,7 @@ impl Engine {
       next_tx_id: 1,
       last_boot_notification_payload: None,
       heartbeat: None,
+      last_connected_url: None,
       connected: false,
       boot_registration_status: BootRegistrationStatus::Accepted,
       boot_retry_after: None,
@@ -676,7 +681,7 @@ impl Engine {
           );
           return Ok(OfflineOutcome::Continue);
         }
-        let result = self.connect(cmd_rx).await;
+        let result = self.connect(cmd_rx, None).await;
         if let Some(operation) = operation {
           match &result {
             Ok(OfflineOutcome::Connect(_)) => operation.complete_local(),
@@ -961,8 +966,8 @@ impl Engine {
       Command::GetConfiguration { key } => {
         self.show_configuration(key.as_deref())?;
       }
-      Command::SetConfiguration { key, value } => {
-        self.set_local_configuration(&key, &value)?;
+      Command::SetConfiguration { key, value, policy } => {
+        self.set_configuration_with_policy(&key, &value, policy)?;
       }
       Command::Boot => {
         if !self.ensure_connected_for_command(is_connected, "BootNotification")
@@ -1141,10 +1146,11 @@ impl Engine {
           || tx.highest_attempted_seq_no > 0
       })
     });
-    (has_remote_transaction && !target.same_transaction_target(&self.config))
-      .then_some(
-        "An active transaction belongs to the current CSMS and station.",
-      )
+    // An upgrade changes the configured scheme before the handshake.
+    // Keep the transaction's previous endpoint reachable until it succeeds.
+    (has_remote_transaction
+      && !target.matches_target(&self.config, self.last_connected_url.as_ref()))
+    .then_some("An active transaction belongs to the current CSMS and station.")
   }
 
   /// Checks the state that would survive a switch before changing settings.
@@ -1190,7 +1196,7 @@ impl Engine {
     self.snapshot_changes.all = true;
     let protocol_changed = self.config.protocol != config.protocol;
     let keep_registration = self.same_boot_registration_scope(&config);
-    if !config.same_transaction_target(&self.config) {
+    if !config.matches_target(&self.config, None) {
       self.security.signing_requests.clear();
     }
     self.config.ocpp_configs = config.ocpp_configs;
@@ -1382,11 +1388,12 @@ impl Engine {
   async fn connect(
     &mut self,
     cmd_rx: &mut UnboundedReceiver<EngineMessage>,
+    plan: Option<&mut SecurityReconnectPlan>,
   ) -> Result<OfflineOutcome> {
     use crate::simulator::events::{ConnectionState, RuntimeFault};
 
     self.observe_connection(ConnectionState::Connecting);
-    let result = self.connect_inner(cmd_rx).await;
+    let result = self.connect_inner(cmd_rx, plan).await;
     if !matches!(&result, Ok(OfflineOutcome::Connect(_))) {
       if result.is_err() {
         self.observe_fault(RuntimeFault::ConnectionFailed);
@@ -1404,18 +1411,20 @@ impl Engine {
   async fn connect_inner(
     &mut self,
     cmd_rx: &mut UnboundedReceiver<EngineMessage>,
+    mut plan: Option<&mut SecurityReconnectPlan>,
   ) -> Result<OfflineOutcome> {
     // TLS file preparation, handshake retries, and commands share one deadline.
     let deadline = tokio::time::sleep(self.config.request_timeout);
     tokio::pin!(deadline);
-    let result = 'handshake: loop {
+    let (result, url) = 'handshake: loop {
       let profile = self.security.security_profile;
       let password = self.security.basic_auth_password.clone();
-      let attempt = self.connection_attempt()?;
+      let url = self.config.connection_url()?;
+      let attempt = self.connection_attempt(&url)?;
       tokio::pin!(attempt);
       loop {
         tokio::select! {
-          result = &mut attempt => break 'handshake result,
+          result = &mut attempt => break 'handshake (result, url),
           () = &mut deadline => {
             return Err(OperationError::new(
               ErrorKind::Timeout, format!(
@@ -1430,6 +1439,12 @@ impl Engine {
             }
             if profile != self.security.security_profile
               || !self.matches_basic_auth_password(password.as_deref()) {
+              // Only the original handshake may roll back. Reusing its
+              // fallback could send a new password over plaintext or
+              // undo a later profile change.
+              if let Some(plan) = &mut plan {
+                plan.fallback_security_profile = SecurityProfileFallback::None;
+              }
               self.publish_state();
               break;
             }
@@ -1442,17 +1457,17 @@ impl Engine {
         self.record_secure_connection_failure(error);
       }
     })?;
-    self
-      .finish_connection(stream, &response)
-      .map(OfflineOutcome::Connect)
+    let connection = self.finish_connection(stream, &response)?;
+    self.last_connected_url = Some(url);
+    Ok(OfflineOutcome::Connect(connection))
   }
 
   /// Builds an attempt using the current credentials and transport settings.
   fn connection_attempt(
     &self,
+    url: &url::Url,
   ) -> Result<impl Future<Output = Result<(WsStream, Response)>> + use<>> {
-    let url = self.config.connection_url()?;
-    self.validate_connection_security(&url)?;
+    self.validate_connection_security(url)?;
     let mut request = url.as_str().into_client_request()?;
     request.headers_mut().insert(
       SEC_WEBSOCKET_PROTOCOL,
@@ -1470,16 +1485,12 @@ impl Engine {
         self.config.protocol.subprotocol()
       ),
     );
-    let connector = self.websocket_connector(&url);
+    let transport = self.websocket_transport(request.uri());
     Ok(async move {
+      let stream = transport.await?;
       Ok(
-        connect_async_tls_with_config(
-          request,
-          Some(websocket_config()),
-          false,
-          Some(connector.await?),
-        )
-        .await?,
+        client_async_with_config(request, stream, Some(websocket_config()))
+          .await?,
       )
     })
   }
@@ -1536,13 +1547,8 @@ impl Engine {
     stream: WsStream,
     response: &Response,
   ) -> Result<Connection> {
-    let expected_subprotocol = self.config.protocol.subprotocol();
-    let negotiated = response
-      .headers()
-      .get(SEC_WEBSOCKET_PROTOCOL)
-      .and_then(|value| value.to_str().ok());
-    let negotiated =
-      validate_negotiated_subprotocol(expected_subprotocol, negotiated)?;
+    let subprotocol = self.config.protocol.subprotocol();
+    validate_websocket_response(subprotocol, response.headers())?;
 
     self.connected = true;
     self.activate_csms_root();
@@ -1552,7 +1558,7 @@ impl Engine {
     self.incoming_message_ids.clear();
     self.log(
       LogLevel::Info,
-      format!("Connected. Negotiated WebSocket subprotocol: {negotiated}"),
+      format!("Connected. Negotiated WebSocket subprotocol: {subprotocol}"),
     );
 
     if self.should_enqueue_boot_on_connect()? {

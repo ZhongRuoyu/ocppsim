@@ -77,6 +77,25 @@ Repeated `connect` commands report the existing attempt; `disconnect` and
 shutdown cancel it by dropping the handshake future.
 The same behavior applies to security reconnects and fallback attempts.
 Canceling a security reconnect does not start its fallback connection.
+Restarting the handshake with a changed profile or password also discards
+the original fallback, which could otherwise undo the later change or
+send a new password over an unencrypted connection.
+Local configuration writes carry a `PasswordPolicy` through the queue.
+The Rust API defaults to `RequireTls` for both password aliases.
+Profile changes and fallback update the terminal target and its TLS
+requirement together.
+At submission the terminal requires TLS if either the last displayed
+profile or the latest engine snapshot requires it.
+The engine checks the live profile at dispatch, before a changed password
+can update either alias, clear registration, or start a reconnect.
+An equivalent password still updates the configuration origin.
+
+An OCPP 1.6 security upgrade can change the configured URL before the
+WebSocket handshake succeeds.
+The engine remembers the last negotiated URL so active transactions can
+still return to that endpoint after a failed or canceled attempt.
+The station ID and protocol must match for either URL.
+The next successful handshake replaces the remembered URL.
 
 The WebSocket handshake requires the CSMS to negotiate the configured OCPP-J
 subprotocol token.

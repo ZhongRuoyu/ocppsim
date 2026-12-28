@@ -385,10 +385,14 @@ The simulator requests exactly one OCPP-J WebSocket subprotocol:
 `ocpp1.6`, `ocpp2.0.1`, or `ocpp2.1`.
 The connection fails if the CSMS does not negotiate the requested token.
 
+### Security Profiles
+
 Security profile settings validate the transport before connecting.
 Profile 1 requires `ws://` plus HTTP Basic authentication.
 Profile 2 requires `wss://` plus HTTP Basic authentication.
 Profile 3 requires `wss://` plus `--client-cert` and `--client-key`.
+If the server skips client authentication or offers no compatible signing
+scheme, profile 3 closes the connection before the WebSocket request.
 
 Basic Auth password validation follows the selected OCPP version.
 OCPP 1.6 `AuthorizationKey` values must contain an even number of ASCII
@@ -420,11 +424,61 @@ count as the profile 3 Charge Point certificate material.
 Security-profile passwords are not included in frame logs or configuration
 readback.
 
-When a connected CSMS changes `AuthorizationKey`, `BasicAuthPassword`, or an
-accepted higher OCPP 1.6 `SecurityProfile`, the simulator closes the current
-connection and reconnects using the new security settings.
-If a profile-upgrade reconnect fails, the simulator restores the previous
-profile and attempts one fallback reconnect.
+Changing the password or upgrading the OCPP 1.6 `SecurityProfile` while
+connected starts a reconnect with the new settings.
+An upgrade from `ws://` to profile 2 or 3 uses `wss://` with the same host,
+path, query and explicit port, including an explicit port 80.
+If the URL omits the port, the TLS connection uses port 443.
+If the automatic upgrade fails, the simulator restores the previous URL
+and profile and attempts one fallback reconnect.
+Applying a password or profile change during the upgrade restarts the
+handshake and cancels that fallback.
+If the new attempt fails, the simulator stays disconnected with the new
+settings.
+Reapplying the same password preserves the fallback.
+
+Canceling the upgrade with `disconnect` leaves the new settings configured.
+The same applies if you change the profile offline and a later `connect`
+fails.
+Use `connect` to retry TLS or load the original connection profile to
+return to the previous endpoint.
+An online transaction can return to its previous endpoint until the
+upgraded WebSocket handshake succeeds.
+
+### Password Changes
+
+When you submit `config set`, the terminal requires TLS for a password
+change if either the displayed profile or the current profile is 2 or 3.
+If the station returns to profile 1 before processing the change, the
+write fails and the original password stays in use.
+This also protects a write submitted before the terminal shows the fallback.
+Check the active profile before retrying.
+
+In Rust, request a password change with an explicit policy.
+
+```rust
+use ocppsim::PasswordPolicy;
+
+let mut change =
+  handle.set_basic_auth_password(password, PasswordPolicy::RequireTls)?;
+change.wait().await?;
+```
+
+`RequireTls` checks for security profile 2 or 3 when the engine processes
+the write, even when disconnected.
+It checks the configured profile, so a `wss://` URL alone is insufficient.
+Both `AuthorizationKey` and `BasicAuthPassword` in `set_configuration`
+use this policy.
+If the check fails, the receipt reports `ErrorKind::Unavailable` and the
+password stays unchanged.
+Reapplying an equivalent password only updates its origin, even under
+profile 1.
+To allow a change under profile 1 or without a configured profile, use
+`set_basic_auth_password` with `PasswordPolicy::AllowPlaintext`.
+This permission applies to one write and leaves the selected profile intact.
+Startup settings and CSMS password updates keep their existing rules.
+
+### Heartbeats and Profile Defaults
 
 An accepted `BootNotification` response starts or restarts periodic
 heartbeats using the CSMS-provided `interval` value.

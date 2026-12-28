@@ -11,7 +11,7 @@ use ocppsim::{
   ConnectionState, Delivery, Direction, ErrorKind, Event, EventKind, Events,
   Measurand, MessageKind, MeterReading, MeterUpdate, ObservationError,
   OcppVersion, Operation, OperationError, OperationId, OperationOutcome,
-  OperationStage, RejectionStatus, Simulator, SimulatorHandle,
+  OperationStage, PasswordPolicy, RejectionStatus, Simulator, SimulatorHandle,
   SimulatorSettings, SimulatorSettingsBuilder, StartTransactionOperation,
   TransactionStart,
 };
@@ -1173,6 +1173,631 @@ async fn cached_registration_replays_unacknowledged_security_events() {
   }
 }
 
+/// Builds the initial Basic authentication settings for upgrade tests.
+#[cfg(feature = "tls-aws-lc-rs")]
+fn profile_one() -> SimulatorSettingsBuilder {
+  SimulatorSettings::builder()
+    .protocol(OcppVersion::V1_6)
+    .security_profile(1)
+    .basic_auth_password("0123456789abcdef0123456789abcdef")
+}
+
+/// Registers a profile 1 station with the prerequisites for a TLS upgrade.
+#[cfg(feature = "tls-aws-lc-rs")]
+async fn upgradeable_station() -> (Csms, SimulatorSettingsBuilder) {
+  let settings = profile_one();
+  let mut peer = Csms::connect_with(settings.clone(), 10).await;
+  peer
+    .send(json!([2, "root", "InstallCertificate", {
+      "certificateType": "CentralSystemRootCertificate",
+      "certificate": "-----BEGIN CERTIFICATE-----ROOT-----END CERTIFICATE-----"
+    }]))
+    .await;
+  assert_eq!(peer.response("root").await["status"], "Accepted");
+  let address = peer.listener.local_addr().unwrap();
+  (
+    peer,
+    settings.connection(format!("ws://{address}/ocpp"), "CP-TEST"),
+  )
+}
+
+/// Requests the transport change from the active CSMS.
+#[cfg(feature = "tls-aws-lc-rs")]
+async fn request_tls_upgrade(peer: &mut Csms, profile: &str) {
+  peer
+    .send(json!([2, "upgrade", "ChangeConfiguration", {
+      "key": "SecurityProfile", "value": profile
+    }]))
+    .await;
+  assert_eq!(peer.response("upgrade").await["status"], "Accepted");
+}
+
+/// Holds the TLS handshake open until the test drops the socket.
+#[cfg(feature = "tls-aws-lc-rs")]
+async fn accept_tls_attempt(peer: &Csms) -> TcpStream {
+  // Require a TLS handshake on the same explicit port before failing it.
+  let (mut tls, _) = timeout(DEADLINE, peer.listener.accept())
+    .await
+    .unwrap()
+    .unwrap();
+  let mut header = [0; 3];
+  timeout(DEADLINE, tls.read_exact(&mut header))
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(&header[..2], &[0x16, 0x03]);
+  tls
+}
+
+#[cfg(feature = "tls-aws-lc-rs")]
+#[tokio::test]
+async fn failed_profile_upgrade_attempts_tls_then_restores_the_ws_target() {
+  let (mut peer, _) = upgradeable_station().await;
+  let original = peer.handle.observations().snapshot();
+  request_tls_upgrade(&mut peer, "2").await;
+  let tls = accept_tls_attempt(&peer).await;
+  let upgrade = peer.handle.observations().snapshot();
+  let key = ConfigurationKey::SecurityProfile;
+  assert_eq!(upgrade.configuration[&key].value.as_deref(), Some("2"));
+  assert_eq!(
+    upgrade.connection_url,
+    original
+      .connection_url
+      .as_ref()
+      .map(|url| url.replacen("ws:", "wss:", 1))
+  );
+  // An equivalent key through the alias must preserve the original fallback.
+  let mut write = peer
+    .handle
+    .set_configuration(
+      ConfigurationKey::BasicAuthPassword,
+      "0123456789ABCDEF0123456789ABCDEF",
+    )
+    .unwrap();
+  wait_operation(&mut write).await.unwrap();
+  drop(tls);
+
+  peer.socket = Csms::accept(&peer.listener, OcppVersion::V1_6).await;
+  let boot = peer.frame().await;
+  assert_eq!(boot[2], "BootNotification");
+  let restored = peer.handle.observations().snapshot();
+  assert_eq!(restored.connection_url, original.connection_url);
+  assert_eq!(restored.configuration[&key], original.configuration[&key]);
+  assert!(!restored.pending_reconnect);
+  peer.simulator.shutdown().await.unwrap();
+}
+
+#[cfg(feature = "tls-aws-lc-rs")]
+#[tokio::test]
+async fn failed_offline_upgrade_keeps_the_transaction_target() {
+  let (mut peer, settings) = upgradeable_station().await;
+  let _ = peer.start_local_transaction(OcppVersion::V1_6).await;
+  peer.handle.disconnect().unwrap().wait().await.unwrap();
+  peer
+    .handle
+    .set_configuration(ConfigurationKey::SecurityProfile, "2")
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+  let mut connect = peer.handle.connect().unwrap();
+  drop(accept_tls_attempt(&peer).await);
+  wait_operation(&mut connect).await.unwrap_err();
+  recover_transaction(peer, settings, "2", ConfigurationOrigin::Local).await;
+}
+
+#[cfg(feature = "tls-aws-lc-rs")]
+#[tokio::test]
+async fn canceled_profile_upgrade_keeps_the_transaction_target() {
+  let (mut peer, settings) = upgradeable_station().await;
+  let _ = peer.start_local_transaction(OcppVersion::V1_6).await;
+  request_tls_upgrade(&mut peer, "2").await;
+  let tls = accept_tls_attempt(&peer).await;
+  peer.handle.disconnect().unwrap().wait().await.unwrap();
+  drop(tls);
+  recover_transaction(peer, settings, "2", ConfigurationOrigin::Csms).await;
+}
+
+/// Rejects unrelated targets and completes the original stop after recovery.
+#[cfg(feature = "tls-aws-lc-rs")]
+async fn recover_transaction(
+  mut peer: Csms,
+  settings: SimulatorSettingsBuilder,
+  expected_profile: &str,
+  origin: ConfigurationOrigin,
+) {
+  let before = peer.handle.observations().snapshot();
+  assert_eq!(before.connection, ConnectionState::Disconnected);
+  assert!(!before.pending_reconnect);
+  let profile = &before.configuration[&ConfigurationKey::SecurityProfile];
+  assert_eq!(profile.origin, origin);
+  assert_eq!(profile.value.as_deref(), Some(expected_profile));
+  let address = peer.listener.local_addr().unwrap();
+  let url = format!("ws://{address}/ocpp/CP-TEST");
+  let same_url = SimulatorSettings::builder().append_cp_id(false);
+  for other in [
+    settings
+      .clone()
+      .connection(format!("ws://{address}/other"), "CP-TEST"),
+    same_url.clone().connection(&url, "OTHER"),
+    same_url
+      .protocol(OcppVersion::V2_0_1)
+      .connection(&url, "CP-TEST"),
+  ] {
+    let mut attempt = peer.handle.connect_with(other.build().unwrap()).unwrap();
+    let error = wait_operation(&mut attempt).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unavailable);
+    assert!(!error.was_applied());
+    assert_eq!(peer.handle.observations().snapshot(), before);
+  }
+
+  let mut retry = peer.handle.connect_with(settings.build().unwrap()).unwrap();
+  peer.socket = tokio::select! {
+    res = wait_operation(&mut retry) => panic!("recovery failed: {res:?}"),
+    socket = Csms::accept(&peer.listener, OcppVersion::V1_6) => socket,
+  };
+  wait_operation(&mut retry).await.unwrap();
+  peer.register(OcppVersion::V1_6).await;
+  if origin == ConfigurationOrigin::Csms {
+    let event = peer.call("SecurityEventNotification").await;
+    assert_eq!(event[3]["type"], "ReconfigurationOfSecurityParameters");
+    peer.reply(&event, json!({})).await;
+  }
+  let stop = peer.handle.stop_transaction_online(1, None).unwrap();
+  let (_, request) = peer.exchange(stop, "StopTransaction", json!({})).await;
+  assert_eq!(request[3]["transactionId"], 42);
+  peer.finish().await;
+}
+
+/// Exercises the point where a negotiated TLS endpoint takes ownership.
+#[cfg(feature = "tls-aws-lc-rs")]
+mod tls_upgrade {
+  use http::header::{SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_EXTENSIONS, UPGRADE};
+  use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+  use rustls::server::WebPkiClientVerifier;
+  use rustls::{RootCertStore, ServerConfig};
+  use tokio_rustls::{TlsAcceptor, server::TlsStream};
+
+  use super::*;
+
+  // Each fixture holds a self-signed loopback certificate and its test key.
+  const CSMS: &str = "tests/loopback-csms.pem";
+  const STATION: &str = "tests/loopback-station.pem";
+
+  /// A response field appended to the server's normal handshake.
+  type ResponseHeader = (http::HeaderName, &'static str);
+  const OCPP_16: ResponseHeader = (SEC_WEBSOCKET_PROTOCOL, "ocpp1.6");
+  const OCPP_201: ResponseHeader = (SEC_WEBSOCKET_PROTOCOL, "ocpp2.0.1");
+
+  const SECOND_ACCEPT: ResponseHeader = (SEC_WEBSOCKET_ACCEPT, "second-accept");
+  const UNREQUESTED_EXTENSION: ResponseHeader =
+    (SEC_WEBSOCKET_EXTENSIONS, "permessage-deflate");
+  const OTHER_UPGRADE: ResponseHeader = (UPGRADE, "h2c");
+
+  /// Malformed responses to the station's OCPP 1.6 WebSocket request.
+  const INVALID_HANDSHAKES: &[&[ResponseHeader]] = &[
+    &[OCPP_201],
+    &[OCPP_16, OCPP_201],
+    &[OCPP_16, OCPP_16],
+    &[OCPP_16, SECOND_ACCEPT],
+    &[OCPP_16, UNREQUESTED_EXTENSION],
+    &[OCPP_16, OTHER_UPGRADE],
+  ];
+
+  /// Client certificate policy advertised by the loopback server.
+  #[derive(Clone, Copy)]
+  enum ClientAuth {
+    None,
+    Required,
+    OptionalRsa,
+  }
+
+  fn acceptor(auth: ClientAuth) -> TlsAcceptor {
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let verifier = if matches!(auth, ClientAuth::None) {
+      WebPkiClientVerifier::no_client_auth()
+    } else {
+      let mut roots = RootCertStore::empty();
+      roots
+        .add(CertificateDer::from_pem_file(STATION).unwrap())
+        .unwrap();
+      let mut verification = provider.clone();
+      if matches!(auth, ClientAuth::OptionalRsa) {
+        // The station has an EC key. Ask for a certificate but offer
+        // only an incompatible signing scheme and allow an empty chain.
+        let schemes = &mut verification.signature_verification_algorithms;
+        let rsa = schemes
+          .mapping
+          .iter()
+          .find(|(scheme, _)| {
+            *scheme == rustls::SignatureScheme::RSA_PSS_SHA256
+          })
+          .unwrap();
+        schemes.mapping = std::slice::from_ref(rsa);
+      }
+      let mut verifier = WebPkiClientVerifier::builder_with_provider(
+        roots.into(),
+        verification.into(),
+      );
+      if matches!(auth, ClientAuth::OptionalRsa) {
+        verifier = verifier.allow_unauthenticated();
+      }
+      verifier.build().unwrap()
+    };
+    let server = ServerConfig::builder_with_provider(provider.into())
+      .with_safe_default_protocol_versions()
+      .unwrap()
+      .with_client_cert_verifier(verifier)
+      .with_single_cert(
+        vec![CertificateDer::from_pem_file(CSMS).unwrap()],
+        PrivateKeyDer::from_pem_file(CSMS).unwrap(),
+      )
+      .unwrap();
+    TlsAcceptor::from(std::sync::Arc::new(server))
+  }
+
+  /// Checks the upgrade and returns the socket and its authorization header.
+  async fn accept_upgrade(
+    peer: &Csms,
+    profile: &str,
+    headers: &[ResponseHeader],
+  ) -> (WebSocketStream<TlsStream<TcpStream>>, Option<HeaderValue>) {
+    let mut authorization = None;
+    // Tungstenite requires an unboxed HTTP error response in the callback.
+    #[allow(clippy::result_large_err)]
+    let callback = |request: &Request, mut response: Response| {
+      assert_eq!(request.uri().path(), "/ocpp/CP-TEST");
+      assert_eq!(request.headers()[SEC_WEBSOCKET_PROTOCOL], "ocpp1.6");
+      assert!(!request.headers().contains_key(SEC_WEBSOCKET_EXTENSIONS));
+      let auth = request.headers().get(http::header::AUTHORIZATION);
+      if profile == "2" {
+        assert!(auth.unwrap().as_bytes().starts_with(b"Basic "));
+      } else {
+        assert!(auth.is_none());
+      }
+      authorization = auth.cloned();
+      // Upgrade tokens are case-insensitive.
+      response
+        .headers_mut()
+        .insert(UPGRADE, HeaderValue::from_static("WebSocket"));
+      for (name, value) in headers {
+        response
+          .headers_mut()
+          .append(name.clone(), HeaderValue::from_static(value));
+      }
+      Ok(response)
+    };
+    let socket = timeout(DEADLINE, async {
+      let (stream, _) = peer.listener.accept().await.unwrap();
+      let auth = if profile == "3" {
+        ClientAuth::Required
+      } else {
+        ClientAuth::None
+      };
+      let tls = acceptor(auth).accept(stream).await.unwrap();
+      accept_hdr_async(tls, callback).await.unwrap()
+    })
+    .await
+    .expect("station opens the upgraded WebSocket");
+    (socket, authorization)
+  }
+
+  /// Fails the replacement handshake after a local change supersedes an
+  /// automatic upgrade, then retries with the retained TLS settings.
+  async fn retry_superseded_upgrade(
+    key: ConfigurationKey,
+    value: &str,
+    profile: &str,
+  ) -> Option<HeaderValue> {
+    let settings = profile_one()
+      .ca_certificate(CSMS)
+      .client_certificate(STATION, STATION);
+    let mut peer = Csms::connect_with(settings, 10).await;
+    request_tls_upgrade(&mut peer, "2").await;
+    let first = accept_tls_attempt(&peer).await;
+    let mut change = peer.handle.set_configuration(key, value).unwrap();
+    wait_operation(&mut change).await.unwrap();
+    let second = accept_tls_attempt(&peer).await;
+    let updated = peer.handle.observations().snapshot();
+    let security = ConfigurationKey::SecurityProfile;
+    assert_eq!(
+      updated.configuration[&security].value.as_deref(),
+      Some(profile)
+    );
+    assert_eq!(
+      updated.configuration[&key].origin,
+      ConfigurationOrigin::Local
+    );
+    drop(first);
+    drop(second);
+
+    peer
+      .event(|event| {
+        matches!(
+          event.kind,
+          EventKind::RuntimeError(ocppsim::RuntimeFault::ConnectionFailed)
+        )
+      })
+      .await;
+    peer
+      .event(|event| {
+        matches!(
+          event.kind,
+          EventKind::ConnectionChanged(ConnectionState::Disconnected)
+        )
+      })
+      .await;
+    let failed = peer.handle.observations().snapshot();
+    assert_eq!(failed.configuration, updated.configuration);
+    assert_eq!(failed.connection_url, updated.connection_url);
+    assert_eq!(failed.connection, ConnectionState::Disconnected);
+    assert!(!failed.pending_reconnect);
+
+    // The next socket must be the explicit TLS retry. A plaintext fallback
+    // would reach this listener first, potentially carrying the new password.
+    let mut retry = peer.handle.connect().unwrap();
+    let (_socket, auth) = accept_upgrade(&peer, profile, &[OCPP_16]).await;
+    wait_operation(&mut retry).await.unwrap();
+    peer.finish().await;
+    auth
+  }
+
+  #[tokio::test]
+  async fn password_change_during_upgrade_prevents_plaintext_fallback() {
+    use base64::prelude::{BASE64_STANDARD, Engine as _};
+
+    let auth = retry_superseded_upgrade(
+      ConfigurationKey::AuthorizationKey,
+      &"41".repeat(16),
+      "2",
+    )
+    .await;
+    let expected = BASE64_STANDARD.encode(b"CP-TEST:AAAAAAAAAAAAAAAA");
+    assert_eq!(auth.unwrap(), format!("Basic {expected}"));
+  }
+
+  #[tokio::test]
+  async fn profile_change_during_upgrade_prevents_stale_rollback() {
+    let auth =
+      retry_superseded_upgrade(ConfigurationKey::SecurityProfile, "3", "3")
+        .await;
+    assert!(auth.is_none());
+  }
+
+  /// Changes the profile before dialing or while the original GET is pending.
+  async fn begin_upgrade(
+    profile: &str,
+    during_handshake: bool,
+  ) -> (Csms, SimulatorSettingsBuilder, Operation) {
+    let mut settings = profile_one().ca_certificate(CSMS);
+    if profile == "3" {
+      settings = settings.client_certificate(STATION, STATION);
+    }
+    let mut peer = Csms::connect_with(settings.clone(), 10).await;
+    let address = peer.listener.local_addr().unwrap();
+    let original =
+      settings.connection(format!("ws://{address}/ocpp"), "CP-TEST");
+    let _ = peer.start_local_transaction(OcppVersion::V1_6).await;
+    let handle = &peer.handle;
+    handle.disconnect().unwrap().wait().await.unwrap();
+    let change_profile = || {
+      handle
+        .set_configuration(ConfigurationKey::SecurityProfile, profile)
+        .unwrap()
+    };
+    let connect = if during_handshake {
+      let connect = handle.connect().unwrap();
+      let (mut old, _) = timeout(DEADLINE, peer.listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+      let mut prefix = [0; 4];
+      timeout(DEADLINE, old.read_exact(&mut prefix))
+        .await
+        .unwrap()
+        .unwrap();
+      assert_eq!(&prefix, b"GET ");
+      wait_operation(&mut change_profile()).await.unwrap();
+      connect
+    } else {
+      wait_operation(&mut change_profile()).await.unwrap();
+      handle.connect().unwrap()
+    };
+    (peer, original, connect)
+  }
+
+  /// Checks that the station closes before sending even the HTTP GET.
+  async fn expect_unauthenticated_close(peer: &Csms, auth: ClientAuth) {
+    timeout(DEADLINE, async {
+      let (stream, _) = peer.listener.accept().await.unwrap();
+      let mut tls = acceptor(auth).accept(stream).await.unwrap();
+      assert!(tls.get_ref().1.peer_certificates().is_none());
+      assert!(tls.read_u8().await.is_err());
+    })
+    .await
+    .unwrap();
+  }
+
+  #[tokio::test]
+  async fn profile_three_requires_client_authentication_before_upgrade() {
+    for auth in [ClientAuth::None, ClientAuth::OptionalRsa] {
+      let (peer, settings, mut connect) = begin_upgrade("3", false).await;
+      expect_unauthenticated_close(&peer, auth).await;
+      let error = wait_operation(&mut connect).await.unwrap_err();
+      assert_eq!(error.kind(), ErrorKind::Protocol);
+      assert!(error.message().contains("client certificate"));
+      recover_transaction(peer, settings, "3", ConfigurationOrigin::Local)
+        .await;
+    }
+  }
+
+  #[tokio::test]
+  async fn profile_three_falls_back_when_the_server_skips_client_auth() {
+    let settings = profile_one()
+      .ca_certificate(CSMS)
+      .client_certificate(STATION, STATION);
+    let mut peer = Csms::connect_with(settings, 10).await;
+    let _ = peer.start_local_transaction(OcppVersion::V1_6).await;
+    let original = peer.handle.observations().snapshot();
+    request_tls_upgrade(&mut peer, "3").await;
+    expect_unauthenticated_close(&peer, ClientAuth::None).await;
+
+    peer.socket = Csms::accept(&peer.listener, OcppVersion::V1_6).await;
+    peer.register(OcppVersion::V1_6).await;
+    let restored = peer.handle.observations().snapshot();
+    let key = ConfigurationKey::SecurityProfile;
+    assert_eq!(restored.connection_url, original.connection_url);
+    assert_eq!(restored.configuration[&key], original.configuration[&key]);
+    let event = peer.call("SecurityEventNotification").await;
+    peer.reply(&event, json!({})).await;
+    let stop = peer.handle.stop_transaction_online(1, None).unwrap();
+    let (_, request) = peer.exchange(stop, "StopTransaction", json!({})).await;
+    assert_eq!(request[3]["transactionId"], 42);
+    peer.finish().await;
+  }
+
+  #[tokio::test]
+  async fn failed_negotiation_restores_the_exact_security_profile() {
+    let key = ConfigurationKey::SecurityProfile;
+    for profile in ["2", "3"] {
+      for headers in INVALID_HANDSHAKES {
+        let settings = SimulatorSettings::builder()
+          .protocol(OcppVersion::V1_6)
+          .configuration(key, "01")
+          .basic_auth_password("ab".repeat(16))
+          .ca_certificate(CSMS)
+          .client_certificate(STATION, STATION);
+        let mut peer = Csms::connect_with(settings, 10).await;
+        let before = peer.handle.observations().snapshot();
+        assert_eq!(before.configuration[&key].value.as_deref(), Some("01"));
+        request_tls_upgrade(&mut peer, profile).await;
+        let (_socket, _) = accept_upgrade(&peer, profile, headers).await;
+
+        peer.socket = Csms::accept(&peer.listener, OcppVersion::V1_6).await;
+        peer.register(OcppVersion::V1_6).await;
+        let restored = peer.handle.observations().snapshot();
+        assert_eq!(restored.connection_url, before.connection_url);
+        assert_eq!(restored.configuration[&key], before.configuration[&key]);
+        let event = peer.call("SecurityEventNotification").await;
+        peer.reply(&event, json!({})).await;
+        peer
+          .send(json!([2, "read", "GetConfiguration", {
+            "key": ["SecurityProfile"]
+          }]))
+          .await;
+        let response = peer.response("read").await;
+        assert_eq!(response["configurationKey"][0]["value"], "01");
+        peer.finish().await;
+      }
+    }
+  }
+
+  #[tokio::test]
+  async fn invalid_negotiation_keeps_the_original_transaction_target() {
+    for profile in ["2", "3"] {
+      for during_handshake in [false, true] {
+        for headers in INVALID_HANDSHAKES {
+          let (peer, settings, mut connect) =
+            begin_upgrade(profile, during_handshake).await;
+          let (mut socket, _) = accept_upgrade(&peer, profile, headers).await;
+          let result = wait_operation(&mut connect).await;
+          assert_eq!(
+            result.as_ref().err().map(OperationError::kind),
+            Some(ErrorKind::Protocol),
+            "{headers:?}: {result:?}"
+          );
+          // Reject the handshake before sending any OCPP traffic.
+          assert!(matches!(
+            timeout(DEADLINE, socket.next()).await.unwrap(),
+            None | Some(Err(_) | Ok(Message::Close(_)))
+          ));
+          recover_transaction(
+            peer,
+            settings,
+            profile,
+            ConfigurationOrigin::Local,
+          )
+          .await;
+        }
+      }
+    }
+  }
+
+  #[tokio::test]
+  async fn successful_upgrade_retires_the_ws_target_before_boot_acceptance() {
+    for profile in ["2", "3"] {
+      for during_handshake in [false, true] {
+        let (peer, settings, mut connect) =
+          begin_upgrade(profile, during_handshake).await;
+        let (mut socket, _) = accept_upgrade(&peer, profile, &[OCPP_16]).await;
+        wait_operation(&mut connect).await.unwrap();
+        // Leave BootNotification unanswered. Negotiation alone commits the URL.
+        let boot = timeout(DEADLINE, socket.next())
+          .await
+          .unwrap()
+          .unwrap()
+          .unwrap();
+        let frame: Value =
+          serde_json::from_str(boot.to_text().unwrap()).unwrap();
+        assert_eq!(frame[2], "BootNotification");
+        peer.handle.disconnect().unwrap().wait().await.unwrap();
+        let before = peer.handle.observations().snapshot();
+        let key = ConfigurationKey::SecurityProfile;
+        assert_eq!(before.configuration[&key].value.as_deref(), Some(profile));
+        assert_eq!(
+          before.connectors[&1].transaction.as_ref().unwrap().csms_id,
+          Some(42)
+        );
+        let mut back =
+          peer.handle.connect_with(settings.build().unwrap()).unwrap();
+        let error = tokio::select! {
+          result = wait_operation(&mut back) => result.unwrap_err(),
+          _ = peer.listener.accept() => panic!("retried the retired ws:// URL"),
+        };
+        assert_eq!(error.kind(), ErrorKind::Unavailable);
+        assert!(!error.was_applied());
+        assert_eq!(peer.handle.observations().snapshot(), before);
+        peer.finish().await;
+      }
+    }
+  }
+}
+
+#[cfg(feature = "tls-aws-lc-rs")]
+#[tokio::test]
+async fn password_aliases_require_tls_even_after_fallback_finishes() {
+  let (mut peer, _) = upgradeable_station().await;
+  request_tls_upgrade(&mut peer, "2").await;
+  drop(accept_tls_attempt(&peer).await);
+  peer.socket = Csms::accept(&peer.listener, OcppVersion::V1_6).await;
+  let boot = peer.frame().await;
+  assert_eq!(boot[2], "BootNotification");
+  let before = peer.handle.observations().snapshot();
+  assert_eq!(
+    before.configuration[&ConfigurationKey::SecurityProfile]
+      .value
+      .as_deref(),
+    Some("1")
+  );
+  for key in [
+    ConfigurationKey::AuthorizationKey,
+    ConfigurationKey::BasicAuthPassword,
+  ] {
+    let mut change =
+      peer.handle.set_configuration(key, "41".repeat(16)).unwrap();
+    let error = wait_operation(&mut change).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unavailable);
+    assert_eq!(error.delivery(), Delivery::NotSent);
+    assert!(!error.was_applied());
+    assert_eq!(peer.handle.observations().snapshot(), before);
+  }
+  peer.reply(&boot, boot_response()).await;
+  peer
+    .expect_registration(BootRegistrationStatus::Accepted)
+    .await;
+  peer.finish().await;
+}
+
 #[tokio::test]
 async fn reapplying_the_password_keeps_an_in_flight_stop_on_its_connection() {
   let password = "0123456789abcdef0123456789abcdef";
@@ -1322,6 +1947,20 @@ async fn equivalent_v1_6_keys_preserve_the_original_boot_retry_deadline() {
   }
 }
 
+/// Changes a lab station's transport, explicitly allowing profile 1 passwords.
+fn change_lab_transport(
+  handle: &SimulatorHandle,
+  key: ConfigurationKey,
+  value: &str,
+) -> Operation {
+  if key.is_sensitive() {
+    handle.set_basic_auth_password(value, PasswordPolicy::AllowPlaintext)
+  } else {
+    handle.set_configuration(key, value)
+  }
+  .unwrap()
+}
+
 #[tokio::test]
 async fn transport_changes_require_registration_on_reconnect() {
   let settings = SimulatorSettings::builder()
@@ -1346,7 +1985,7 @@ async fn transport_changes_require_registration_on_reconnect() {
         peer.socket = Csms::accept(&peer.listener, OcppVersion::V1_6).await;
       } else {
         peer.handle.disconnect().unwrap().wait().await.unwrap();
-        let mut change = peer.handle.set_configuration(key, value).unwrap();
+        let mut change = change_lab_transport(&peer.handle, key, value);
         wait_operation(&mut change).await.unwrap();
         assert_eq!(peer.handle.observations().snapshot().registration, None);
         let mut connect = peer.handle.connect().unwrap();
@@ -1398,13 +2037,8 @@ async fn a_transport_write_restarts_the_pending_handshake() {
       .await
       .unwrap()
       .unwrap();
-    peer
-      .handle
-      .set_configuration(key, value)
-      .unwrap()
-      .wait()
-      .await
-      .unwrap();
+    let mut change = change_lab_transport(&peer.handle, key, value);
+    wait_operation(&mut change).await.unwrap();
     peer
       .event(|event| matches!(event.kind, EventKind::RegistrationChanged(None)))
       .await;
@@ -3382,7 +4016,7 @@ async fn disconnect_cancels_security_reconnect_after_local_settings_complete() {
   let password = "0123456789abcdef0123456789abcdef";
   let mut settings = peer
     .handle
-    .set_configuration(ConfigurationKey::AuthorizationKey, password)
+    .set_basic_auth_password(password, PasswordPolicy::AllowPlaintext)
     .unwrap();
   assert_eq!(
     wait_operation(&mut settings).await.unwrap(),

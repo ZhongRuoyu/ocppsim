@@ -4,6 +4,11 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, anyhow, bail};
 use chrono::{SecondsFormat, Utc};
+use http::HeaderMap;
+use http::header::{
+  SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_EXTENSIONS, SEC_WEBSOCKET_PROTOCOL,
+  UPGRADE,
+};
 use serde_json::Value;
 
 use crate::ocpp::{ConfigurationKey, OcppVersion, ResponseStatus, StopReason};
@@ -321,21 +326,36 @@ pub(in crate::simulator) fn map_stop_reason_v2_x(
     .unwrap_or(StopReason::Local)
 }
 
-/// Validates that the CSMS accepted the requested WebSocket subprotocol.
-pub(in crate::simulator) fn validate_negotiated_subprotocol<'a>(
+/// Checks the server's complete selection after Tungstenite's handshake.
+pub(in crate::simulator) fn validate_websocket_response(
   expected: &str,
-  negotiated: Option<&'a str>,
-) -> Result<&'a str, OperationError> {
-  negotiated
-    .filter(|actual| *actual == expected)
-    .ok_or_else(|| {
-      OperationError::new(
-        ErrorKind::Protocol,
-        format!(
-          "CSMS did not negotiate required WebSocket subprotocol `{expected}`."
-        ),
-      )
-    })
+  headers: &HeaderMap,
+) -> Result<(), OperationError> {
+  // Tungstenite verifies the first Upgrade and Sec-WebSocket-Accept
+  // values. We offered only WebSocket, with no extensions (RFC 6455 4.1).
+  if headers.get_all(UPGRADE).iter().count() != 1
+    || headers.get_all(SEC_WEBSOCKET_ACCEPT).iter().count() != 1
+    || headers.contains_key(SEC_WEBSOCKET_EXTENSIONS)
+  {
+    return Err(OperationError::new(
+      ErrorKind::Protocol,
+      "CSMS returned an invalid WebSocket upgrade response.",
+    ));
+  }
+
+  if headers
+    .get_all(SEC_WEBSOCKET_PROTOCOL)
+    .iter()
+    .eq([expected])
+  {
+    return Ok(());
+  }
+  Err(OperationError::new(
+    ErrorKind::Protocol,
+    format!(
+      "CSMS did not negotiate required WebSocket subprotocol `{expected}`."
+    ),
+  ))
 }
 
 /// Reads a required non-empty string field from an inbound request payload.

@@ -177,17 +177,20 @@ pub(super) struct SimulatorConnectionConfig {
 }
 
 impl SimulatorConnectionConfig {
-  /// Checks the wire identity under which a transaction can continue.
-  pub(super) fn same_transaction_target(
+  /// Matches the configured endpoint or a previous URL for the same station.
+  pub(super) fn matches_target(
     &self,
     current: &SimulatorConfig,
+    previous: Option<&url::Url>,
   ) -> bool {
     current.protocol == self.protocol
       && current.cp_id.as_deref() == Some(self.cp_id.as_str())
-      && current.connection_url().is_ok_and(|current_url| {
-        connection_url(&self.ws_url, &self.cp_id, self.append_cp_id)
-          .is_ok_and(|url| url == current_url)
-      })
+      && connection_url(&self.ws_url, &self.cp_id, self.append_cp_id).is_ok_and(
+        |url| {
+          previous == Some(&url)
+            || current.connection_url().is_ok_and(|active| url == active)
+        },
+      )
   }
 
   /// Extracts a connection profile when both target fields are set.
@@ -328,6 +331,8 @@ pub(crate) enum Command {
     key: String,
     /// Text to validate for the selected key.
     value: String,
+    /// Transport requirement for changes to either password alias.
+    policy: PasswordPolicy,
   },
   /// Submit a boot registration request.
   Boot,
@@ -879,6 +884,22 @@ pub enum BootRegistrationStatus {
   Failed,
 }
 
+/// Controls where a local Basic Auth password change may take effect.
+///
+/// The engine checks the configured security profile when it processes
+/// the write, including while disconnected. The policy applies to this
+/// change only. It does not select a profile or change the connection URL.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PasswordPolicy {
+  /// Requires profile 2 or 3, both of which require TLS.
+  #[default]
+  RequireTls,
+  /// Permits a change under any profile, including profile 1, which
+  /// sends Basic Auth credentials over an unencrypted WebSocket.
+  AllowPlaintext,
+}
+
 /// Live credentials, certificate inventory, and security notification backlog.
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct SecurityState {
@@ -920,6 +941,11 @@ pub(in crate::simulator) struct SecurityState {
 }
 
 impl SecurityState {
+  /// Reports whether the configured profile requires a TLS transport.
+  pub(super) fn requires_tls(&self) -> bool {
+    matches!(self.security_profile, Some(2 | 3))
+  }
+
   /// Advertises the same root capacity that the simulator enforces.
   pub(in crate::simulator) const DEFAULT_ROOT_CAPACITY: usize = 10;
 
@@ -955,14 +981,14 @@ impl SecurityState {
 }
 
 /// Deferred reconnect after applying new security settings.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(in crate::simulator) struct SecurityReconnectPlan {
   /// Recovery policy if the new connection fails.
   pub(in crate::simulator) fallback_security_profile: SecurityProfileFallback,
 }
 
 /// How to handle a failed connection after a security change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::simulator) enum SecurityProfileFallback {
   /// Keep the newly configured profile.
   None,
@@ -970,8 +996,10 @@ pub(in crate::simulator) enum SecurityProfileFallback {
   Restore {
     /// Profile in effect before the change.
     profile: Option<u8>,
-    /// Source of the previous profile value.
-    origin: ConfigurationOrigin,
+    /// Configured URL before switching transports, including explicit ports.
+    ws_url: Option<String>,
+    /// Exact value and source previously exposed by configuration queries.
+    entry: ConfigurationEntry,
   },
 }
 
@@ -1211,6 +1239,8 @@ pub(in crate::simulator) struct Engine {
   pub(in crate::simulator) last_boot_notification_payload: Option<Value>,
   /// Active periodic ticker, if enabled.
   pub(in crate::simulator) heartbeat: Option<HeartbeatTask>,
+  /// Last negotiated endpoint, independent of an unconfirmed TLS upgrade.
+  pub(super) last_connected_url: Option<url::Url>,
   /// Whether the WebSocket handshake has completed and the session is live.
   pub(in crate::simulator) connected: bool,
   /// Current registration decision used to gate outgoing calls.

@@ -121,7 +121,7 @@ fn view_invalidation_covers_input_logs_status_modals_and_resize() {
   assert!(app.view_dirty);
   renderer.draw(&mut app, (80, 24)).unwrap();
   assert!(!app.view_dirty);
-  app.set_connection_target(Some("demo".to_string()), None);
+  app.set_connection_target(Some("demo".to_string()), None, false);
   assert!(app.view_dirty);
   renderer.draw(&mut app, (80, 24)).unwrap();
   app.apply(UiEvent::RuntimeState(SimulatorRuntimeState {

@@ -83,9 +83,19 @@ synthetic.
   implemented.
 - A05 security profile upgrade: implemented at simulator level.
   OCPP 1.6 rejects equal or lower values, checks password, Central System root,
-  and configured mTLS prerequisites for higher profiles, reconnects after
-  accepted upgrades, and falls back to the previous profile when reconnect
-  fails.
+  and configured mTLS prerequisites for higher profiles.
+  An upgrade to profile 2 or 3 changes a `ws://` URL to `wss://` and keeps
+  the host, explicit port, path and query.
+  An omitted port defaults to 443 for TLS.
+  If the automatic reconnect fails with the original upgrade settings,
+  the simulator restores the previous URL and profile and tries once.
+  Applying a password or profile change during the handshake cancels that
+  fallback and retries with the new settings.
+  If the station returns to profile 1 first, it rejects local password
+  changes that require TLS.
+  This includes terminal changes queued under profile 2 or 3 and Rust
+  API changes using `PasswordPolicy::RequireTls`.
+  Canceling the reconnect leaves the simulator disconnected.
 - M03/M04 certificate inventory and deletion are simulated.
   `GetInstalledCertificateIds` filters by the active protocol's inventory
   types, including its spelling of the Central System root.
