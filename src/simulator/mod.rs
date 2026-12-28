@@ -1718,6 +1718,7 @@ impl Engine {
     &mut self,
     write: &mut impl WsMessageSink,
   ) -> Result<()> {
+    let previous_depth = self.queue.len();
     self.restore_remote_starts();
     self.enqueue_deferred_status_notifications();
     // Authorization failure or cancellation can free space without a
@@ -1727,6 +1728,10 @@ impl Engine {
       && self.has_outbound_queue_capacity(1)
     {
       self.enqueue_pending_security_event_notifications();
+    }
+    // Deferred calls can enter the queue even when no write can proceed.
+    if self.queue.len() != previous_depth {
+      self.publish_state();
     }
     if self.pending.is_some() {
       return Ok(());

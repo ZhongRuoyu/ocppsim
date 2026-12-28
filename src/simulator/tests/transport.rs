@@ -141,6 +141,42 @@ async fn outgoing_events_publish_the_pending_request_and_applied_config() {
 }
 
 #[tokio::test]
+async fn snapshots_count_deferred_reports_once_queued_behind_a_pending_call() {
+  for limit in [1, 2] {
+    let mut station = super::boot::registered_station();
+    station.config.outbound_queue_limit = limit;
+    let (publisher, observations, _) = Publisher::new(station.config.protocol);
+    station.initialize_observations(publisher);
+    let (mut write, _read, _tx, _peer) = in_memory_ws_pair().await;
+
+    // Leave the reservation report pending while the controller fails.
+    assert_eq!(
+      station.reserve_connector(1, 42).unwrap(),
+      ResponseStatus::Accepted
+    );
+    station.try_send_next(&mut write).await.unwrap();
+    let pending = observations.snapshot().pending.unwrap();
+    let (commands, mut queue) = mpsc::unbounded_channel();
+    let (interrupt, _) = tokio::sync::watch::channel(None);
+    let handle = SimulatorHandle::new(commands, interrupt, observations);
+    let _change = handle
+      .set_connector_status(0, crate::ConnectorStatus::Faulted)
+      .unwrap();
+    station
+      .handle_connected_command(queue.try_recv().unwrap(), &mut write)
+      .await
+      .unwrap();
+    station.try_send_next(&mut write).await.unwrap();
+
+    // The release report fits behind the controller report only at limit 2.
+    let snapshot = handle.observations().snapshot();
+    assert_eq!(snapshot.pending, Some(pending));
+    assert_eq!(station.queue.len(), limit);
+    assert_eq!(snapshot.queue_depth, station.queue.len());
+  }
+}
+
+#[tokio::test]
 async fn profile_switch_publishes_the_complete_target_at_the_first_event() {
   use ConfigurationKey::{CpoName, NumberOfConnectors, SecurityProfile};
 
