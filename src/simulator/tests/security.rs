@@ -752,8 +752,8 @@ fn security_configuration_changes_request_reconnect_when_connected() {
     SecurityProfileFallback::None
   );
 
-  simulator.connected = false;
-  simulator.security.pending_reconnect = None;
+  simulator.handle_disconnect("Lost password change reply");
+  assert!(simulator.security.pending_reconnect.is_none());
   assert_eq!(
     simulator
       .install_certificate_from_payload(&json!({
@@ -785,6 +785,9 @@ fn security_configuration_changes_request_reconnect_when_connected() {
     simulator.configuration[&ConfigurationKey::SecurityProfile].origin,
     ConfigurationOrigin::Csms
   );
+  simulator.handle_disconnect("Lost profile change reply");
+  assert!(simulator.security.pending_reconnect.is_none());
+  assert_eq!(simulator.security.security_profile, Some(2));
 }
 
 #[test]

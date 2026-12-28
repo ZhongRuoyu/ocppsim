@@ -790,11 +790,9 @@ impl Engine {
     std::mem::take(&mut self.disconnect_interrupted_write)
   }
 
-  /// Records a write interruption and cancels the planned reconnect.
+  /// Records a write interruption until the disconnect is acknowledged.
   fn record_disconnect_interrupt(&mut self) {
     self.disconnect_interrupted_write = true;
-    // An explicit disconnect supersedes a reconnect triggered by this write.
-    self.security.pending_reconnect = None;
   }
 
   /// Routes shared commands through receipt tracking when requested.
@@ -1682,6 +1680,9 @@ impl Engine {
   fn handle_disconnect(&mut self, message: &str) {
     self.connected = false;
     self.security.active_csms_root = None;
+    // A planned security reconnect takes its fallback before closing.
+    // Any remaining plan belongs to the connection that just ended.
+    self.security.pending_reconnect = None;
     self.reset_inflight_security_event_notifications();
     let interrupted = self.take_interrupted_calls();
     self.log(LogLevel::Warn, message);

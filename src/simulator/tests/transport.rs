@@ -291,6 +291,71 @@ async fn stalled_text_and_pong_writes_disconnect_on_timeout() {
 }
 
 #[tokio::test]
+async fn failed_security_replies_cannot_reconnect_a_later_session() {
+  use crate::simulator::{CommandOutcome, handle_connected_ws_message};
+
+  let password = "0123456789abcdef0123456789abcdef";
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    station.connected = true;
+    let (publisher, observations, _) = Publisher::new(protocol);
+    station.initialize_observations(publisher);
+    let request = if protocol == OcppVersion::V1_6 {
+      json!([2, "change", "ChangeConfiguration", {
+        "key": "AuthorizationKey", "value": password
+      }])
+    } else {
+      json!([2, "change", "SetVariables", {
+        "setVariableData": [set_variable_data("BasicAuthPassword", password)]
+      }])
+    };
+    // Drop both peer halves so the reply fails after the change is applied.
+    let (mut write, _read, _, _) = in_memory_ws_pair().await;
+    let mut outcome = CommandOutcome::Continue;
+    let disconnected = handle_connected_ws_message(
+      &mut station,
+      Some(Ok(Message::text(request.to_string()))),
+      &mut write,
+      &mut outcome,
+    )
+    .await;
+    assert!(disconnected);
+    assert!(matches!(outcome, CommandOutcome::Continue));
+    station.handle_disconnect("Lost configuration reply");
+    let snapshot = observations.snapshot();
+    assert_eq!(snapshot.connection, crate::ConnectionState::Disconnected);
+    assert!(!snapshot.pending_reconnect);
+    assert_eq!(
+      station.config.basic_auth_password.as_deref(),
+      Some(password)
+    );
+
+    // The first boot response on a fresh connection must leave it open.
+    let (mut write, _rx, _tx, _peer) = in_memory_ws_pair().await;
+    station.connected = true;
+    station.enqueue_boot_with_registration_state().unwrap();
+    station.try_send_next(&mut write).await.unwrap();
+    let id = &station.pending.as_ref().unwrap().message_id;
+    let reply = json!([3, id, {
+      "status": "Accepted", "currentTime": now_timestamp(), "interval": 60
+    }]);
+    let disconnected = handle_connected_ws_message(
+      &mut station,
+      Some(Ok(Message::text(reply.to_string()))),
+      &mut write,
+      &mut outcome,
+    )
+    .await;
+    assert!(!disconnected);
+    assert!(matches!(outcome, CommandOutcome::Continue));
+    assert_eq!(
+      station.boot_registration_status,
+      BootRegistrationStatus::Accepted
+    );
+  }
+}
+
+#[tokio::test]
 async fn stalled_close_write_respects_deadline() {
   let mut simulator = simulator_for_tests();
   simulator.config.request_timeout = Duration::from_millis(10);
