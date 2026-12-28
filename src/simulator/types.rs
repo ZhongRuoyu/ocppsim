@@ -15,9 +15,10 @@ use tokio::time::Instant;
 use crate::config::ResolvedConfig;
 use crate::metering::{MeterReadings, MeterUpdate};
 use crate::ocpp::{
-  CertificateType, ConfigurationKey, ConnectorStatus as OcppConnectorStatus,
-  Measurand, OcppVersion, SecurityEventType, StopReason,
-  TransactionTriggerReason, parse_file_transfer_protocols,
+  CertificateType, ChargingRateUnit, ConfigurationKey,
+  ConnectorStatus as OcppConnectorStatus, Measurand, OcppVersion,
+  SecurityEventType, StopReason, TransactionTriggerReason,
+  parse_file_transfer_protocols,
 };
 
 /// Engine settings for a charge point that may start without a target.
@@ -562,13 +563,62 @@ impl ConnectorStatus {
   }
 }
 
-/// Effective profile on a connector, including the scope used to install it.
-#[derive(Debug, Clone)]
+/// Selects the lifetime and installation target of a validated profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::simulator) enum ProfileScope {
+  /// Caps the combined allocation to all connectors.
+  StationMaximum,
+  /// Replaces the default on the selected connectors.
+  Default,
+  /// Expires with the active transaction on the selected connector.
+  Transaction,
+}
+
+/// Validated charging limit and metadata for matching clear requests.
+#[derive(Debug, Clone, PartialEq)]
 pub(in crate::simulator) struct StoredChargingProfile {
   /// Zero for the whole station, otherwise the selected connector or EVSE.
   pub(in crate::simulator) target: u16,
-  /// Original profile for schedule generation and matching clear filters.
-  pub(in crate::simulator) payload: Value,
+  /// Protocol-specific profile ID, normalized when the profile is installed.
+  pub(in crate::simulator) id: Option<i64>,
+  /// First supported limit in the profile's own rate unit.
+  pub(in crate::simulator) limit: f64,
+  /// Whole tenths determined before the input decimal can round up.
+  pub(in crate::simulator) tenths: f64,
+  /// Rate unit used by the composite schedule.
+  pub(in crate::simulator) unit: ChargingRateUnit,
+  /// Effective purpose, independent of the installing dialect's spelling.
+  pub(in crate::simulator) scope: ProfileScope,
+  /// Effective priority, including zero for an omitted permissive level.
+  pub(in crate::simulator) stack_level: i64,
+}
+
+impl StoredChargingProfile {
+  /// Checks the optional purpose and stack level of a clear request.
+  pub(in crate::simulator) fn matches_criteria(
+    &self,
+    protocol: OcppVersion,
+    purpose: Option<&str>,
+    stack_level: Option<i64>,
+  ) -> bool {
+    // Profiles survive a protocol switch. Match the current dialect's name.
+    let wire_purpose = match self.scope {
+      ProfileScope::StationMaximum => protocol.station_maximum_purpose(),
+      ProfileScope::Default => "TxDefaultProfile",
+      ProfileScope::Transaction => "TxProfile",
+    };
+    purpose.is_none_or(|value| value == wire_purpose)
+      && stack_level.is_none_or(|level| self.stack_level == level)
+  }
+
+  /// Checks whether another profile can coexist with this station maximum.
+  pub(in crate::simulator) fn allows(
+    &self,
+    id: Option<i64>,
+    unit: ChargingRateUnit,
+  ) -> bool {
+    self.unit == unit || (id.is_some() && self.id == id)
+  }
 }
 
 /// Mutable state associated with one physical connector.
@@ -578,12 +628,22 @@ pub(in crate::simulator) struct ConnectorState {
   pub(in crate::simulator) status: ConnectorStatus,
   /// Latest readings, including the persistent energy register.
   pub(in crate::simulator) meter_values: MeterReadings,
-  /// Charging profile limit in the profile's rate unit.
-  pub(in crate::simulator) offered_limit: Option<f64>,
   /// Availability change deferred until the transaction ends.
   pub(in crate::simulator) scheduled_availability: Option<ConnectorStatus>,
   /// Current session, if the connector has one.
   pub(in crate::simulator) transaction: Option<TransactionState>,
+}
+
+impl ConnectorState {
+  /// Returns the current session's override, if any.
+  pub(in crate::simulator) fn transaction_profile(
+    &self,
+  ) -> Option<&StoredChargingProfile> {
+    self
+      .transaction
+      .as_ref()
+      .and_then(|tx| tx.charging_profile.as_ref())
+  }
 }
 
 /// Tracks whether an unsuccessful stop can still undo its transition.
@@ -600,6 +660,8 @@ pub(in crate::simulator) enum StopState {
 /// Identities and delivery progress of a single charging session.
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct TransactionState {
+  /// Transaction-specific limit that expires with this session.
+  pub(in crate::simulator) charging_profile: Option<StoredChargingProfile>,
   /// Whether the station was connected when the transaction began.
   /// An online start can reach the CSMS even if its response is lost.
   pub(in crate::simulator) started_online: bool,
@@ -720,7 +782,7 @@ pub(in crate::simulator) enum PendingContext {
     /// ID tag to use if the CSMS accepts authorization.
     id_token: String,
     /// Optional limits to apply after authorization.
-    charging_profile: Option<Value>,
+    charging_profile: Option<StoredChargingProfile>,
   },
   /// Report of a connector state transition.
   StatusNotification {
@@ -1094,6 +1156,11 @@ pub(in crate::simulator) struct Engine {
     BTreeMap<String, jsonschema::Validator>,
   /// IDs already received on this connection for duplicate detection.
   pub(in crate::simulator) incoming_message_ids: BTreeSet<String>,
+  /// Persistent defaults keyed by their installation target, including zero.
+  pub(in crate::simulator) default_profiles:
+    BTreeMap<u16, StoredChargingProfile>,
+  /// Station-wide maximum shared by all physical connectors.
+  pub(in crate::simulator) station_max_profile: Option<StoredChargingProfile>,
   /// Independent main controller status reported as connector zero in 1.6.
   pub(in crate::simulator) controller_status: ConnectorStatus,
   /// Last acknowledged OCPP 1.6 wire status for each target, including zero.
@@ -1108,9 +1175,6 @@ pub(in crate::simulator) struct Engine {
     BTreeMap<ConfigurationKey, ConfigurationEntry>,
   /// Reservation IDs mapped to their assigned connectors.
   pub(in crate::simulator) reservations: BTreeMap<i64, u16>,
-  /// Effective charging profiles by connector.
-  pub(in crate::simulator) charging_profiles:
-    BTreeMap<u16, StoredChargingProfile>,
   /// Current security policy, inventory, and event history.
   pub(in crate::simulator) security: SecurityState,
   /// Version reported for the simulated local authorization list.

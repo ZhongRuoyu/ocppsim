@@ -64,6 +64,7 @@ impl Engine {
     let connector_state = self.connector_mut(connector)?;
     connector_state.meter_values.begin_transaction();
     connector_state.transaction = Some(TransactionState {
+      charging_profile: None,
       started_online: is_connected,
       start_protocol,
       start_rollback_status: connector_state.status,
@@ -91,9 +92,11 @@ impl Engine {
         idToken {REDACTED_SENSITIVE_VALUE}"
       ),
     );
-    self.emit_runtime_state();
-
+    // Online dispatch publishes after the start and any remote profile
+    // have both taken effect. Publishing here would expose the default
+    // phase to subscribers even when the start overrides that default.
     if !is_connected {
+      self.emit_runtime_state();
       self.log(
         LogLevel::Warn,
         "Not connected. Transaction state updated locally only.",
@@ -101,7 +104,7 @@ impl Engine {
       return Ok(());
     }
 
-    match start_protocol {
+    let result = match start_protocol {
       OcppVersion::V1_6 => {
         let meter_start =
           self.connector_ref(connector)?.meter_values.energy_wh();
@@ -112,21 +115,14 @@ impl Engine {
           meter_start,
           timestamp: &timestamp,
         });
-        if !self.enqueue_call(
+        self.try_enqueue_call(
           OutgoingAction::StartTransaction.as_str(),
           payload,
           PendingContext::StartTxV1_6 {
             connector,
             local_tx_id,
           },
-        ) {
-          self.cancel_transaction_start(connector, local_tx_id)?;
-          return Err(anyhow!(
-            "Outbound OCPP queue limit {} reached; cannot queue \
-            StartTransaction request.",
-            self.config.outbound_queue_limit
-          ));
-        }
+        )
       }
       OcppVersion::V2_0_1 | OcppVersion::V2_1 => {
         let trigger_reason = if remote_start {
@@ -134,22 +130,20 @@ impl Engine {
         } else {
           TransactionTriggerReason::Authorized
         };
-        if let Err(error) =
-          self.enqueue_transaction_event(&TransactionEventRequest {
-            connector,
-            local_tx_id,
-            event_type: TxEventType::Started,
-            trigger_reason,
-            id_token: Some(id_token),
-            stopped_reason: None,
-          })
-        {
-          self.cancel_transaction_start(connector, local_tx_id)?;
-          return Err(error);
-        }
+        self.enqueue_transaction_event(&TransactionEventRequest {
+          connector,
+          local_tx_id,
+          event_type: TxEventType::Started,
+          trigger_reason,
+          id_token: Some(id_token),
+          stopped_reason: None,
+        })
       }
+    };
+    if result.is_err() {
+      self.cancel_transaction_start(connector, local_tx_id)?;
     }
-    Ok(())
+    result
   }
 
   /// Restores an accepted remote start before later events can pass it.
@@ -363,7 +357,9 @@ impl Engine {
   }
 
   /// Iterates over the in-flight request followed by queued calls.
-  fn outstanding_calls(&self) -> impl Iterator<Item = &QueuedCall> {
+  pub(in crate::simulator) fn outstanding_calls(
+    &self,
+  ) -> impl Iterator<Item = &QueuedCall> {
     self
       .pending
       .iter()

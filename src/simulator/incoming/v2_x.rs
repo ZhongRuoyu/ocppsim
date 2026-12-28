@@ -3,8 +3,8 @@
 use super::super::payloads::{
   ChargingSchedulePeriod, CompositeSchedule_V2_X, DataTransferResponse,
   GetCompositeSchedule_V2_X_Response, GetLog_V2_X_Response,
-  GetVariables_V2_X_Response, SetVariables_V2_X_Response, VariableResult_V2_X,
-  to_value,
+  GetVariables_V2_X_Response, SetVariables_V2_X_Response, StatusPayload,
+  VariableResult_V2_X, to_value,
 };
 use super::super::support::payload_integer;
 use super::super::{
@@ -219,13 +219,21 @@ impl Engine {
     self.cancel_reservation(request.reservation_id)
   }
 
-  /// Handles `SetChargingProfile.req` and applies profile-derived limits.
+  /// Rejects unsupported capabilities before applying profile-derived limits.
   pub(in crate::simulator) fn set_charging_profile_v2_x(
     &mut self,
     payload: &Value,
-  ) -> Result<ResponseStatus> {
+  ) -> Result<Value> {
     let request = SetChargingProfileRequest_V2_X::parse(payload)?;
-    self.apply_set_charging_profile(request.connector, &request.profile)
+    let (status, reason) = self
+      .set_charging_profile_with_reason(request.connector, &request.profile)?;
+    let mut response = to_value(&StatusPayload {
+      status: status.as_str(),
+    });
+    if let Some(reason) = reason {
+      response["statusInfo"] = serde_json::json!({"reasonCode": reason});
+    }
+    Ok(response)
   }
 
   /// Handles `ClearChargingProfile.req` for matching connector/profile data.
@@ -243,17 +251,10 @@ impl Engine {
     let stack_level =
       request.criteria.as_ref().and_then(|item| item.stack_level);
 
+    let protocol = self.config.protocol;
     Ok(self.clear_charging_profiles_matching(connector, |profile| {
-      profile_id.is_none_or(|value| {
-        profile.get("id").and_then(payload_integer) == Some(value)
-      }) && purpose.is_none_or(|value| {
-        profile
-          .get("chargingProfilePurpose")
-          .and_then(Value::as_str)
-          == Some(value)
-      }) && stack_level.is_none_or(|value| {
-        profile.get("stackLevel").and_then(payload_integer) == Some(value)
-      })
+      profile_id.is_none_or(|value| profile.id == Some(value))
+        && profile.matches_criteria(protocol, purpose, stack_level)
     }))
   }
 

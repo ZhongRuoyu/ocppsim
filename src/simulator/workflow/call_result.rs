@@ -7,7 +7,7 @@ use tokio::time::Instant;
 use crate::ocpp::validate_heartbeat_interval;
 
 use super::super::support::{boot_interval_seconds, payload_integer};
-use super::super::types::StopState;
+use super::super::types::{StopState, StoredChargingProfile};
 use super::super::{
   BootRegistrationStatus, ConfigurationKey, ConfigurationOrigin,
   ConnectorStatus, DEFAULT_BOOT_RETRY_INTERVAL, Engine, LogLevel,
@@ -223,7 +223,7 @@ impl Engine {
     &mut self,
     connector: u16,
     id_token: &str,
-    charging_profile: Option<&Value>,
+    charging_profile: Option<&StoredChargingProfile>,
     payload: &Value,
   ) {
     let status = parse_v1_6_id_tag_status(payload);
@@ -236,32 +236,24 @@ impl Engine {
       ),
     );
     if status == ResponseStatus::Accepted {
-      if let Err(error) =
-        Self::validate_remote_start_charging_profile(charging_profile)
-      {
+      // Cap changes were checked against the pending profile. A clear or
+      // replacement may have removed it without canceling authorization.
+      if let Err(error) = self.start_transaction(
+        connector,
+        id_token.to_string(),
+        true,
+        None,
+        true,
+      ) {
         self.log(
           LogLevel::Warn,
           format!(
-            "RemoteStartTransaction authorization accepted but charging \
-            profile was rejected on connector {connector}: {error}"
+            "RemoteStartTransaction authorization accepted but start failed \
+             on connector {connector}: {error}"
           ),
         );
-        return;
-      }
-      if let Err(error) = self
-        .start_transaction(connector, id_token.to_string(), true, None, true)
-        .and_then(|()| {
-          self.apply_remote_start_charging_profile(connector, charging_profile)
-        })
-      {
-        self.log(
-          LogLevel::Warn,
-          format!(
-            "RemoteStartTransaction authorization accepted but \
-            start/profile application failed on connector {connector}: \
-            {error}"
-          ),
-        );
+      } else if let Some(profile) = charging_profile {
+        self.install_profile(profile.clone());
       }
     } else {
       self.log(

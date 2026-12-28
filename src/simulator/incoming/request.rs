@@ -615,7 +615,10 @@ pub(super) fn optional_string_field(
 }
 
 /// Reads an optional signed integer and rejects invalid representations.
-fn optional_i64_field(payload: &Value, field: &str) -> Result<Option<i64>> {
+pub(super) fn optional_i64_field(
+  payload: &Value,
+  field: &str,
+) -> Result<Option<i64>> {
   let Some(value) = payload.get(field) else {
     return Ok(None);
   };

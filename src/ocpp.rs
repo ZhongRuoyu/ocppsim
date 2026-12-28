@@ -218,6 +218,14 @@ impl OcppVersion {
     }
   }
 
+  /// Returns the wire purpose of a station-wide maximum charging profile.
+  pub(crate) const fn station_maximum_purpose(self) -> &'static str {
+    match self {
+      Self::V1_6 => "ChargePointMaxProfile",
+      Self::V2_0_1 | Self::V2_1 => "ChargingStationMaxProfile",
+    }
+  }
+
   /// Returns the WebSocket subprotocol token for the selected version.
   #[must_use]
   pub fn subprotocol(self) -> &'static str {

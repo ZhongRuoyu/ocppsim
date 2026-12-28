@@ -5,6 +5,22 @@ use serde_json::json;
 
 use super::*;
 
+fn apply_test_limit(station: &mut Engine, limit: Option<f64>) {
+  let status = if let Some(limit) = limit {
+    station
+      .apply_set_charging_profile(
+        1,
+        &json!({
+          "chargingSchedulePeriod": [{"limit": limit}]
+        }),
+      )
+      .unwrap()
+  } else {
+    station.clear_charging_profiles_matching(Some(1), |_| true)
+  };
+  assert_eq!(status, ResponseStatus::Accepted);
+}
+
 #[test]
 fn local_start_logs_redacted_id_token() {
   let (mut simulator, mut ui_rx) =
@@ -487,8 +503,7 @@ fn failed_retries_cannot_undo_a_stop_with_an_unknown_outcome() {
         }
       }
       for limit in [Some(0.0), None] {
-        station.set_offered_limit(1, limit).unwrap();
-        station.apply_charging_profile_state(1).unwrap();
+        apply_test_limit(&mut station, limit);
         assert_eq!(station.connectors[&1].status, ConnectorStatus::Finishing);
       }
       station.set_connector_status(1, "Faulted", false).unwrap();
@@ -824,34 +839,19 @@ fn remote_start_authorization_invalid_profile_does_not_start_v1_6() {
       "chargingSchedulePeriod": [{ "startPeriod": 0 }]
     }
   });
-  assert!(simulator.enqueue_call(
-    "Authorize",
-    json!({}),
-    PendingContext::RemoteStartAuthorizeV1_6 {
-      connector: 1,
-      id_token: "TOKEN".to_string(),
-      charging_profile: Some(invalid_profile),
-    },
-  ));
-  let authorize_call = simulator.queue.pop_front().expect("queued authorize");
-  simulator.pending = Some(PendingCall {
-    message_id: "auth-invalid-profile".to_string(),
-    sent_at: Instant::now(),
-    call: authorize_call,
-  });
-
-  simulator
-    .handle_call_result(
-      "auth-invalid-profile",
-      &json!({
-        "idTagInfo": { "status": "Accepted" }
-      }),
-    )
-    .expect("authorization acknowledgement should apply");
+  assert!(
+    simulator
+      .enqueue_remote_start_authorize_v1_6(
+        1,
+        "TOKEN".into(),
+        Some(&invalid_profile)
+      )
+      .is_err()
+  );
 
   assert!(simulator.pending.is_none());
   assert!(simulator.queue.is_empty());
-  assert!(simulator.charging_profiles.is_empty());
+  assert_no_charging_profiles(&simulator);
   assert!(
     simulator
       .connectors
@@ -1300,12 +1300,7 @@ fn v1_6_denied_start_stays_suspended_after_stop_failure() {
           .unwrap()
           .deauthorized
       );
-      simulator
-        .set_offered_limit(1, Some(7000.0))
-        .expect("set positive limit");
-      simulator
-        .apply_charging_profile_state(1)
-        .expect("apply positive limit");
+      apply_test_limit(&mut simulator, Some(7000.0));
       assert_eq!(
         simulator.connectors[&1].status,
         ConnectorStatus::SuspendedEvse
@@ -1346,10 +1341,7 @@ fn v2_x_deauthorization_survives_end_failures() {
         assert_deauthorized_transaction(&simulator);
 
         for limit in [Some(7000.0), None] {
-          simulator.set_offered_limit(1, limit).expect("set limit");
-          simulator
-            .apply_charging_profile_state(1)
-            .expect("apply limit");
+          apply_test_limit(&mut simulator, limit);
           assert_deauthorized_transaction(&simulator);
         }
         simulator.queue.clear();

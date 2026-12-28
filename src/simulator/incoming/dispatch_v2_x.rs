@@ -160,7 +160,7 @@ impl Engine {
         message_id,
         self.send_local_list_v2_x(payload)
       ),
-      IncomingAction_V2_X::SetChargingProfile => dispatch_status!(
+      IncomingAction_V2_X::SetChargingProfile => dispatch_response!(
         self,
         write,
         message_id,
@@ -287,37 +287,32 @@ impl Engine {
       id_token_type,
       charging_profile,
     } = request;
-    let status = if let Err(error) =
-      Self::validate_remote_start_charging_profile(charging_profile.as_ref())
-    {
+    let result = self
+      .remote_start_profile(connector, charging_profile.as_ref())
+      .and_then(|profile| {
+        self.start_transaction_with_token_type(
+          connector,
+          id_token,
+          id_token_type,
+          true,
+          Some(remote_start_id),
+          true,
+        )?;
+        if let Some(profile) = profile {
+          self.install_profile(profile);
+        }
+        Ok(())
+      });
+    let status = if let Err(error) = result {
       self.log(
         LogLevel::Warn,
         format!(
-          "RequestStartTransaction charging profile rejected on EVSE \
-          {connector}: {error}"
+          "RequestStartTransaction rejected on EVSE {connector}: {error}"
         ),
       );
       ResponseStatus::Rejected
-    } else if self
-      .start_transaction_with_token_type(
-        connector,
-        id_token,
-        id_token_type,
-        true,
-        Some(remote_start_id),
-        true,
-      )
-      .and_then(|()| {
-        self.apply_remote_start_charging_profile(
-          connector,
-          charging_profile.as_ref(),
-        )
-      })
-      .is_ok()
-    {
-      ResponseStatus::Accepted
     } else {
-      ResponseStatus::Rejected
+      ResponseStatus::Accepted
     };
     self.send_status_response(write, message_id, status).await
   }
@@ -330,9 +325,8 @@ impl Engine {
   ) -> Result<()> {
     validate_outbound_id_token(self.config.protocol, &request.id_token)
       .map_err(anyhow::Error::msg)?;
-    Self::validate_remote_start_charging_profile(
-      request.charging_profile.as_ref(),
-    )?;
+    let profile = self
+      .remote_start_profile(connector, request.charging_profile.as_ref())?;
     let state = self.connector_ref(connector)?;
     // F01.FR.23 also applies when a transaction awaits authorization.
     if state.status.out_of_service() {
@@ -406,10 +400,10 @@ impl Engine {
         self.prioritize_remote_start_update(index, connector, local_tx_id);
       }
     }
-    self.apply_remote_start_charging_profile(
-      connector,
-      request.charging_profile.as_ref(),
-    )
+    if let Some(profile) = profile {
+      self.install_profile(profile);
+    }
+    Ok(())
   }
 
   /// Requests a stop using the station-generated transaction ID.

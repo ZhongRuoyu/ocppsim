@@ -812,7 +812,7 @@ impl Engine {
   ) -> Option<u16> {
     self.connectors.iter().find_map(|(connector, state)| {
       state.transaction.as_ref().and_then(|tx| {
-        if tx.transaction_uid == transaction_uid {
+        if tx.transaction_uid.eq_ignore_ascii_case(transaction_uid) {
           Some(*connector)
         } else {
           None
@@ -845,32 +845,19 @@ impl Engine {
     Ok(state)
   }
 
-  /// Sets the offered power limit for a connector.
-  pub(in crate::simulator) fn set_offered_limit(
-    &mut self,
-    connector: u16,
-    limit: Option<f64>,
-  ) -> Result<()> {
-    let state = self.connector_mut(connector)?;
-    state.offered_limit = limit;
-    Ok(())
-  }
-
   /// Returns the active status allowed by authorization and the stored limit.
   pub(in crate::simulator) fn active_charging_status(
     &self,
     connector: u16,
   ) -> ConnectorStatus {
-    let offered_limit = self
-      .connectors
-      .get(&connector)
-      .and_then(|state| state.offered_limit);
-    let deauthorized = self
-      .connectors
-      .get(&connector)
+    let state = self.connectors.get(&connector);
+    let suspended = self
+      .composite_schedule_limit(connector, None)
+      .is_some_and(|(limit, _)| limit <= 0.0);
+    let deauthorized = state
       .and_then(|state| state.transaction.as_ref())
       .is_some_and(|transaction| transaction.deauthorized);
-    if deauthorized || offered_limit.is_some_and(|limit| limit <= 0.0) {
+    if deauthorized || suspended {
       ConnectorStatus::SuspendedEvse
     } else if self.config.protocol == OcppVersion::V1_6 {
       ConnectorStatus::Charging
@@ -879,23 +866,22 @@ impl Engine {
     }
   }
 
-  /// Applies connector status transitions implied by charging profile
-  /// enable/disable.
+  /// Applies the profile limit and reports whether the visible status changed.
   pub(in crate::simulator) fn apply_charging_profile_state(
     &mut self,
     connector: u16,
-  ) -> Result<()> {
+  ) -> Result<bool> {
     let target = self.active_charging_status(connector);
     let state = self.connector_mut(connector)?;
     let Some(tx) = &mut state.transaction else {
-      return Ok(());
+      return Ok(false);
     };
     // Limits only affect charging and station-imposed suspension. During a
     // stop, update the phase to restore without changing the visible state.
     let phase = match &mut tx.stop {
       StopState::Idle => &mut state.status,
       StopState::Reversible(previous) => previous,
-      StopState::Uncertain => return Ok(()),
+      StopState::Uncertain => return Ok(false),
     };
     if !matches!(
       phase,
@@ -904,15 +890,18 @@ impl Engine {
         | ConnectorStatus::SuspendedEvse
     ) || *phase == target
     {
-      return Ok(());
+      return Ok(false);
     }
     *phase = target;
     if matches!(tx.stop, StopState::Reversible(_)) {
-      return Ok(());
+      return Ok(false);
     }
-    self.enqueue_status_notification(connector)?;
-    self.emit_snapshot();
-    Ok(())
+    if self.connected {
+      self.enqueue_status_notification(connector)?;
+    } else {
+      self.remember_status_v1_6(connector, target);
+    }
+    Ok(true)
   }
 }
 

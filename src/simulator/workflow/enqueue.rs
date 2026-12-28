@@ -88,7 +88,7 @@ impl Engine {
   }
 
   /// Turns a dropped request into an error for callers that require queueing.
-  fn try_enqueue_call(
+  pub(super) fn try_enqueue_call(
     &mut self,
     action: &str,
     payload: Value,
@@ -202,11 +202,12 @@ impl Engine {
     &mut self,
     connector: u16,
     id_token: String,
-    charging_profile: Option<Value>,
+    charging_profile: Option<&Value>,
   ) -> Result<()> {
     validate_outbound_id_token(self.config.protocol, &id_token)
       .map_err(anyhow::Error::msg)?;
-    Self::validate_remote_start_charging_profile(charging_profile.as_ref())?;
+    let charging_profile =
+      self.remote_start_profile(connector, charging_profile)?;
     let payload = Self::authorize_v1_6_payload(&id_token);
     self.try_enqueue_call(
       OutgoingAction::Authorize.as_str(),

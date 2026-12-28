@@ -607,7 +607,6 @@ impl Engine {
         ConnectorState {
           status: ConnectorStatus::Available,
           meter_values: MeterReadings::default(),
-          offered_limit: None,
           scheduled_availability: None,
           transaction: None,
         },
@@ -626,13 +625,14 @@ impl Engine {
       incoming_request_validators: BTreeMap::new(),
       incoming_response_validators: BTreeMap::new(),
       incoming_message_ids: BTreeSet::new(),
+      default_profiles: BTreeMap::new(),
+      station_max_profile: None,
       controller_status: ConnectorStatus::Available,
       reported_statuses_v1_6: BTreeMap::new(),
       controller_inoperative_scheduled: false,
       connectors,
       configuration,
       reservations: BTreeMap::new(),
-      charging_profiles: BTreeMap::new(),
       security,
       dispatch: None,
       response_origin: None,
@@ -1224,7 +1224,6 @@ impl Engine {
     self.config.ws_url = Some(config.ws_url);
     self.config.cp_id = Some(config.cp_id);
     self.config.append_cp_id = config.append_cp_id;
-    self.config.protocol = config.protocol;
     self.config.vendor = config.vendor;
     self.config.model = config.model;
     self.config.firmware = config.firmware;
@@ -1240,11 +1239,21 @@ impl Engine {
     self.config.client_key_path = config.client_key_path;
     self.security.security_profile = self.config.security_profile;
     self.security.basic_auth_password = self.config.basic_auth_password.clone();
+    self.enforce_security_event_limit();
+    if self.config.protocol != config.protocol
+      || self.config.connectors != config.connectors
+    {
+      self.update_charging_limits(
+        |_| false,
+        |station| {
+          station.config.protocol = config.protocol;
+          station.resize_connectors(config.connectors);
+        },
+      );
+    }
     if previous_boot_scope != self.boot_registration_scope() {
       self.reset_boot_registration_state();
     }
-    self.enforce_security_event_limit();
-    self.resize_connectors(config.connectors);
     self.apply_heartbeat_config(config.heartbeat_seconds);
     self.refresh_runtime_configuration_entries();
     self.log_config_warnings();
@@ -1302,7 +1311,6 @@ impl Engine {
           ConnectorState {
             status: ConnectorStatus::Available,
             meter_values: MeterReadings::default(),
-            offered_limit: None,
             scheduled_availability: None,
             transaction: None,
           },
@@ -1313,10 +1321,8 @@ impl Engine {
       self.latest_statuses.retain(|id, _| *id <= count);
       self.deferred_statuses.retain(|_, (id, _)| *id <= count);
       self.reported_statuses_v1_6.retain(|id, _| *id <= count);
+      self.default_profiles.retain(|target, _| *target <= count);
       self.reservations.retain(|_, connector| *connector <= count);
-      self
-        .charging_profiles
-        .retain(|connector, _| *connector <= count);
     }
   }
 

@@ -104,6 +104,17 @@ fn v2_x_schema_dir(protocol: OcppVersion) -> &'static str {
   }
 }
 
+fn assert_no_charging_profiles(station: &Engine) {
+  assert!(station.station_max_profile.is_none());
+  assert!(station.default_profiles.is_empty());
+  assert!(
+    station
+      .connectors
+      .values()
+      .all(|state| state.transaction_profile().is_none())
+  );
+}
+
 fn assert_schema_valid(relative_schema: &str, payload: &Value) {
   let schema_text = crate::embedded_schemas::schema_text(relative_schema)
     .unwrap_or_else(|| panic!("missing embedded schema {relative_schema}"));

@@ -299,43 +299,33 @@ impl Engine {
       id_token,
       charging_profile,
     } = request;
-    let status = if let Err(error) =
-      Self::validate_remote_start_charging_profile(charging_profile.as_ref())
-    {
+    let result = if self.authorize_remote_tx_requests() {
+      self.enqueue_remote_start_authorize_v1_6(
+        connector,
+        id_token,
+        charging_profile.as_ref(),
+      )
+    } else {
+      self
+        .remote_start_profile(connector, charging_profile.as_ref())
+        .and_then(|profile| {
+          self.start_transaction(connector, id_token, true, None, true)?;
+          if let Some(profile) = profile {
+            self.install_profile(profile);
+          }
+          Ok(())
+        })
+    };
+    let status = if let Err(error) = result {
       self.log(
         LogLevel::Warn,
         format!(
-          "RemoteStartTransaction charging profile rejected on connector \
-          {connector}: {error}"
+          "RemoteStartTransaction rejected on connector {connector}: {error}"
         ),
       );
       ResponseStatus::Rejected
-    } else if self.authorize_remote_tx_requests() {
-      if self
-        .enqueue_remote_start_authorize_v1_6(
-          connector,
-          id_token,
-          charging_profile,
-        )
-        .is_ok()
-      {
-        ResponseStatus::Accepted
-      } else {
-        ResponseStatus::Rejected
-      }
-    } else if self
-      .start_transaction(connector, id_token, true, None, true)
-      .and_then(|()| {
-        self.apply_remote_start_charging_profile(
-          connector,
-          charging_profile.as_ref(),
-        )
-      })
-      .is_ok()
-    {
-      ResponseStatus::Accepted
     } else {
-      ResponseStatus::Rejected
+      ResponseStatus::Accepted
     };
     self.send_status_response(write, message_id, status).await
   }

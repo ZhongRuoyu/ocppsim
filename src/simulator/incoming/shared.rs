@@ -1,10 +1,12 @@
 //! Implements request behavior shared across OCPP dialects.
 
-use super::super::types::StoredChargingProfile;
+use super::super::support::payload_integer;
+use super::super::types::{ProfileScope, StoredChargingProfile};
 use super::super::{
-  ChargingRateUnit, ConnectorStatus, Engine, OcppVersion, ResponseStatus,
-  Result, Value, anyhow, required_i64_field,
+  ChargingRateUnit, ConnectorStatus, Engine, OcppVersion, PendingContext,
+  ResponseStatus, Result, Value, anyhow,
 };
+use super::profile::{ProfileError, parse_profile};
 use super::request::{AvailabilityRequest, ConnectorTarget};
 
 impl Engine {
@@ -176,190 +178,436 @@ impl Engine {
     ResponseStatus::Accepted
   }
 
-  /// Applies a charging profile to one connector or to all connectors.
+  /// Applies a charging profile and returns the decision used in OCPP 1.6.
   pub(in crate::simulator) fn apply_set_charging_profile(
     &mut self,
     requested_connector: u16,
     profile: &Value,
   ) -> Result<ResponseStatus> {
-    let targets: Vec<u16> = if requested_connector == 0 {
-      self.connectors.keys().copied().collect()
-    } else if self.connectors.contains_key(&requested_connector) {
-      vec![requested_connector]
-    } else {
-      return Ok(ResponseStatus::Rejected);
-    };
+    self
+      .set_charging_profile_with_reason(requested_connector, profile)
+      .map(|(status, _)| status)
+  }
 
-    let limit = Self::validated_profile_limit(profile)?;
-    for target in targets {
-      self.charging_profiles.insert(
-        target,
-        StoredChargingProfile {
-          target: requested_connector,
-          payload: profile.clone(),
-        },
-      );
-      self.set_offered_limit(target, Some(limit))?;
-      self.apply_charging_profile_state(target)?;
+  /// Checks capabilities before installation and retains the 2.1 reason code.
+  pub(super) fn set_charging_profile_with_reason(
+    &mut self,
+    connector: u16,
+    profile: &Value,
+  ) -> Result<(ResponseStatus, Option<&'static str>)> {
+    match self.apply_supported_profile(connector, profile) {
+      Ok(status) => Ok((status, None)),
+      Err(ProfileError::Rejected(reason)) => {
+        Ok((ResponseStatus::Rejected, Some(reason)))
+      }
+      Err(ProfileError::Malformed(error)) => Err(error),
     }
+  }
+
+  /// Applies a supported transaction profile or replaces a persistent limit.
+  fn apply_supported_profile(
+    &mut self,
+    requested_connector: u16,
+    profile: &Value,
+  ) -> Result<ResponseStatus, ProfileError> {
+    if requested_connector != 0
+      && !self.connectors.contains_key(&requested_connector)
+    {
+      return Ok(ResponseStatus::Rejected);
+    }
+
+    let transaction_id = profile.get("transactionId");
+    let purpose = profile.get("chargingProfilePurpose");
+    let scope = match purpose.and_then(Value::as_str) {
+      Some("TxProfile") => {
+        let Some(tx) = self
+          .connectors
+          .get(&requested_connector)
+          .and_then(|state| state.transaction.as_ref())
+        else {
+          return Ok(ResponseStatus::Rejected);
+        };
+        // A 1.6 CSMS may omit the ID. In 2.x it must identify this EVSE's
+        // current transaction, even when schema validation is disabled.
+        let matches = match self.config.protocol {
+          OcppVersion::V1_6 => transaction_id.is_none_or(|id| {
+            tx.v1_6_transaction_id
+              .is_some_and(|current| payload_integer(id) == Some(current))
+          }),
+          OcppVersion::V2_0_1 | OcppVersion::V2_1 => transaction_id
+            .and_then(Value::as_str)
+            .is_some_and(|id| tx.transaction_uid.eq_ignore_ascii_case(id)),
+        };
+        if !matches {
+          return Ok(ResponseStatus::Rejected);
+        }
+        ProfileScope::Transaction
+      }
+      None if purpose.is_none() => ProfileScope::Default,
+      Some("TxDefaultProfile") => ProfileScope::Default,
+      Some(value)
+        if value == self.config.protocol.station_maximum_purpose() =>
+      {
+        ProfileScope::StationMaximum
+      }
+      _ => return Ok(ResponseStatus::Rejected),
+    };
+    if (scope != ProfileScope::Transaction && transaction_id.is_some())
+      || (scope == ProfileScope::StationMaximum && requested_connector != 0)
+    {
+      return Ok(ResponseStatus::Rejected);
+    }
+    let profile =
+      parse_profile(self.config.protocol, requested_connector, profile, scope)?;
+    if scope == ProfileScope::StationMaximum {
+      if !self.maximum_is_compatible(&profile) {
+        return Ok(ResponseStatus::Rejected);
+      }
+    } else if self.validate_connector_limit(&profile).is_err()
+      || (scope == ProfileScope::Default
+        && self.default_scope_conflicts(&profile))
+    {
+      return Ok(ResponseStatus::Rejected);
+    }
+    self.supersede_pending_profile_v1_6(&profile);
+    self.install_profile(profile);
     Ok(ResponseStatus::Accepted)
   }
 
-  /// Applies an accepted remote-start charging profile.
-  pub(in crate::simulator) fn apply_remote_start_charging_profile(
-    &mut self,
+  /// Resolves all profile fields before authorizing or starting a session.
+  pub(in crate::simulator) fn remote_start_profile(
+    &self,
     connector: u16,
     profile: Option<&Value>,
-  ) -> Result<()> {
+  ) -> Result<Option<StoredChargingProfile>> {
     let Some(profile) = profile else {
-      return Ok(());
+      return Ok(None);
     };
-    let status = self.apply_set_charging_profile(connector, profile)?;
-    if status == ResponseStatus::Accepted {
-      return Ok(());
+    if profile.get("transactionId").is_some()
+      || profile
+        .get("chargingProfilePurpose")
+        .is_some_and(|purpose| purpose != "TxProfile")
+    {
+      return Err(anyhow!(
+        "Remote starts require a TxProfile without a transactionId."
+      ));
     }
-    Err(anyhow!(
-      "Charging profile rejected on connector {} status={}",
+    let profile = parse_profile(
+      self.config.protocol,
       connector,
-      status.as_str()
-    ))
-  }
-
-  /// Validates a remote-start charging profile before transaction side effects.
-  pub(in crate::simulator) fn validate_remote_start_charging_profile(
-    profile: Option<&Value>,
-  ) -> Result<()> {
-    let Some(profile) = profile else {
-      return Ok(());
-    };
-    Self::validated_profile_limit(profile).map(|_| ())
-  }
-
-  /// Validates profile filters, rate unit, and limit before changing state.
-  fn validated_profile_limit(profile: &Value) -> Result<f64> {
-    for field in ["chargingProfileId", "id", "stackLevel"] {
-      if profile.get(field).is_some() {
-        required_i64_field(profile, field)?;
+      profile,
+      ProfileScope::Transaction,
+    )
+    .map_err(|error| match error {
+      ProfileError::Malformed(error) => error,
+      ProfileError::Rejected(reason) => {
+        anyhow!("Charging profile rejected ({reason}).")
       }
+    })?;
+    // Only SetChargingProfile may evict another owner's installation.
+    // A remote start can replace its own transaction's override, including
+    // a retry after losing the response to the previous remote start.
+    if let Some(id) = profile.id
+      && self
+        .station_max_profile
+        .iter()
+        .chain(self.connector_profiles(Some(connector)))
+        .any(|stored| stored.id == Some(id))
+    {
+      return Err(anyhow!("Charging profile ID already in use."));
     }
-    Self::profile_charging_rate_unit(profile)?;
-    Self::extract_profile_limit(profile).ok_or_else(|| {
-      anyhow!("charging profile must include a finite numeric limit.")
-    })
+    self.validate_connector_limit(&profile)?;
+    Ok(Some(profile))
   }
 
-  /// Clears profiles matching the original installation scope and filters.
-  pub(in crate::simulator) fn clear_charging_profiles_matching<F>(
+  /// Checks a connector limit against its protocol and surviving station cap.
+  fn validate_connector_limit(
+    &self,
+    profile: &StoredChargingProfile,
+  ) -> Result<()> {
+    if self
+      .station_max_profile
+      .as_ref()
+      .is_some_and(|cap| !cap.allows(profile.id, profile.unit))
+    {
+      return Err(anyhow!(
+        "Charging rate unit differs from the station maximum."
+      ));
+    }
+    Ok(())
+  }
+
+  /// Checks every profile that can become active under the proposed cap.
+  fn maximum_is_compatible(&self, maximum: &StoredChargingProfile) -> bool {
+    self
+      .connector_profiles(None)
+      .all(|profile| maximum.allows(profile.id, profile.unit))
+  }
+
+  /// Includes hidden defaults and pending authorizations. Only the live
+  /// override on the transaction being rebound can be excluded.
+  fn connector_profiles(
+    &self,
+    replacing_tx: Option<u16>,
+  ) -> impl Iterator<Item = &StoredChargingProfile> {
+    self
+      .default_profiles
+      .values()
+      .chain(
+        self
+          .connectors
+          .iter()
+          .filter(move |(id, _)| Some(**id) != replacing_tx)
+          .filter_map(|(_, state)| state.transaction_profile()),
+      )
+      .chain(
+        self
+          .outstanding_calls()
+          .filter_map(|call| match &call.context {
+            PendingContext::RemoteStartAuthorizeV1_6 {
+              charging_profile,
+              ..
+            } => charging_profile.as_ref(),
+            _ => None,
+          }),
+      )
+  }
+
+  /// Checks overlapping station and EVSE defaults under K01.FR.52 and .53.
+  fn default_scope_conflicts(&self, profile: &StoredChargingProfile) -> bool {
+    self.config.protocol != OcppVersion::V1_6
+      && self.default_profiles.values().any(|stored| {
+        (stored.target == 0) != (profile.target == 0)
+          && stored.stack_level == profile.stack_level
+          && (profile.id.is_none() || stored.id != profile.id)
+      })
+  }
+
+  /// Installs a validated profile after any required transaction is created.
+  /// An older authorization completing here must leave newer requests alone.
+  pub(in crate::simulator) fn install_profile(
+    &mut self,
+    profile: StoredChargingProfile,
+  ) {
+    let connector = profile.target;
+    let scope = profile.scope;
+    let profile_id = profile.id;
+    let replaces = |stored: &StoredChargingProfile| {
+      (profile_id.is_some() && stored.id == profile_id)
+        || (stored.target == connector && stored.scope == scope)
+    };
+    self.update_charging_limits(replaces, |station| {
+      if let Some(id) = profile.id {
+        station.remove_profiles_matching(|existing| existing.id == Some(id));
+      }
+      match scope {
+        ProfileScope::StationMaximum => {
+          station.station_max_profile = Some(profile);
+        }
+        ProfileScope::Default => {
+          station.default_profiles.insert(connector, profile);
+        }
+        ProfileScope::Transaction => {
+          let tx = station
+            .connectors
+            .get_mut(&connector)
+            .and_then(|state| state.transaction.as_mut())
+            .expect("validated transaction");
+          tx.charging_profile = Some(profile);
+        }
+      }
+    });
+  }
+
+  /// Clears matching station, default, and transaction profiles.
+  pub(in crate::simulator) fn clear_charging_profiles_matching(
     &mut self,
     target: Option<u16>,
-    matches_profile: F,
-  ) -> ResponseStatus
-  where
-    F: Fn(&Value) -> bool,
-  {
-    // Station profiles affect individual connectors, but only an omitted
-    // target matches both station and connector profiles.
-    let cleared: Vec<_> = self
-      .charging_profiles
-      .extract_if(.., |_, profile| {
-        target.is_none_or(|id| id == profile.target)
-          && matches_profile(&profile.payload)
-      })
-      .map(|(connector, _)| connector)
-      .collect();
-
-    if cleared.is_empty() {
-      return ResponseStatus::Unknown;
+    matches_profile: impl Fn(&StoredChargingProfile) -> bool,
+  ) -> ResponseStatus {
+    let matches = |profile: &StoredChargingProfile| {
+      target.is_none_or(|id| id == profile.target) && matches_profile(profile)
+    };
+    let cleared = self.update_charging_limits(matches, |station| {
+      let pending = station.clear_pending_profiles_v1_6(matches);
+      station.remove_profiles_matching(matches) || pending
+    });
+    if cleared {
+      ResponseStatus::Accepted
+    } else {
+      ResponseStatus::Unknown
     }
-
-    for connector in cleared {
-      let _ = self.set_offered_limit(connector, None);
-      let _ = self.apply_charging_profile_state(connector);
-    }
-    ResponseStatus::Accepted
   }
 
-  /// Returns the stored limit only when no unit conversion is necessary.
+  /// Removes matching profiles from all scopes before recalculating limits.
+  fn remove_profiles_matching(
+    &mut self,
+    matches: impl Fn(&StoredChargingProfile) -> bool,
+  ) -> bool {
+    let remove = |profile: &mut StoredChargingProfile| matches(profile);
+    let mut cleared = self.station_max_profile.take_if(remove).is_some();
+    let previous = self.default_profiles.len();
+    self.default_profiles.retain(|_, profile| !matches(profile));
+    cleared |= self.default_profiles.len() != previous;
+    for state in self.connectors.values_mut() {
+      let temporary = state
+        .transaction
+        .as_mut()
+        .and_then(|tx| tx.charging_profile.take_if(remove));
+      cleared |= temporary.is_some();
+    }
+    cleared
+  }
+
+  /// Reports active connector transitions after the entire change is applied.
+  pub(in crate::simulator) fn update_charging_limits<T>(
+    &mut self,
+    touches: impl Fn(&StoredChargingProfile) -> bool,
+    edit: impl FnOnce(&mut Self) -> T,
+  ) -> T {
+    // A local override can leave the phase out of sync with the schedule.
+    // Reapply an edited governing profile even if its replacement has the
+    // same limit. Edits to hidden defaults leave the active phase alone.
+    let affected = |station: &Self, id| {
+      station.station_max_profile.as_ref().is_some_and(&touches)
+        || station.connector_profile(id).is_some_and(&touches)
+    };
+    let previous: Vec<_> = self
+      .connectors
+      .iter()
+      .filter(|(_, state)| state.transaction.is_some())
+      .map(|(&id, _)| {
+        (id, self.connector_schedule_limit(id), affected(self, id))
+      })
+      .collect();
+    let result = edit(self);
+    let mut status_changed = false;
+    for (id, old, was_affected) in previous {
+      if was_affected
+        || affected(self, id)
+        || self.connector_schedule_limit(id) != old
+      {
+        status_changed |= self
+          .apply_charging_profile_state(id)
+          .expect("active connector is retained");
+      }
+    }
+    // A disconnected profile switch publishes once all settings are applied.
+    if status_changed && self.connected {
+      self.emit_snapshot();
+    }
+    result
+  }
+
+  /// Resolves a transaction override or the highest applicable default.
+  pub(in crate::simulator) fn connector_profile(
+    &self,
+    connector: u16,
+  ) -> Option<&StoredChargingProfile> {
+    self
+      .connectors
+      .get(&connector)?
+      .transaction_profile()
+      .or_else(|| {
+        // The connector-specific default wins a 1.6 tie. OCPP 2.x rejects
+        // equal levels across scopes when installing distinct defaults.
+        [0, connector]
+          .into_iter()
+          .filter_map(|id| self.default_profiles.get(&id))
+          .max_by_key(|profile| profile.stack_level)
+      })
+  }
+
+  /// Selects the grid or connector schedule in its native unit.
   pub(in crate::simulator) fn composite_schedule_limit(
     &self,
     connector: u16,
     requested_unit: Option<ChargingRateUnit>,
   ) -> Option<(f64, ChargingRateUnit)> {
-    let limit = self.connectors.get(&connector)?.offered_limit?;
-    let profile = self.charging_profiles.get(&connector)?;
-    let unit = Self::profile_charging_rate_unit(&profile.payload).ok()?;
-    if requested_unit.is_some_and(|requested| requested != unit) {
+    let (limit, unit) = if connector == 0 {
+      self.grid_schedule_limit()?
+    } else {
+      self.connector_schedule_limit(connector)?
+    };
+    requested_unit
+      .is_none_or(|requested| requested == unit)
+      .then_some((limit, unit))
+  }
+
+  /// Sums the effective allocations, including defaults on idle connectors.
+  fn grid_schedule_limit(&self) -> Option<(f64, ChargingRateUnit)> {
+    let mut unit = None;
+    let mut total = 0.0;
+    let mut tenths = 0.0;
+    for &id in self.connectors.keys() {
+      let (limit, connector_unit) = self.connector_schedule_limit(id)?;
+      // A nonpositive legacy limit suspends the EVSE. No energy is
+      // exported to offset the allocation to another connector.
+      let limit = limit.max(0.0);
+      if unit
+        .replace(connector_unit)
+        .is_some_and(|old| old != connector_unit)
+      {
+        return None;
+      }
+      // Connector allocations already fit the wire precision. Sum their
+      // tenths as whole numbers so 0.1 + 0.2 is reported as 0.3.
+      if self.config.protocol != OcppVersion::V2_1 && limit.fract() != 0.0 {
+        tenths += (limit * 10.0).round();
+      } else {
+        total += limit;
+      }
+    }
+    if tenths != 0.0 {
+      let scaled = total * 10.0;
+      total = if scaled.is_finite() {
+        (scaled + tenths) / 10.0
+      } else {
+        total + tenths / 10.0
+      };
+    }
+    if let Some(cap) = &self.station_max_profile {
+      total = total.min(self.wire_charging_limit(cap));
+    }
+    total.is_finite().then_some((total, unit?))
+  }
+
+  /// Combines the connector limit with its reserved share of the maximum.
+  fn connector_schedule_limit(
+    &self,
+    connector: u16,
+  ) -> Option<(f64, ChargingRateUnit)> {
+    if !self.connectors.contains_key(&connector) {
       return None;
     }
-    Some((limit, unit))
+    let local = self
+      .connector_profile(connector)
+      .map(|profile| (self.wire_charging_limit(profile), profile.unit));
+    if let Some(cap) = &self.station_max_profile {
+      let count = f64::from(self.config.connectors);
+      // Reserve an equal share per physical connector. Round down to a
+      // tenth for wire schedules; very large floats already have no fraction.
+      let share = if cap.tenths.is_finite() {
+        (cap.tenths / count).floor() / 10.0
+      } else {
+        cap.limit / count
+      };
+      Some((local.map_or(share, |(limit, _)| limit.min(share)), cap.unit))
+    } else {
+      local
+    }
   }
 
-  /// Reads the first schedule's rate unit, defaulting to watts when omitted.
-  fn profile_charging_rate_unit(profile: &Value) -> Result<ChargingRateUnit> {
-    let schedule =
-      profile.get("chargingSchedule").map_or(profile, |schedule| {
-        schedule
-          .as_array()
-          .and_then(|items| items.first())
-          .unwrap_or(schedule)
-      });
-    let Some(value) = schedule.get("chargingRateUnit") else {
-      // Minimal non-strict profiles retain the historical watt default.
-      return Ok(ChargingRateUnit::W);
-    };
-    value
-      .as_str()
-      .and_then(ChargingRateUnit::parse)
-      .ok_or_else(|| anyhow!("chargingRateUnit must be A or W."))
-  }
-
-  /// Extracts the first charging limit value from supported profile shapes.
-  pub(in crate::simulator) fn extract_profile_limit(
-    profile: &Value,
-  ) -> Option<f64> {
-    let path = profile
-      .get("chargingSchedule")
-      .and_then(Value::as_object)
-      .and_then(|value| value.get("chargingSchedulePeriod"))
-      .and_then(Value::as_array)
-      .and_then(|value| value.first())
-      .and_then(|value| value.get("limit"));
-    if let Some(limit) = path {
-      return Self::extract_limit_value(limit);
+  /// Rounds down to the active protocol's precision without changing the
+  /// stored profile. Integral values can be too large to scale by ten.
+  fn wire_charging_limit(&self, profile: &StoredChargingProfile) -> f64 {
+    if self.config.protocol == OcppVersion::V2_1 {
+      // A retained negative legacy limit represents suspended charging.
+      return profile.limit.max(0.0);
     }
-
-    let path = profile
-      .get("chargingSchedule")
-      .and_then(Value::as_array)
-      .and_then(|value| value.first())
-      .and_then(Value::as_object)
-      .and_then(|value| value.get("chargingSchedulePeriod"))
-      .and_then(Value::as_array)
-      .and_then(|value| value.first())
-      .and_then(|value| value.get("limit"));
-    if let Some(limit) = path {
-      return Self::extract_limit_value(limit);
+    if !profile.tenths.is_finite() {
+      return profile.limit;
     }
-
-    let path = profile
-      .get("chargingSchedulePeriod")
-      .and_then(Value::as_array)
-      .and_then(|value| value.first())
-      .and_then(|value| value.get("limit"));
-    if let Some(limit) = path {
-      return Self::extract_limit_value(limit);
-    }
-
-    None
-  }
-
-  /// Parses a finite charging limit from a JSON number or numeric string.
-  pub(in crate::simulator) fn extract_limit_value(
-    value: &Value,
-  ) -> Option<f64> {
-    value
-      .as_f64()
-      .or_else(|| value.as_str()?.parse().ok())
-      .filter(|limit| limit.is_finite())
+    profile.tenths / 10.0
   }
 }

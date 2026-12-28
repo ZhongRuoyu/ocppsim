@@ -145,6 +145,7 @@ async fn capture_inbound_call_response_with_events(
     in_memory_ws_pair().await;
   let (mut simulator, mut ui_rx) =
     simulator_for_tests_with_protocol_and_ui(protocol);
+  simulator.connected = true;
   simulator.config.strict = strict;
   simulator
     .handle_incoming_call(&mut write, "test-message", action, payload)
@@ -1196,7 +1197,7 @@ async fn remote_authorization_holds_its_connector_until_resolved() {
 }
 
 #[tokio::test]
-async fn remote_starts_reject_non_finite_limits_before_side_effects() {
+async fn remote_starts_reject_invalid_profiles_before_side_effects() {
   async fn assert_rejected(station: &mut Engine, action: &str, request: Value) {
     let (mut write, _read, _server_write, mut server_read) =
       in_memory_ws_pair().await;
@@ -1210,51 +1211,57 @@ async fn remote_starts_reject_non_finite_limits_before_side_effects() {
       panic!("expected CALLRESULT frame");
     };
     assert_eq!(payload, json!({"status": "Rejected"}));
-    assert!(station.charging_profiles.is_empty());
-    assert_eq!(station.connectors[&1].offered_limit, None);
+    assert_no_charging_profiles(station);
   }
 
-  let profile = json!({"chargingSchedulePeriod": [{"limit": "NaN"}]});
-  for authorize in ["true", "false"] {
-    let mut station = simulator_for_tests();
-    assert_eq!(
-      station.set_configuration_value(
-        ConfigurationKey::AuthorizeRemoteTxRequests,
-        authorize,
-        ConfigurationOrigin::Local,
-      ),
-      ResponseStatus::Accepted
-    );
-    let request = json!({
-      "idTag": "REMOTE", "connectorId": 1, "chargingProfile": profile
-    });
-    assert_rejected(&mut station, "RemoteStartTransaction", request).await;
-    assert!(station.queue.is_empty());
-    assert!(station.connectors[&1].transaction.is_none());
-  }
-  for protocol in v2_x_protocols() {
-    let mut station = simulator_for_tests_with_protocol(protocol);
-    let request = json!({
-      "evseId": 1, "remoteStartId": 12,
-      "idToken": {"idToken": "REMOTE", "type": "Central"},
-      "chargingProfile": profile
-    });
-    let action = "RequestStartTransaction";
-    assert_rejected(&mut station, action, request.clone()).await;
-    assert!(station.queue.is_empty());
-    assert!(station.connectors[&1].transaction.is_none());
+  for profile in [
+    json!({"chargingSchedulePeriod": [{"limit": "NaN"}]}),
+    json!({"chargingProfilePurpose": "TxDefaultProfile",
+      "chargingSchedulePeriod": [{"limit": 0}]}),
+    json!({"chargingProfilePurpose": "TxProfile", "transactionId": 1,
+      "chargingSchedulePeriod": [{"limit": 0}]}),
+  ] {
+    for authorize in ["true", "false"] {
+      let mut station = simulator_for_tests();
+      assert_eq!(
+        station.set_configuration_value(
+          ConfigurationKey::AuthorizeRemoteTxRequests,
+          authorize,
+          ConfigurationOrigin::Local,
+        ),
+        ResponseStatus::Accepted
+      );
+      let request = json!({
+        "idTag": "REMOTE", "connectorId": 1, "chargingProfile": profile
+      });
+      assert_rejected(&mut station, "RemoteStartTransaction", request).await;
+      assert!(station.queue.is_empty());
+      assert!(station.connectors[&1].transaction.is_none());
+    }
+    for protocol in v2_x_protocols() {
+      let mut station = simulator_for_tests_with_protocol(protocol);
+      let request = json!({
+        "evseId": 1, "remoteStartId": 12,
+        "idToken": {"idToken": "REMOTE", "type": "Central"},
+        "chargingProfile": profile
+      });
+      let action = "RequestStartTransaction";
+      assert_rejected(&mut station, action, request.clone()).await;
+      assert!(station.queue.is_empty());
+      assert!(station.connectors[&1].transaction.is_none());
 
-    station
-      .start_transaction(1, "LOCAL".into(), false, None, true)
-      .unwrap();
-    let original = station.queue[0].payload.clone();
-    assert_rejected(&mut station, action, request).await;
-    assert_eq!(station.queue.len(), 1);
-    assert_eq!(station.queue[0].payload, original);
-    let tx = station.connectors[&1].transaction.as_ref().unwrap();
-    assert_eq!(tx.id_token, "LOCAL");
-    assert_eq!(tx.remote_start_id, None);
-    assert_eq!(tx.seq_no, 1);
+      station
+        .start_transaction(1, "LOCAL".into(), false, None, true)
+        .unwrap();
+      let original = station.queue[0].payload.clone();
+      assert_rejected(&mut station, action, request).await;
+      assert_eq!(station.queue.len(), 1);
+      assert_eq!(station.queue[0].payload, original);
+      let tx = station.connectors[&1].transaction.as_ref().unwrap();
+      assert_eq!(tx.id_token, "LOCAL");
+      assert_eq!(tx.remote_start_id, None);
+      assert_eq!(tx.seq_no, 1);
+    }
   }
 }
 
@@ -1284,7 +1291,7 @@ async fn remote_start_v1_6_rejects_invalid_profile_before_authorize() {
   };
   assert_eq!(payload["status"], json!(ResponseStatus::Rejected.as_str()));
   assert!(simulator.queue.is_empty());
-  assert!(simulator.charging_profiles.is_empty());
+  assert_no_charging_profiles(&simulator);
   assert!(
     simulator
       .connectors
@@ -1336,7 +1343,7 @@ async fn remote_start_v1_6_rejects_invalid_profile_before_immediate_start() {
   };
   assert_eq!(payload["status"], json!(ResponseStatus::Rejected.as_str()));
   assert!(simulator.queue.is_empty());
-  assert!(simulator.charging_profiles.is_empty());
+  assert_no_charging_profiles(&simulator);
   assert!(
     simulator
       .connectors
@@ -1467,7 +1474,9 @@ async fn remote_start_v1_6_applies_charging_profile_after_authorize() {
       connector: 1,
       id_token,
       charging_profile: Some(queued_profile),
-    } if id_token == "TOKEN" && queued_profile == &profile
+    } if id_token == "TOKEN" && queued_profile.target == 1
+       && queued_profile.id == Some(1)
+       && queued_profile.matches_criteria(OcppVersion::V1_6, Some("TxProfile"), Some(0))
   ));
 
   simulator
@@ -1479,15 +1488,15 @@ async fn remote_start_v1_6_applies_charging_profile_after_authorize() {
     )
     .expect("remote-start authorization should apply");
 
-  assert_eq!(simulator.charging_profiles[&1].target, 1);
-  assert_eq!(simulator.charging_profiles[&1].payload, profile);
-  assert_eq!(
-    simulator
-      .connectors
-      .get(&1)
-      .and_then(|item| item.offered_limit),
-    Some(0.0)
-  );
+  let stored = simulator.connector_profile(1).unwrap();
+  assert_eq!(stored.target, 1);
+  assert!(stored.matches_criteria(
+    OcppVersion::V1_6,
+    Some("TxProfile"),
+    Some(0)
+  ));
+  assert_eq!(stored.id, Some(1));
+  assert_eq!(stored.limit, 0.0);
   assert_eq!(
     simulator
       .connectors
@@ -1640,6 +1649,7 @@ async fn request_start_v2_x_applies_charging_profile() {
       "chargingSchedule": [
         {
           "id": 1,
+          "startSchedule": now_timestamp(),
           "chargingRateUnit": "A",
           "chargingSchedulePeriod": [
             { "startPeriod": 0, "limit": 0 }
@@ -1666,15 +1676,10 @@ async fn request_start_v2_x_applies_charging_profile() {
       panic!("expected CALLRESULT frame");
     };
     assert_eq!(payload["status"], json!(ResponseStatus::Accepted.as_str()));
-    assert_eq!(simulator.charging_profiles[&1].target, 1);
-    assert_eq!(simulator.charging_profiles[&1].payload, profile);
-    assert_eq!(
-      simulator
-        .connectors
-        .get(&1)
-        .and_then(|item| item.offered_limit),
-      Some(0.0)
-    );
+    let stored = simulator.connector_profile(1).unwrap();
+    assert_eq!(stored.target, 1);
+    assert!(stored.matches_criteria(protocol, Some("TxProfile"), Some(0)));
+    assert_eq!(stored.limit, 0.0);
     assert_eq!(
       simulator
         .connectors
@@ -1729,7 +1734,7 @@ async fn request_start_v2_x_rejects_invalid_profile_before_start() {
     };
     assert_eq!(payload["status"], json!(ResponseStatus::Rejected.as_str()));
     assert!(simulator.queue.is_empty());
-    assert!(simulator.charging_profiles.is_empty());
+    assert_no_charging_profiles(&simulator);
     assert!(
       simulator
         .connectors
@@ -2839,7 +2844,7 @@ fn stored_charging_profile_filters_preserve_wire_precision() {
     )
     .unwrap();
     assert!(station.apply_set_charging_profile(1, &profile).is_err());
-    assert!(station.charging_profiles.is_empty());
+    assert_no_charging_profiles(&station);
     profile["stackLevel"] = serde_json::from_str("9007199254740993.0").unwrap();
     station.apply_set_charging_profile(1, &profile).unwrap();
     for (id, expected) in [
@@ -2926,7 +2931,7 @@ async fn non_strict_mode_rejects_set_charging_profile_without_limit_v1_6() {
     panic!("expected CALLERROR frame");
   };
   assert_eq!(code, "FormationViolation");
-  assert!(!simulator.charging_profiles.contains_key(&1));
+  assert!(simulator.connector_profile(1).is_none());
 }
 
 #[tokio::test]
@@ -2954,7 +2959,7 @@ async fn non_strict_mode_rejects_set_charging_profile_without_limit_v2_x() {
       panic!("expected CALLERROR frame");
     };
     assert_eq!(code, format_violation_code(protocol));
-    assert!(!simulator.charging_profiles.contains_key(&1));
+    assert!(simulator.connector_profile(1).is_none());
   }
 }
 

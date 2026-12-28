@@ -5,11 +5,11 @@ use super::super::payloads::{
   DataTransferResponse, GetCompositeScheduleV1_6Response,
   GetConfigurationV1_6Response, GetDiagnosticsV1_6Response, to_value,
 };
-use super::super::support::payload_integer;
+use super::super::types::StoredChargingProfile;
 use super::super::{
   ChargingRateUnit, ConfigurationKey, ConfigurationOrigin, Engine, LogLevel,
-  ResponseStatus, Result, Value, anyhow, now_timestamp, required_i64_field,
-  required_string_field,
+  PendingContext, ResponseStatus, Result, Value, anyhow, now_timestamp,
+  required_i64_field, required_string_field,
 };
 use super::request::{
   AvailabilityRequest, CancelReservationRequest,
@@ -186,6 +186,39 @@ impl Engine {
     self.apply_set_charging_profile(request.connector, &request.profile)
   }
 
+  /// A new installation supersedes the same ID on earlier remote starts.
+  pub(super) fn supersede_pending_profile_v1_6(
+    &mut self,
+    profile: &StoredChargingProfile,
+  ) {
+    if let Some(id) = profile.id {
+      self.clear_pending_profiles_v1_6(|stored| stored.id == Some(id));
+    }
+  }
+
+  /// Clears pending limits while keeping the authorization and connector hold.
+  pub(super) fn clear_pending_profiles_v1_6(
+    &mut self,
+    matches: impl Fn(&StoredChargingProfile) -> bool,
+  ) -> bool {
+    if self.config.protocol != crate::OcppVersion::V1_6 {
+      return false;
+    }
+    let calls = self.pending.iter_mut().map(|pending| &mut pending.call);
+    let mut cleared = false;
+    for call in calls.chain(&mut self.queue) {
+      if let PendingContext::RemoteStartAuthorizeV1_6 {
+        charging_profile, ..
+      } = &mut call.context
+        && charging_profile.as_ref().is_some_and(&matches)
+      {
+        *charging_profile = None;
+        cleared = true;
+      }
+    }
+    cleared
+  }
+
   /// Handles `ClearChargingProfile.req` for matching connector/profile data.
   pub(in crate::simulator) fn clear_charging_profile_v1_6(
     &mut self,
@@ -195,21 +228,18 @@ impl Engine {
     if payload.get("id").is_some() {
       let id = required_i64_field(payload, "id")?;
       return Ok(self.clear_charging_profiles_matching(None, |profile| {
-        profile.get("chargingProfileId").and_then(payload_integer) == Some(id)
+        profile.id == Some(id)
       }));
     }
 
     let criteria = ClearChargingProfileCriteriaV1_6::parse(payload)?;
     Ok(
       self.clear_charging_profiles_matching(criteria.connector, |profile| {
-        criteria.purpose.as_deref().is_none_or(|purpose| {
-          profile
-            .get("chargingProfilePurpose")
-            .and_then(Value::as_str)
-            == Some(purpose)
-        }) && criteria.stack_level.is_none_or(|level| {
-          profile.get("stackLevel").and_then(payload_integer) == Some(level)
-        })
+        profile.matches_criteria(
+          crate::OcppVersion::V1_6,
+          criteria.purpose.as_deref(),
+          criteria.stack_level,
+        )
       }),
     )
   }

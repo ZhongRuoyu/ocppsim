@@ -686,15 +686,86 @@ It returns `UnlockFailed` when a transaction is active and does not implement
 the transaction-stop sequence required by the complete unlock workflow.
 Stop the transaction and wait for its acknowledgement before requesting unlock.
 
-Smart charging is an effective-limit simulation, not a full profile engine.
-One profile is stored per connector.
-The first supported limit in the stored profile drives connector suspension and
-composite schedule output.
-Charging profiles supplied with accepted `RemoteStartTransaction` and
-`RequestStartTransaction` requests are applied through the same simplified
-store.
-A connector with no stored profile returns `Rejected` for composite schedule
-requests.
+Smart charging stores one station maximum, one default per installation target,
+and one temporary `TxProfile` per active transaction.
+A default installed at target zero applies to existing and future connectors.
+The higher stack level wins between station and connector defaults.
+OCPP 1.6 gives the connector priority on a tie.
+OCPP 2.x rejects distinct defaults at the same level across overlapping
+station and EVSE scopes.
+A transaction profile overrides the connector default until it is cleared,
+the start is canceled, or the transaction ends.
+The first connector event for a remote start includes the effect of the
+transaction profile, even when it reverses the default charging phase.
+`SetChargingProfile` replaces a known profile ID across all scopes, including
+defaults hidden by an active transaction.
+In OCPP 1.6, it also supersedes an older profile with the same ID on a
+remote start awaiting authorization.
+A remote start can reuse its own transaction's profile ID.
+The simulator rejects IDs held by a station maximum, a default, another
+transaction or a pending authorization before accepting a remote start.
+Canceling a start therefore cannot remove another connector's limit.
+Clearing by ID or matching criteria also removes pending profiles from
+queued and in-flight authorizations without canceling the starts.
+The start can still complete under the new charging limits.
+Changes to a default with a different ID take effect when the override ends.
+Failed or uncertain stops retain the transaction and its profile.
+
+Install `ChargePointMaxProfile` (1.6) or `ChargingStationMaxProfile` (2.x)
+at target zero.
+The simulator splits this nonnegative maximum equally among all configured
+connectors and rounds each share down to a tenth of a watt or ampere.
+Rounding uses the supplied decimal digits so a value just below a cutoff
+cannot cross it during floating-point conversion.
+Unused shares remain reserved for their connectors.
+The smaller of the connector's share and its own profile limit determines
+its composite schedule and charging state.
+OCPP 1.6 and 2.0.1 round each effective limit down to a tenth before
+applying it and summing the grid schedule.
+Switching back to OCPP 2.1 restores the stored profile's precision.
+Changing the connector count recalculates the shares.
+A station maximum and its connector profiles must use the same unit,
+including hidden defaults and accepted remote starts awaiting authorization.
+An incompatible installation is rejected before any profile or transaction
+changes.
+
+`SetChargingProfile` requires an active transaction on a positive connector
+or EVSE for `TxProfile`.
+The transaction ID must match in OCPP 2.x and, when supplied, in OCPP 1.6.
+OCPP 2.x compares transaction IDs without regard to ASCII case.
+Profiles supplied with `RemoteStartTransaction` and `RequestStartTransaction`
+must omit the transaction ID and use the `TxProfile` purpose.
+In non-strict mode, an omitted purpose is `TxProfile` for a remote start and
+`TxDefaultProfile` for `SetChargingProfile`. An omitted stack level is zero.
+These effective values also apply when replacing or clearing a profile.
+The CSMS can install a maximum, a default, or a transaction profile.
+The simulator rejects `PriorityCharging`, `LocalGeneration`, and CSMS-supplied
+`ChargingStationExternalConstraints`.
+
+The simulator validates every period before replacing a profile, starting
+a transaction or assigning a remote start to an existing session.
+Only the first limit drives the simulation.
+Period offsets must start at zero and increase strictly.
+The simulator accepts one schedule because it does not negotiate ISO 15118
+schedule alternatives.
+In OCPP 2.x, absolute and recurring schedules require `startSchedule`,
+relative schedules must omit it, and station maxima cannot be relative.
+An explicit `phaseToUse` requires a single phase.
+
+In OCPP 2.1, setpoints are checked against the supplied charging and
+discharging limits using the exact decimal values.
+The simulator rejects dynamic profiles and their update fields, local-time
+schedules, positive randomized delays, `limitAtSoC`, and EVSE sleep.
+It supports only the default `ChargingOnly` operation mode and a single
+charging limit per period, without separate L2 or L3 limits or setpoints.
+Explicit `false` flags and a zero randomized delay leave these options off.
+
+A connector with neither a profile nor a station maximum returns
+`Rejected` for composite schedule requests.
+A composite schedule at target zero sums the effective allocations of all
+configured connectors, including defaults on idle connectors.
+The grid query returns `Rejected` if any connector lacks a schedule, units
+differ, or the total cannot be represented.
 Composite schedules retain the effective profile's `A` or `W` unit.
 Requests for a different unit return `Rejected`; voltage and phase assumptions
 for conversion are not modeled.
@@ -702,16 +773,22 @@ Minimal non-strict profiles that omit the unit retain the simulator's `W`
 default.
 Non-strict mode accepts numeric strings for the effective limit.
 The limit must be finite, including when supplied with a remote start.
+OCPP 2.1 rejects negative charging limits.
+In 1.6 and 2.0.1, a negative connector limit suspends charging and contributes
+zero to the grid total because the simulator does not model discharge.
+After a switch to 2.1, a retained negative legacy limit contributes zero to
+connector and grid schedules.
 OCPP 1.6 `GetCompositeSchedule` rejects invalid `chargingRateUnit` values with
 CALLERROR `PropertyConstraintViolation`.
 A stored limit of `0` is different from no profile: it is accepted and drives
 the connector into a suspended state while the transaction remains active.
-Stored limits apply when a later transaction starts and when a failed stop
-restores the active state.
+Only persistent limits carry over to a later transaction.
+Installing or clearing a governing profile reapplies the effective limit,
+even when the previous and current profiles specify the same value.
 Changing a limit during a stop updates the phase to restore on failure.
 It leaves the visible stop, vehicle suspension, or service condition intact.
-`ClearChargingProfile` honors connector or EVSE, profile ID, purpose, and stack
-level filters against that simplified store.
+`ClearChargingProfile` checks connector or EVSE, profile ID, purpose, and
+stack level filters against the stored profiles.
 A zero connector or EVSE ID matches only profiles set for the whole station.
 A positive ID matches only profiles installed for that connector, including
 remote-start profiles.
@@ -719,8 +796,9 @@ Omit the connector or EVSE ID to match both scopes.
 An explicit profile ID (`id` in 1.6 or `chargingProfileId` in 2.x) takes
 precedence over every filter.
 An unknown ID returns `Unknown` without clearing other profiles.
-It does not model profile stacking, recurrency, validity windows, phase
-constraints, sales tariff data, or time-based schedule precedence.
+The simulator does not model multiple stack levels at one target,
+recurrency, validity windows, phase constraints, sales tariff data, or
+time-based schedule precedence.
 
 For OCPP 2.0.1 and OCPP 2.1, each local connector is represented as one EVSE
 with `connectorId = 1`.

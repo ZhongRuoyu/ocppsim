@@ -180,9 +180,19 @@ Heartbeat commands, startup settings, configuration writes, and boot responses
 share the same positive interval bounds; startup settings additionally accept 0
 to disable the timer.
 
-Smart charging stores one effective profile per connector.
-The simulator applies the first supported limit value to connector state and
-composite schedules.
+Defaults are stored by installation target.
+A station default remains available when the connector count changes.
+A transaction's `TxProfile` overrides that default and expires with the
+transaction.
+The station stores its maximum separately and divides it among all configured
+connectors.
+Connector state and composite schedules use the same capped limit.
+`SetChargingProfile` replaces an existing profile with the same ID before
+the engine reports any connector transitions.
+A remote start can replace only its own transaction's override.
+Pending OCPP 1.6 authorizations hold validated profiles with the same scope
+and identity used for installation, replacement and clearing.
+The engine publishes an online start after applying its remote profile.
 Support limits for starts, boot gating, reservations, smart charging, and
 composite schedules are documented in [`ocpp-support.md`](ocpp-support.md).
 
