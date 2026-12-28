@@ -903,11 +903,10 @@ impl Engine {
         ),
       );
     }
-    let cp_id = self.config.cp_id.as_deref().unwrap_or("unknown");
     let filename = if normalize_identifier(log_type) == "securitylog" {
-      format!("security-{cp_id}.log")
+      self.upload_filename("security-", ".log")
     } else {
-      format!("log-{cp_id}.txt")
+      self.upload_filename("log-", ".txt")
     };
     Ok(to_value(&GetLog_V2_X_Response {
       status: ResponseStatus::Accepted.as_str(),
@@ -1096,6 +1095,18 @@ impl Engine {
         let kind = role.inventory_type(self.config.protocol)?;
         Some((kind.as_str(), hash))
       })
+  }
+
+  /// Fits the station ID between the fixed parts of an OCPP upload filename.
+  pub(in crate::simulator) fn upload_filename(
+    &self,
+    prefix: &str,
+    suffix: &str,
+  ) -> String {
+    let id = self.config.cp_id.as_deref().unwrap_or("unknown");
+    // String precision counts Unicode scalar values, as does JSON Schema.
+    let limit = 255 - prefix.chars().count() - suffix.chars().count();
+    format!("{prefix}{id:.limit$}{suffix}")
   }
 
   /// Checks the location's scheme against the configured transfer protocols.

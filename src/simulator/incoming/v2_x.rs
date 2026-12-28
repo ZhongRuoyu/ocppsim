@@ -71,8 +71,7 @@ impl Engine {
         filename: None,
       }));
     }
-    let cp_id = self.config.cp_id.as_deref().unwrap_or("unknown");
-    let filename = format!("log-{cp_id}.txt");
+    let filename = self.upload_filename("log-", ".txt");
     Ok(to_value(&GetLog_V2_X_Response {
       status: ResponseStatus::Accepted.as_str(),
       filename: Some(&filename),

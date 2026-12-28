@@ -24,6 +24,57 @@ fn supported_v2_x_inbound_responses_validate_against_schemas() {
   });
 }
 
+#[test]
+fn upload_filenames_preserve_affixes_within_the_schema_limit() {
+  use OcppVersion::{V1_6, V2_0_1, V2_1};
+
+  for (protocol, kind, prefix, suffix) in [
+    (V1_6, "GetDiagnostics", "diagnostics-", ".log"),
+    (V1_6, "SecurityLog", "security-", ".log"),
+    (V1_6, "DiagnosticsLog", "log-", ".txt"),
+    (V2_0_1, "SecurityLog", "log-", ".txt"),
+    (V2_1, "DiagnosticsLog", "log-", ".txt"),
+  ] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    let dir = if protocol == V1_6 {
+      "schemas/1.6"
+    } else {
+      v2_x_schema_dir(protocol)
+    };
+    let limit = 255 - prefix.len() - suffix.len();
+    for length in [4, limit - 1, limit, limit + 1, 4096] {
+      let id = "a\u{10437}"
+        .chars()
+        .cycle()
+        .take(length)
+        .collect::<String>();
+      station.config.cp_id = Some(id.clone());
+      let (schema, field, response) = if kind == "GetDiagnostics" {
+        let response = station
+          .get_diagnostics_v1_6(&json!({"location":"https://example.test"}))
+          .unwrap();
+        ("GetDiagnosticsResponse.json", "fileName", response)
+      } else {
+        let request = json!({
+          "requestId": 1,
+          "logType": kind,
+          "log": {"remoteLocation": "https://example.test"}
+        });
+        let response = match protocol {
+          V1_6 => station.get_log_v1_6(&request),
+          _ => station.get_log_v2_x(&request),
+        }
+        .unwrap();
+        ("GetLogResponse.json", "filename", response)
+      };
+      assert_schema_valid(&schema_path(dir, schema), &response);
+      let expected = id.chars().take(limit).collect::<String>();
+      assert_eq!(response[field], format!("{prefix}{expected}{suffix}"));
+      assert_eq!(station.config.cp_id.as_ref(), Some(&id));
+    }
+  }
+}
+
 fn assert_supported_v2_x_inbound_responses_validate(
   mut simulator: Engine,
   schema_dir: &str,

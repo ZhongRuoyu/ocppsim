@@ -701,6 +701,8 @@ OCPP 2.x `UnlockConnector` requests for other `connectorId` values return
 `Reset`, diagnostics, firmware, and log retrieval requests are simulated
 success flows.
 They do not reboot the process, upload files, or download firmware.
+Generated diagnostics and log filenames preserve their prefix and extension
+and shorten the station ID as needed to fit the 255-character limit.
 If the outbound queue cannot hold the complete progress sequence, the
 simulator rejects log and firmware requests and returns no filename for
 OCPP 1.6 diagnostics.

@@ -128,8 +128,7 @@ impl Engine {
     {
       return Ok(to_value(&GetDiagnosticsV1_6Response { file_name: None }));
     }
-    let cp_id = self.config.cp_id.as_deref().unwrap_or("unknown");
-    let filename = format!("diagnostics-{cp_id}.log");
+    let filename = self.upload_filename("diagnostics-", ".log");
     Ok(to_value(&GetDiagnosticsV1_6Response {
       file_name: Some(&filename),
     }))
