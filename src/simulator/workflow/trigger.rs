@@ -2,7 +2,7 @@
 
 use super::super::{
   BootReason, CertificateType, Engine, ExtendedTriggerMessage_V1_6,
-  OcppVersion, ResponseStatus, Result, TransactionEventRequest,
+  OcppVersion, PendingContext, ResponseStatus, Result, TransactionEventRequest,
   TransactionTriggerReason, TriggerMessage_V1_6, TriggerMessage_V2_X,
   TxEventType,
 };
@@ -197,7 +197,7 @@ impl Engine {
     Ok(())
   }
 
-  /// Queues updates only for online starts without an outstanding end event.
+  /// Admits triggered updates only if the entire batch can be sent.
   fn enqueue_triggered_transaction_events(
     &mut self,
     connector: Option<u16>,
@@ -218,8 +218,23 @@ impl Engine {
         targets.push((id, tx.local_id));
       }
     }
-    // Check the batch before allocating any transaction sequence numbers.
-    if !self.has_outbound_queue_capacity(targets.len()) {
+    if targets.is_empty() || !self.has_outbound_queue_capacity(targets.len()) {
+      return Ok(());
+    }
+    // A failed start cancels its updates. F06.FR.10 requires every
+    // accepted report, so check the batch before reserving any sequence
+    // numbers. The connector range yields targets in order.
+    if self.outstanding_calls().any(|call| {
+      matches!(
+        call.context,
+        PendingContext::TxEvent {
+          connector,
+          local_tx_id,
+          event_type: TxEventType::Started,
+          ..
+        } if targets.binary_search(&(connector, local_tx_id)).is_ok()
+      )
+    }) {
       return Ok(());
     }
     for (connector_id, local_tx_id) in targets {

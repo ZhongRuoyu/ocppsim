@@ -493,17 +493,20 @@ impl Engine {
     local_tx_id: u64,
     event_type: TxEventType,
   ) -> Result<()> {
-    let uncertain = self
+    // Pending and uncertain stops both block updates. Only an end retry
+    // needs to check the queue, since retries preserve an uncertain stop.
+    let stopping = self
       .connector_ref(connector)?
       .transaction
       .as_ref()
       .is_some_and(|tx| {
-        tx.local_id == local_tx_id && tx.stop == StopState::Uncertain
+        tx.local_id == local_tx_id && tx.stop != StopState::Idle
       });
     let reason = if self.has_local_only_transaction(connector) {
       "started offline"
-    } else if self.transaction_end_pending(connector, local_tx_id)
-      || (uncertain && event_type != TxEventType::Ended)
+    } else if stopping
+      && (event_type != TxEventType::Ended
+        || self.transaction_end_pending(connector, local_tx_id))
     {
       "is already ending"
     } else {

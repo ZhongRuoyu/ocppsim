@@ -211,6 +211,12 @@ All supported versions reject a trigger if the outbound queue cannot hold
 all requested reports.
 No partial set of connector reports is queued.
 
+For OCPP 2.x, the simulator rejects the entire `TransactionEvent` trigger
+if any requested update depends on a `Started` event still queued or
+awaiting a reply.
+The CSMS can retry after the start succeeds.
+A request for another EVSE is unaffected.
+
 Triggered OCPP 2.x `TransactionEvent` messages include the current
 `transactionInfo.chargingState`.
 An active transaction in the normal `Occupied` state reports `Charging`.
@@ -631,7 +637,7 @@ remains active.
 Once a write begins, the station cannot safely assume the update was lost.
 The station rejects a second remote start while the first is still queued.
 While registration is pending, a triggered transaction event waits behind
-that session's start and any queued remote start update.
+any queued remote start update for that session.
 When a remote start omits a connector or EVSE, the first startable connector is
 chosen.
 

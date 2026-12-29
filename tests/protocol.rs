@@ -3834,8 +3834,7 @@ async fn boot_retry_drains_a_queue_blocked_on_registration() {
   }
 }
 
-/// Verifies that a boot retry unblocks a queued start before its triggered
-/// meter report, even when the outbound queue is full.
+/// Checks trigger admission while a start waits for a successful boot retry.
 async fn check_trigger_behind_queued_start(protocol: OcppVersion) {
   let mut peer = Csms::connect(protocol, 2).await;
   let mut hold = peer.handle.heartbeat().unwrap();
@@ -3868,8 +3867,13 @@ async fn check_trigger_behind_queued_start(protocol: OcppVersion) {
   peer
     .send(json!([2, "sample", "TriggerMessage", trigger]))
     .await;
-  assert_eq!(peer.response("sample").await["status"], "Accepted");
-  assert_eq!(peer.handle.observations().snapshot().queue_depth, 2);
+  let (decision, depth) = if protocol == OcppVersion::V1_6 {
+    ("Accepted", 2)
+  } else {
+    ("Rejected", 1)
+  };
+  assert_eq!(peer.response("sample").await["status"], decision);
+  assert_eq!(peer.handle.observations().snapshot().queue_depth, depth);
 
   tokio::time::pause();
   tokio::time::advance(Duration::from_secs(60)).await;
@@ -3891,6 +3895,10 @@ async fn check_trigger_behind_queued_start(protocol: OcppVersion) {
       .reply(&request, accepted_start_response(protocol))
       .await;
     start.wait_for(DEADLINE).await.unwrap().unwrap();
+    peer
+      .send(json!([2, "retry", "TriggerMessage", trigger]))
+      .await;
+    assert_eq!(peer.response("retry").await["status"], "Accepted");
     let sample = peer.call("TransactionEvent").await;
     assert_eq!(sample[3]["eventType"], "Updated");
     assert_eq!(sample[3]["seqNo"], 2);
@@ -4016,6 +4024,13 @@ async fn an_uncertain_stop_allows_retry_but_no_later_transaction_updates() {
     peer.call("Heartbeat").await;
     let mut retry = peer.handle.stop_transaction(1, None).unwrap();
     peer.wait_queued(retry.id()).await;
+    if protocol != OcppVersion::V1_6 {
+      // An uncertain stop permits just one outstanding end retry.
+      let mut duplicate = peer.handle.stop_transaction(1, None).unwrap();
+      let error = wait_operation(&mut duplicate).await.unwrap_err();
+      assert_eq!(error.kind(), ErrorKind::Unavailable);
+      assert_eq!(error.delivery(), Delivery::NotSent);
+    }
     peer.handle.disconnect().unwrap().wait().await.unwrap();
     assert_eq!(
       retry.wait().await.unwrap_err().delivery(),
@@ -4382,6 +4397,50 @@ async fn unsolicited_remote_transactions_are_typed_uncorrelated_and_redacted() {
   let diagnostics = format!("{history:?}");
   assert!(!diagnostics.contains("private-remote-token"));
   assert!(!diagnostics.contains(password));
+}
+
+#[tokio::test]
+async fn a_pending_start_blocks_only_transaction_triggers_that_include_it() {
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let settings = SimulatorSettings::builder()
+      .protocol(protocol)
+      .connectors(2);
+    let mut peer = Csms::connect_with(settings, 8).await;
+    let (_, first) = peer.start_local_transaction(protocol).await;
+    let mut start = peer.handle.start_transaction(2, "second").unwrap();
+    let second = peer.call("TransactionEvent").await;
+    assert_eq!(second[3]["evse"]["id"], 2);
+    for (id, evse, decision, depth) in [
+      ("both", None, "Rejected", 0),
+      ("starting", Some(2), "Rejected", 0),
+      ("active", Some(1), "Accepted", 1),
+    ] {
+      let mut payload = json!({"requestedMessage": "TransactionEvent"});
+      if let Some(target) = evse {
+        payload["evse"] = json!({"id": target});
+      }
+      peer.send(json!([2, id, "TriggerMessage", payload])).await;
+      assert_eq!(peer.frame().await, json!([3, id, {"status": decision}]));
+      assert_eq!(peer.handle.observations().snapshot().queue_depth, depth);
+    }
+    peer
+      .send(json!([4, second[1], "GenericError", "", {}]))
+      .await;
+    let error = start.wait_for(DEADLINE).await.unwrap().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Protocol);
+    let update = peer.frame().await;
+    assert_eq!(update[2], "TransactionEvent");
+    assert_eq!(update[3]["evse"]["id"], 1);
+    assert_eq!(update[3]["eventType"], "Updated");
+    assert_eq!(update[3]["triggerReason"], "Trigger");
+    assert_eq!(update[3]["seqNo"], 2);
+    assert_eq!(
+      update[3]["transactionInfo"]["transactionId"],
+      first[3]["transactionInfo"]["transactionId"]
+    );
+    peer.reply(&update, json!({})).await;
+    peer.finish().await;
+  }
 }
 
 #[tokio::test]

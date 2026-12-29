@@ -157,8 +157,8 @@ unavailability reported while the stop was pending.
 An outstanding OCPP 2.x end prevents later updates for that transaction.
 After an uncertain stop only another end is allowed.
 New OCPP 1.6 meter reports omit the transaction ID during that uncertainty.
-A CSMS-triggered update waits for its online start even during pending
-registration.
+The station rejects a `TransactionEvent` trigger if any targeted update would
+depend on a start that can still roll back.
 On disconnect, each transaction can reuse discarded sequence numbers above
 the highest number whose write began.
 

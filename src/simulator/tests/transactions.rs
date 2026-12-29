@@ -296,9 +296,13 @@ fn charging_state_tracks_the_ev_under_a_status_override() {
       // Simulating a reservation does not interrupt an active transfer.
       (ConnectorStatus::Reserved, "Charging"),
     ] {
-      let mut station = simulator_for_tests_with_protocol(protocol);
+      let mut station =
+        pending_v2_x_authorization(protocol, TxEventType::Started);
       station
-        .start_transaction(1, "driver".into(), false, None, true)
+        .handle_call_result(
+          "authorization",
+          &json!({"idTokenInfo": {"status": "Accepted"}}),
+        )
         .unwrap();
       station
         .set_connector_status(1, status.as_str(), false)

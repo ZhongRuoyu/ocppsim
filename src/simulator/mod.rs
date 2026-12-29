@@ -1814,9 +1814,10 @@ impl Engine {
     ) {
       return false;
     }
-    // During Pending a trigger can pass ordinary reports, but the start
-    // and any accepted RemoteStart must reach the CSMS first (F01.FR.25).
-    if call.triggered_by_csms
+    // During Pending a trigger may pass ordinary updates, but the
+    // next event must carry any accepted remote start ID (F01.FR.25).
+    if self.boot_registration_status == BootRegistrationStatus::Pending
+      && call.triggered_by_csms
       && let PendingContext::TxEvent {
         connector,
         local_tx_id,
@@ -1828,13 +1829,10 @@ impl Engine {
         .get(&connector)
         .and_then(|state| state.transaction.as_ref())
       && tx.local_id == local_tx_id
-      && tx.started_online
-      && (tx.highest_attempted_seq_no == 0
-        || (self.boot_registration_status == BootRegistrationStatus::Pending
-          && tx.remote_start_id.is_some()
-          && self
-            .next_queued_transaction_event(connector, local_tx_id)
-            .is_some_and(|(index, _)| self.queue[index].is_remote_start())))
+      && tx.remote_start_id.is_some()
+      && self
+        .next_queued_transaction_event(connector, local_tx_id)
+        .is_some_and(|(index, _)| self.queue[index].is_remote_start())
     {
       return false;
     }
