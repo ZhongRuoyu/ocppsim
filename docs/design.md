@@ -162,11 +162,21 @@ registration.
 On disconnect, each transaction can reuse discarded sequence numbers above
 the highest number whose write began.
 
-`ChangeAvailability` requests that make an active connector inoperative are
-stored as scheduled changes so connector transitions can be resolved after the
-active transaction finishes.
-Availability changes and post-transaction cleanup share connector transition
-helpers, which keeps reservations and scheduled availability coordinated.
+OCPP 2.x tracks `ChangeAvailability` separately for the station, each EVSE,
+and its connector.
+Each connector applies a station request as its own
+transaction permits. New EVSEs inherit the latest station request.
+Restoring one scope leaves any other restrictions in effect.
+An OCPP 1.6 request addresses the physical connector as a whole.
+Repeating an outage across a protocol switch preserves its original scope.
+Connector zero also addresses the independent OCPP 1.6 main controller.
+
+The connector derives its reported status from its phase, local condition,
+administrative restrictions, reservation and transaction state.
+An operator can change the phase under a fault or repair a local outage
+without releasing the cable.
+Service loss ends a reservation.
+Restoring service reveals the current phase without reviving the reservation.
 
 Configuration is stored as a map of OCPP 1.6-style keys.
 OCPP 1.6 exposes that map through `GetConfiguration` and

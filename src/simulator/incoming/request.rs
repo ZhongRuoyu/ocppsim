@@ -2,7 +2,7 @@
 
 #![allow(non_camel_case_types)]
 
-use super::super::connector::OperationalStatus;
+use super::super::connector::{AvailabilityScope, OperationalStatus};
 use super::super::support::payload_integer;
 use super::super::{
   ChargingRateUnit, IdTokenType, OcppVersion, Result, Value, anyhow,
@@ -115,8 +115,8 @@ impl RequestStopTransactionRequest_V2_X {
 pub(super) enum ConnectorTarget {
   /// The request addresses the entire station.
   All,
-  /// The local connector corresponding to one EVSE.
-  One(u16),
+  /// One local connector, retaining the addressed administrative scope.
+  One(u16, AvailabilityScope),
   /// The specified EVSE or physical connector cannot be addressed.
   Unsupported,
 }
@@ -132,7 +132,12 @@ impl ConnectorTarget {
     if id == 0 || connector.is_some_and(|id| id != 1) {
       return Ok(Self::Unsupported);
     }
-    Ok(Self::One(id))
+    let scope = if connector.is_some() {
+      AvailabilityScope::Connector
+    } else {
+      AvailabilityScope::Evse
+    };
+    Ok(Self::One(id, scope))
   }
 }
 
@@ -152,7 +157,7 @@ impl AvailabilityRequest {
     Ok(Self {
       target: match required_u16_field(payload, "connectorId")? {
         0 => ConnectorTarget::All,
-        id => ConnectorTarget::One(id),
+        id => ConnectorTarget::One(id, AvailabilityScope::All),
       },
       target_status: parse_operational_status(requested),
     })

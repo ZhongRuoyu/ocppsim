@@ -48,7 +48,7 @@ mod support;
 mod types;
 
 pub use connector::{ConnectorCondition, ConnectorPhase};
-use connector::{ConnectorState, Service};
+use connector::{ConnectorState, OperationalStatus, Service};
 pub use events::{
   ConfigurationValue, ConnectionState, Connector, Direction, Event, EventKind,
   Events, InstanceId, MessageKind, ObservationError, Observations,
@@ -602,6 +602,7 @@ impl Engine {
       default_profiles: BTreeMap::new(),
       station_max_profile: None,
       controller: Service::default(),
+      station_availability: OperationalStatus::Operative,
       reported_statuses: BTreeMap::new(),
       connectors,
       configuration,
@@ -1280,8 +1281,9 @@ impl Engine {
 
     if count > current {
       for connector in current.saturating_add(1)..=count {
-        self.remember_status(connector, ConnectorStatus::Available);
-        self.connectors.insert(connector, ConnectorState::default());
+        let state = ConnectorState::new(self.station_availability);
+        self.remember_status(connector, state.status());
+        self.connectors.insert(connector, state);
       }
     } else if count < current {
       self.connectors.retain(|connector, _| *connector <= count);

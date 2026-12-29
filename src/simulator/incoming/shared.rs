@@ -1,6 +1,6 @@
 //! Implements request behavior shared across OCPP dialects.
 
-use super::super::connector::OperationalStatus;
+use super::super::connector::{AvailabilityScope, OperationalStatus};
 use super::super::support::payload_integer;
 use super::super::types::{ProfileScope, StoredChargingProfile};
 use super::super::{
@@ -34,9 +34,22 @@ impl Engine {
     let Some(target_status) = request.target_status else {
       return Ok(ResponseStatus::Rejected);
     };
-    let targets = match request.target {
-      ConnectorTarget::All => self.connectors.keys().copied().collect(),
-      ConnectorTarget::One(id) if self.connectors.contains_key(&id) => vec![id],
+    let (targets, scope) = match request.target {
+      ConnectorTarget::All => {
+        let scope = if self.config.protocol == OcppVersion::V1_6 {
+          if target_status == OperationalStatus::Operative {
+            self.station_availability = target_status;
+          }
+          AvailabilityScope::All
+        } else {
+          self.station_availability = target_status;
+          AvailabilityScope::Station
+        };
+        (1..=self.config.connectors, scope)
+      }
+      ConnectorTarget::One(id, scope) if self.connectors.contains_key(&id) => {
+        (id..=id, scope)
+      }
       _ => return Ok(ResponseStatus::Rejected),
     };
 
@@ -45,10 +58,10 @@ impl Engine {
     for connector in targets {
       let state = self.connector_mut(connector)?;
       let busy = state.transaction.is_some();
-      state.request_availability(target_status, busy);
-      if busy {
-        scheduled |= target_status == OperationalStatus::Inoperative;
-      } else {
+      let previous = state.status();
+      state.request_availability(scope, target_status, busy);
+      scheduled |= busy && target_status == OperationalStatus::Inoperative;
+      if state.status() != previous {
         changed.push(connector);
       }
     }
@@ -58,7 +71,7 @@ impl Engine {
       && matches!(request.target, ConnectorTarget::All)
     {
       let previous = self.controller.status();
-      self.controller.request(target_status, scheduled);
+      self.controller.admin.request(target_status, scheduled);
       if self.controller.status() != previous {
         self.enqueue_status_notification(0)?;
       }

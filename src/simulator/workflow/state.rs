@@ -456,13 +456,13 @@ impl Engine {
     let status = state.status();
 
     let controller = self.controller.status();
-    if self.controller.has_pending()
+    if self.controller.admin.has_pending()
       && self
         .connectors
         .values()
         .all(|state| state.transaction.is_none())
     {
-      self.controller.complete();
+      self.controller.admin.complete();
       let current = self.controller.status();
       if current != controller {
         if self.config.protocol == OcppVersion::V1_6 && registered {

@@ -88,44 +88,32 @@ pub(super) enum OperationalStatus {
   Inoperative,
 }
 
-/// Keeps operator input separate from current and deferred CSMS decisions.
+/// Identifies which restrictions a request can change on one connector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AvailabilityScope {
+  /// OCPP 1.6 addresses the physical connector as a whole.
+  All,
+  /// OCPP 2.x station-wide availability.
+  Station,
+  /// OCPP 2.x availability of the EVSE containing the connector.
+  Evse,
+  /// OCPP 2.x availability of the connector itself.
+  Connector,
+}
+
+/// Tracks the present and deferred decision at one administrative scope.
 #[derive(Debug, Default, Clone, Copy)]
-pub(super) struct Service {
-  /// Local condition that takes precedence over administrative availability.
-  pub(super) condition: ConnectorCondition,
+pub(super) struct Availability {
   /// Administrative state currently in effect.
   current: OperationalStatus,
   /// Administrative state to apply when the transaction ends.
   pending: Option<OperationalStatus>,
 }
 
-impl Service {
-  /// Returns a service restriction, if any.
-  fn restriction(self) -> Option<ConnectorStatus> {
-    match self.condition {
-      ConnectorCondition::Faulted => Some(ConnectorStatus::Faulted),
-      ConnectorCondition::Unavailable => Some(ConnectorStatus::Unavailable),
-      ConnectorCondition::Normal
-        if self.current == OperationalStatus::Inoperative =>
-      {
-        Some(ConnectorStatus::Unavailable)
-      }
-      ConnectorCondition::Normal => None,
-    }
-  }
-
-  /// Returns the controller status, which has no charging phase.
-  pub(super) fn status(self) -> ConnectorStatus {
-    self.restriction().unwrap_or(ConnectorStatus::Available)
-  }
-
-  /// Applies the local condition implied by a status command.
-  pub(super) fn set_local_status(&mut self, status: ConnectorStatus) {
-    self.condition = match status {
-      ConnectorStatus::Faulted => ConnectorCondition::Faulted,
-      ConnectorStatus::Unavailable => ConnectorCondition::Unavailable,
-      _ => ConnectorCondition::Normal,
-    };
+impl Availability {
+  /// Reports whether this scope currently prevents service.
+  fn inoperative(self) -> bool {
+    self.current == OperationalStatus::Inoperative
   }
 
   /// Records the CSMS decision for this target.
@@ -153,6 +141,43 @@ impl Service {
   }
 }
 
+/// Keeps local conditions independent of administrative availability.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct Service {
+  /// Local condition that takes precedence over administrative availability.
+  pub(super) condition: ConnectorCondition,
+  /// The CSMS decision for this controller or physical connector.
+  pub(super) admin: Availability,
+}
+
+impl Service {
+  /// Returns a service restriction, if any.
+  fn restriction(self) -> Option<ConnectorStatus> {
+    match self.condition {
+      ConnectorCondition::Faulted => Some(ConnectorStatus::Faulted),
+      ConnectorCondition::Unavailable => Some(ConnectorStatus::Unavailable),
+      ConnectorCondition::Normal if self.admin.inoperative() => {
+        Some(ConnectorStatus::Unavailable)
+      }
+      ConnectorCondition::Normal => None,
+    }
+  }
+
+  /// Returns the controller status, which has no charging phase.
+  pub(super) fn status(self) -> ConnectorStatus {
+    self.restriction().unwrap_or(ConnectorStatus::Available)
+  }
+
+  /// Applies the local condition implied by a status command.
+  pub(super) fn set_local_status(&mut self, status: ConnectorStatus) {
+    self.condition = match status {
+      ConnectorStatus::Faulted => ConnectorCondition::Faulted,
+      ConnectorStatus::Unavailable => ConnectorCondition::Unavailable,
+      _ => ConnectorCondition::Normal,
+    };
+  }
+}
+
 /// Distinguishes a simulated reserved status from an actual CSMS booking.
 #[derive(Debug, Clone, Copy)]
 enum Reservation {
@@ -171,6 +196,10 @@ pub(super) struct ConnectorState {
   rollback_phase: Option<ConnectorPhase>,
   /// Local and administrative service restrictions.
   service: Service,
+  /// Station request as applied here, possibly waiting for this session.
+  station: Availability,
+  /// Independent decision for the EVSE containing this connector.
+  evse: Availability,
   /// Reservation held on this connector, if any.
   reservation: Option<Reservation>,
   /// Latest readings, including the persistent energy register.
@@ -180,6 +209,17 @@ pub(super) struct ConnectorState {
 }
 
 impl ConnectorState {
+  /// Inherits the station request when a new EVSE is added.
+  pub(super) fn new(station: OperationalStatus) -> Self {
+    Self {
+      station: Availability {
+        current: station,
+        pending: None,
+      },
+      ..Self::default()
+    }
+  }
+
   /// Returns the underlying phase before applying reporting rules.
   pub(super) fn phase(&self) -> ConnectorPhase {
     self.phase
@@ -194,6 +234,9 @@ impl ConnectorState {
   pub(super) fn status(&self) -> ConnectorStatus {
     if let Some(status) = self.service.restriction() {
       return status;
+    }
+    if self.station.inoperative() || self.evse.inoperative() {
+      return ConnectorStatus::Unavailable;
     }
     // A plug-in alone cannot consume a reservation (2.x G01.FR.09).
     if self.reservation.is_some() {
@@ -242,19 +285,44 @@ impl ConnectorState {
     self.status() != previous
   }
 
-  /// Applies or schedules a service change without replacing the phase.
+  /// Applies a CSMS request without clearing other OCPP 2.x scopes.
   pub(super) fn request_availability(
     &mut self,
+    scope: AvailabilityScope,
     target: OperationalStatus,
     defer: bool,
   ) {
-    self.service.request(target, defer);
+    match scope {
+      AvailabilityScope::Station => self.station.request(target, defer),
+      AvailabilityScope::Evse => self.evse.request(target, defer),
+      AvailabilityScope::Connector => self.service.admin.request(target, defer),
+      AvailabilityScope::All => {
+        // A 1.6 restoration addresses the whole physical connector.
+        // Reaffirm an inherited outage at its original scope so a retry
+        // across protocol switches cannot erase or duplicate a schedule.
+        let mut inherited = false;
+        for state in self.scopes() {
+          if state.inoperative() || state.has_pending() {
+            state.request(target, defer);
+            inherited = true;
+          }
+        }
+        if !inherited {
+          self.service.admin.request(target, defer);
+        }
+      }
+    }
     self.release_if_out_of_service();
+  }
+
+  /// Visits every administrative scope that can restrict this connector.
+  fn scopes(&mut self) -> [&mut Availability; 3] {
+    [&mut self.station, &mut self.evse, &mut self.service.admin]
   }
 
   /// Ends a reservation when this physical connector loses service.
   fn release_if_out_of_service(&mut self) {
-    if self.service.restriction().is_some() {
+    if self.status().out_of_service() {
       self.reservation = None;
     }
   }
@@ -361,7 +429,10 @@ impl ConnectorState {
       TransactionEnd::Stopped => {}
     }
     self.meter_values.clear_transaction_readings();
-    let scheduled = self.service.complete();
+    let mut scheduled = false;
+    for scope in self.scopes() {
+      scheduled |= scope.complete();
+    }
     self.release_if_out_of_service();
     scheduled
   }

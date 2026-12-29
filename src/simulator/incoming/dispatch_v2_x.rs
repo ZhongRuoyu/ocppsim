@@ -459,7 +459,7 @@ impl Engine {
     ) {
       match request.target {
         ConnectorTarget::All => None,
-        ConnectorTarget::One(id) if self.connectors.contains_key(&id) => {
+        ConnectorTarget::One(id, _) if self.connectors.contains_key(&id) => {
           Some(id)
         }
         _ => {

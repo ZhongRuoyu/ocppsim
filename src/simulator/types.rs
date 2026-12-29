@@ -12,7 +12,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::connector::{ConnectorChange, ConnectorState, Service};
+use super::connector::{
+  ConnectorChange, ConnectorState, OperationalStatus, Service,
+};
 use crate::config::ResolvedConfig;
 use crate::metering::MeterUpdate;
 use crate::ocpp::{
@@ -1124,6 +1126,8 @@ pub(in crate::simulator) struct Engine {
   pub(in crate::simulator) controller: Service,
   /// Last acknowledged wire status for each target eligible for replay.
   pub(in crate::simulator) reported_statuses: BTreeMap<u16, ConnectorStatus>,
+  /// Station-wide request inherited by newly added EVSEs.
+  pub(super) station_availability: OperationalStatus,
   /// Physical connector state indexed by one-based ID.
   pub(in crate::simulator) connectors: BTreeMap<u16, ConnectorState>,
   /// Current OCPP values, access flags, and origins.

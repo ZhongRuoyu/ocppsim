@@ -1520,6 +1520,241 @@ fn reserve_now_reports_faulted_connector_status() {
 }
 
 #[test]
+fn operative_requests_preserve_every_local_phase_and_condition() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for &status in crate::ConnectorStatus::ALL {
+      let mut station = simulator_for_tests_with_protocol(protocol);
+      station
+        .set_connector_status(1, status.as_str(), false)
+        .unwrap();
+      station.set_connector_status(2, "Preparing", false).unwrap();
+      for _ in 0..2 {
+        assert_eq!(
+          change_station_availability(&mut station, "Operative"),
+          ResponseStatus::Accepted
+        );
+      }
+      assert_eq!(station.connectors[&1].status(), status);
+      assert_eq!(station.connectors[&2].status(), ConnectorStatus::Preparing);
+      assert!(station.queue.is_empty());
+    }
+  }
+}
+
+#[test]
+fn service_recovery_restores_occupancy_but_ends_reservations() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for scheduled in [false, true] {
+      let mut station = simulator_for_tests_with_protocol(protocol);
+      station
+        .start_transaction(1, "driver".into(), false, None, false)
+        .unwrap();
+      assert_eq!(
+        station.reserve_connector(2, 42).unwrap(),
+        ResponseStatus::Accepted
+      );
+      if scheduled {
+        assert_eq!(
+          change_station_availability(&mut station, "Inoperative"),
+          ResponseStatus::Scheduled
+        );
+      }
+      station.stop_transaction(1, None, false, false).unwrap();
+      if !scheduled {
+        assert_eq!(
+          change_station_availability(&mut station, "Inoperative"),
+          ResponseStatus::Accepted
+        );
+      }
+      assert_eq!(
+        station.connectors[&1].status(),
+        ConnectorStatus::Unavailable
+      );
+      assert!(
+        station
+          .connectors
+          .values()
+          .all(|c| c.reservation_id().is_none())
+      );
+      station.queue.clear();
+      // A retry must leave the original occupancy intact.
+      assert_eq!(
+        change_station_availability(&mut station, "Inoperative"),
+        ResponseStatus::Accepted
+      );
+      assert!(station.queue.is_empty());
+      assert_eq!(
+        change_station_availability(&mut station, "Operative"),
+        ResponseStatus::Accepted
+      );
+      assert_eq!(station.connectors[&1].status(), ConnectorStatus::Finishing);
+      if protocol == OcppVersion::V1_6 {
+        assert_eq!(queued_status_connector_ids(&station), [0, 1, 2]);
+        assert_eq!(station.queue[1].payload["status"], "Finishing");
+      } else {
+        assert_eq!(queued_status_evse_ids(&station), [1, 2]);
+        assert_eq!(station.queue[0].payload["connectorStatus"], "Occupied");
+      }
+      assert_eq!(
+        station.reserve_connector(1, 42).unwrap(),
+        ResponseStatus::Occupied
+      );
+      assert_eq!(
+        station.reserve_connector(0, 42).unwrap(),
+        ResponseStatus::Accepted
+      );
+      assert_eq!(station.connectors[&2].reservation_id(), Some(42));
+    }
+  }
+}
+
+#[test]
+fn overlapping_v2_x_outages_survive_partial_recovery() {
+  let station = json!({});
+  let evse = json!({"evse": {"id": 1}});
+  let connector = json!({"evse": {"id": 1, "connectorId": 1}});
+  let change = |engine: &mut Engine, target: &Value, status: &str| {
+    let mut request = target.clone();
+    request["operationalStatus"] = json!(status);
+    engine.change_availability_v2_x(&request).unwrap()
+  };
+  for (first, second) in [
+    (&connector, &evse),
+    (&evse, &connector),
+    (&evse, &station),
+    (&station, &evse),
+    (&connector, &station),
+    (&station, &connector),
+  ] {
+    for scheduled in [false, true] {
+      for_each_v2_x_simulator(|_, mut engine| {
+        engine
+          .start_transaction(1, "driver".into(), false, None, false)
+          .unwrap();
+        let expected = if scheduled {
+          ResponseStatus::Scheduled
+        } else {
+          engine.stop_transaction(1, None, false, false).unwrap();
+          ResponseStatus::Accepted
+        };
+        for target in [first, second] {
+          assert_eq!(change(&mut engine, target, "Inoperative"), expected);
+        }
+        engine.queue.clear();
+        assert_eq!(
+          change(&mut engine, second, "Operative"),
+          ResponseStatus::Accepted
+        );
+        assert!(!queued_status_evse_ids(&engine).contains(&1));
+        if scheduled {
+          engine.stop_transaction(1, None, false, false).unwrap();
+        }
+        assert_eq!(
+          engine.connectors[&1].status(),
+          ConnectorStatus::Unavailable
+        );
+        assert_eq!(
+          engine.reserve_connector(1, 42).unwrap(),
+          ResponseStatus::Unavailable
+        );
+        engine.queue.clear();
+        assert_eq!(
+          change(&mut engine, first, "Operative"),
+          ResponseStatus::Accepted
+        );
+        assert_eq!(engine.connectors[&1].status(), ConnectorStatus::Finishing);
+        assert_eq!(engine.queue[0].payload["connectorStatus"], "Occupied");
+      });
+    }
+  }
+}
+
+#[test]
+fn a_1_6_retry_keeps_the_original_scope_across_a_round_trip() {
+  for protocol in v2_x_protocols() {
+    for target in [
+      json!({}),
+      json!({"evse":{"id":1}}),
+      json!({"evse":{"id":1,"connectorId":1}}),
+    ] {
+      let mut station = simulator_for_tests_with_protocol(protocol);
+      station
+        .start_transaction(1, "driver".into(), false, None, false)
+        .unwrap();
+      let mut request = target;
+      request["operationalStatus"] = json!("Inoperative");
+      assert_eq!(
+        station.change_availability_v2_x(&request).unwrap(),
+        ResponseStatus::Scheduled
+      );
+      station.apply_connection_config(connection_config_for_state_tests(
+        OcppVersion::V1_6,
+      ));
+      let retry = json!({"connectorId":1,"type":"Inoperative"});
+      assert_eq!(
+        station.change_availability_v1_6(&retry).unwrap(),
+        ResponseStatus::Scheduled
+      );
+      station.stop_transaction(1, None, false, false).unwrap();
+      station
+        .apply_connection_config(connection_config_for_state_tests(protocol));
+      assert_eq!(
+        station.reserve_connector(1, 42).unwrap(),
+        ResponseStatus::Unavailable
+      );
+      // The retry must not create a second outage on the connector.
+      request["operationalStatus"] = json!("Operative");
+      assert_eq!(
+        station.change_availability_v2_x(&request).unwrap(),
+        ResponseStatus::Accepted
+      );
+      assert_eq!(station.connectors[&1].status(), ConnectorStatus::Finishing);
+    }
+  }
+}
+
+#[test]
+fn station_outage_covers_new_evses_and_preserves_individual_changes() {
+  for_each_v2_x_simulator(|protocol, mut station| {
+    change_station_availability(&mut station, "Inoperative");
+    // A local repair must leave the station outage intact.
+    station.set_connector_status(1, "Available", false).unwrap();
+    assert!(station.validate_start_connector(1).is_err());
+    let mut target = connection_config_for_state_tests(protocol);
+    target.connectors = 3;
+    station.apply_connection_config(target);
+    assert_eq!(
+      station.connectors[&3].status(),
+      ConnectorStatus::Unavailable
+    );
+    assert!(station.validate_start_connector(3).is_err());
+    station.queue.clear();
+    for (id, status) in [(1, "Operative"), (2, "Inoperative")] {
+      assert_eq!(
+        station
+          .change_availability_v2_x(&json!({
+            "evse": {"id": id}, "operationalStatus": status
+          }))
+          .unwrap(),
+        ResponseStatus::Accepted
+      );
+    }
+    assert!(station.queue.is_empty());
+    change_station_availability(&mut station, "Operative");
+    assert_eq!(queued_status_evse_ids(&station), [1, 3]);
+    station.validate_start_connector(1).unwrap();
+    assert_eq!(
+      station.connectors[&2].status(),
+      ConnectorStatus::Unavailable
+    );
+    assert_eq!(
+      station.reserve_connector(3, 42).unwrap(),
+      ResponseStatus::Accepted
+    );
+  });
+}
+
+#[test]
 fn availability_changes_cannot_repair_a_fault() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     let mut station = simulator_for_tests_with_protocol(protocol);
