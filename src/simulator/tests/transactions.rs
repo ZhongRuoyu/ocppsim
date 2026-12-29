@@ -463,6 +463,50 @@ fn a_duplicate_stop_preserves_an_explicit_release() {
   station.validate_start_connector(1).unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn obsolete_stops_allow_input_and_resume_without_a_tick() {
+  use crate::simulator::handle_connected_loop_step as step;
+  use tokio::net::TcpListener;
+  use tokio::time::interval_at;
+
+  let mut station = pending_stop(OcppVersion::V1_6, None);
+  station.connected = true;
+  station.config.outbound_queue_limit = 2;
+  for _ in 0..2 {
+    station.stop_transaction(1, None, false, true).unwrap();
+  }
+  // The first stop succeeds. Its status report needs a slot still
+  // occupied by a retry that can no longer be sent.
+  station.handle_call_result("stop", &json!({})).unwrap();
+  assert_eq!(station.deferred_statuses.len(), 1);
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let (socket, _peer) = super::connection::initial_connection(&listener).await;
+  let mut io = Some(socket);
+  let (commands, mut rx) = mpsc::unbounded_channel();
+  let now = Instant::now();
+  let period = Duration::from_secs(1);
+  let mut tick = interval_at(now + period, period);
+
+  // Service a ready command before draining the retries.
+  commands.send(Command::Status.into()).unwrap();
+  assert!(step(&mut station, &mut rx, &mut tick, &mut io).await);
+  assert!(rx.is_empty());
+  assert_eq!(station.queue.front().unwrap().action, "StopTransaction");
+  assert!(station.pending.is_none());
+
+  // With no more input, the last discard must wake the writer itself.
+  assert!(step(&mut station, &mut rx, &mut tick, &mut io).await);
+  assert_eq!(Instant::now(), now);
+  assert!(step(&mut station, &mut rx, &mut tick, &mut io).await);
+  let call = &station.pending.as_ref().unwrap().call;
+  assert_eq!(call.action, "StatusNotification");
+  assert_eq!(call.payload["connectorId"], 1);
+  assert_eq!(call.payload["status"], "Finishing");
+  assert!(station.queue.is_empty());
+  assert!(Instant::now() > now, "a sent call must wait for input");
+}
+
 #[test]
 fn explicit_finishing_supersedes_stop_rollback() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {

@@ -271,7 +271,8 @@ async fn interrupted_stop_writes_cannot_be_rolled_back_by_a_retry() {
       station.set_v1_6_transaction_id(1, 1, 42).unwrap();
     }
     station.stop_transaction(1, None, false, true).unwrap();
-    assert!(!station.send_next_or_disconnect(&mut StalledSink).await);
+    let next = station.send_next_or_disconnect(&mut StalledSink).await;
+    assert!(next.is_none());
     station.connected = true;
     station.stop_transaction(1, None, false, true).unwrap();
     station.handle_disconnect("retry never sent");
@@ -475,7 +476,7 @@ async fn terminal_disconnect_interrupts_a_stalled_write_and_allows_reconnect() {
     tokio::pin!(write);
     assert!(futures_util::poll!(&mut write).is_pending());
     submit_test_disconnect(&handle);
-    assert!(!timeout(DEADLINE, write).await.unwrap());
+    assert!(timeout(DEADLINE, write).await.unwrap().is_none());
   }
   let error = heartbeat.wait_for(DEADLINE).await.unwrap().unwrap_err();
   assert_eq!(error.kind(), ErrorKind::Interrupted);
@@ -527,6 +528,7 @@ async fn terminal_disconnect_interrupts_a_stalled_write_and_allows_reconnect() {
     timeout(DEADLINE, engine.send_next_or_disconnect(write))
       .await
       .unwrap()
+      .is_some()
   );
   let boot = timeout(DEADLINE, peer.next())
     .await
@@ -693,7 +695,8 @@ async fn a_failed_status_write_leaves_the_original_change_for_replay() {
     .set_connector_status(1, "Unavailable", true)
     .unwrap();
   station.enqueue_status_notification(0).unwrap();
-  assert!(!station.send_next_or_disconnect(&mut StalledSink).await);
+  let next = station.send_next_or_disconnect(&mut StalledSink).await;
+  assert!(next.is_none());
   station.connected = true;
   station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
   assert_eq!(station.queue[0].payload["connectorId"], 0);

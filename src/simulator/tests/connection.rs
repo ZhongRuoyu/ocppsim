@@ -210,8 +210,10 @@ async fn handshake_deadline_is_not_reset_by_incoming_commands() {
   }
 }
 
-/// Opens the existing session that a security reconnect will close.
-async fn initial_connection(listener: &TcpListener) -> (Connection, TcpStream) {
+/// Opens a local session without a WebSocket handshake.
+pub(super) async fn initial_connection(
+  listener: &TcpListener,
+) -> (Connection, TcpStream) {
   let address = listener.local_addr().unwrap();
   let client = TcpStream::connect(address).await.unwrap();
   let (server, _) = listener.accept().await.unwrap();

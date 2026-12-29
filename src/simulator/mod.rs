@@ -205,7 +205,7 @@ async fn run_simulator(mut owner: EngineTask) {
   simulator.stop_heartbeat();
 }
 
-/// Sends eligible work and handles one command, frame, or timer tick.
+/// Attempts one eligible call and polls for a command, frame, or timer tick.
 async fn handle_connected_loop_step(
   simulator: &mut Engine,
   cmd_rx: &mut UnboundedReceiver<EngineMessage>,
@@ -215,14 +215,17 @@ async fn handle_connected_loop_step(
   let Some(mut io) = connection.take() else {
     return true;
   };
-  if !simulator.send_next_or_disconnect(&mut io.write).await {
+  let Some(next) = simulator.send_next_or_disconnect(&mut io.write).await
+  else {
     return true;
-  }
+  };
 
   let mut outcome = CommandOutcome::Continue;
   let mut disconnected = false;
 
   tokio::select! {
+    // Give ready input a turn between discards without waiting for a tick.
+    () = tokio::task::yield_now(), if next == NextSend::Immediate => {}
     _ = timeout_tick.tick() => {
       simulator.check_pending_timeout();
       simulator.check_boot_retry();
@@ -414,6 +417,15 @@ struct Connection {
   write: WsWrite,
   /// Stream of incoming messages from the CSMS.
   read: WsRead,
+}
+
+/// Determines when the connected loop should try another queued call.
+#[derive(Debug, PartialEq, Eq)]
+enum NextSend {
+  /// A pending exchange or lack of eligible work requires an external event.
+  OnEvent,
+  /// A discard freed a slot without starting an exchange.
+  Immediate,
 }
 
 /// Next step after handling a command without an established connection.
@@ -1673,13 +1685,14 @@ impl Engine {
     }
   }
 
-  /// Attempts the next queued write and reports whether the socket is usable.
+  /// Schedules the next write or disconnects on a write failure.
   async fn send_next_or_disconnect(
     &mut self,
     write: &mut impl WsMessageSink,
-  ) -> bool {
-    let Err(error) = self.try_send_next(write).await else {
-      return true;
+  ) -> Option<NextSend> {
+    let error = match self.try_send_next(write).await {
+      Ok(next) => return Some(next),
+      Err(error) => error,
     };
     if error.is::<DisconnectRequested>() {
       self.record_disconnect_interrupt();
@@ -1689,14 +1702,14 @@ impl Engine {
       self.log(LogLevel::Error, format!("Send failed: {error}"));
       self.handle_disconnect("Connection lost while sending.");
     }
-    false
+    None
   }
 
-  /// Sends the next queued CALL frame when no pending request exists.
+  /// Sends the first eligible CALL frame when no pending request exists.
   async fn try_send_next(
     &mut self,
     write: &mut impl WsMessageSink,
-  ) -> Result<()> {
+  ) -> Result<NextSend> {
     let previous_depth = self.queue.len();
     self.restore_remote_starts();
     self.enqueue_deferred_status_notifications();
@@ -1713,7 +1726,7 @@ impl Engine {
       self.publish_state();
     }
     if self.pending.is_some() {
-      return Ok(());
+      return Ok(NextSend::OnEvent);
     }
     // Keep the entire queue visible while checking transaction dependencies.
     let Some(index) = self
@@ -1721,13 +1734,9 @@ impl Engine {
       .iter()
       .position(|call| self.queued_call_allowed(call))
     else {
-      return Ok(());
+      return Ok(NextSend::OnEvent);
     };
     let mut call = self.queue.remove(index).expect("eligible queued call");
-    if index != 0 {
-      self.queue.push_front(call);
-      return Ok(());
-    }
     if let Err(error) = self.prepare_transaction_write(&mut call) {
       self.emit_runtime_state();
       if let Some(operation) = &call.operation {
@@ -1737,7 +1746,7 @@ impl Engine {
         LogLevel::Warn,
         format!("Discarded queued {}: {error}", call.action),
       );
-      return Ok(());
+      return Ok(NextSend::Immediate);
     }
     // Fill the freed slot before accepting another CSMS command.
     self.restore_remote_starts();
@@ -1789,7 +1798,7 @@ impl Engine {
     if let Some(operation) = &pending.call.operation {
       operation.sent(&pending.call.action, &pending.message_id);
     }
-    Ok(())
+    Ok(NextSend::OnEvent)
   }
 
   /// Allows CSMS-triggered reports during Pending without releasing local work.

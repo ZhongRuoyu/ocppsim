@@ -949,16 +949,8 @@ async fn boot_retry_is_prioritized_when_registration_is_not_accepted() {
   simulator
     .try_send_next(&mut write)
     .await
-    .expect("prioritize boot retry");
-  assert_eq!(
-    simulator.queue.front().map(|call| call.action.as_str()),
-    Some("BootNotification")
-  );
-
-  simulator
-    .try_send_next(&mut write)
-    .await
     .expect("send boot retry");
+  assert!(simulator.pending.is_some());
 
   let OcppFrame::Call { action, .. } = read_ocpp_frame(&mut server_read).await
   else {

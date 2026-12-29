@@ -552,11 +552,8 @@ async fn pending_registration_sends_only_explicitly_triggered_reports() {
     simulator
       .try_send_next(&mut write)
       .await
-      .expect("prioritize the triggered report over the local heartbeat");
-    simulator
-      .try_send_next(&mut write)
-      .await
-      .expect("send the report");
+      .expect("send the triggered report ahead of the local heartbeat");
+    assert!(simulator.pending.is_some());
     let OcppFrame::Call {
       action, message_id, ..
     } = read_ocpp_frame(&mut server_read).await
@@ -567,10 +564,11 @@ async fn pending_registration_sends_only_explicitly_triggered_reports() {
     simulator
       .handle_call_result(&message_id, &json!({}))
       .expect("acknowledge report");
-    simulator
+    let next = simulator
       .try_send_next(&mut write)
       .await
       .expect("keep the local heartbeat gated");
+    assert_eq!(next, crate::simulator::NextSend::OnEvent);
     assert!(simulator.pending.is_none());
     assert_eq!(simulator.queue.len(), 1);
     assert_eq!(simulator.queue[0].action, "Heartbeat");
@@ -628,7 +626,7 @@ async fn triggered_update_ahead_of_sample(protocol: OcppVersion) -> Engine {
 
   // Pending registration lets the CSMS-triggered event pass the first update.
   simulator.try_send_next(&mut write).await.unwrap();
-  simulator.try_send_next(&mut write).await.unwrap();
+  assert!(simulator.pending.is_some());
   let OcppFrame::Call { payload, .. } = read_ocpp_frame(&mut server_read).await
   else {
     panic!("expected a triggered TransactionEvent");
@@ -759,7 +757,7 @@ async fn a_full_boot_retry_reports_every_connector_as_space_opens() {
     station.enqueue_heartbeat();
     station.check_boot_retry();
     station.try_send_next(&mut write).await.unwrap();
-    station.try_send_next(&mut write).await.unwrap();
+    assert!(station.pending.is_some());
     let OcppFrame::Call {
       action, message_id, ..
     } = read_ocpp_frame(&mut peer).await
