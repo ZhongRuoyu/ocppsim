@@ -114,6 +114,20 @@ impl Csms {
       .await;
   }
 
+  /// Checks the next report for connector 1 without skipping earlier frames.
+  async fn expect_status_report(&mut self, expected: &str) {
+    let report = self.frame().await;
+    assert_eq!(report[2], "StatusNotification");
+    assert_eq!(report[3]["connectorId"], 1);
+    if self.handle.observations().snapshot().protocol == OcppVersion::V1_6 {
+      assert_eq!(report[3]["status"], expected);
+    } else {
+      assert_eq!(report[3]["evseId"], 1);
+      assert_eq!(report[3]["connectorStatus"], expected);
+    }
+    self.acknowledge_status(&report).await;
+  }
+
   /// Completes the handshake and leaves the boot exchange to the caller.
   async fn open_on(
     listener: TcpListener,
@@ -982,45 +996,408 @@ async fn short_outages_report_only_changed_2_0_1_wire_statuses() {
 }
 
 #[tokio::test]
-async fn a_denial_before_disconnect_preserves_the_offline_status_change() {
-  use ocppsim::ConnectorStatus::{Available, SuspendedEvse};
+async fn denial_and_release_agree_in_both_orders_even_if_the_stop_fails() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for release_first in [false, true] {
+      for reject_stop in [false, true] {
+        check_release_and_denial(protocol, release_first, reject_stop).await;
+      }
+    }
+  }
+}
 
-  let mut peer = Csms::connect(OcppVersion::V2_0_1, 1).await;
+/// Verifies both the live state and the ordered reports behind a stop.
+async fn check_release_and_denial(
+  protocol: OcppVersion,
+  release_first: bool,
+  reject_stop: bool,
+) {
+  use ocppsim::{ConnectorPhase, ConnectorStatus};
+
+  let mut peer = Csms::connect(protocol, 10).await;
   let mut start = peer.handle.start_transaction(1, "driver").unwrap();
-  let request = peer.call("TransactionEvent").await;
-  // The historical report fills the queue, so the denial cannot queue an
-  // Ended event that would otherwise record the transition to Occupied.
-  let earlier = peer.handle.set_connector_status(1, Available).unwrap();
-  peer.wait_queued(earlier.id()).await;
-  peer
-    .reply(&request, json!({"idTokenInfo": {"status": "Blocked"}}))
-    .await;
+  let request = peer.frame().await;
+  let mut stop = peer.handle.stop_transaction(1, None).unwrap();
+  peer.wait_queued(stop.id()).await;
+  let release = |peer: &Csms| {
+    peer
+      .handle
+      .set_connector_phase(1, ConnectorPhase::Available)
+      .unwrap()
+  };
+  let early = release_first.then(|| release(&peer));
+  if let Some(op) = &early {
+    peer.wait_queued(op.id()).await;
+  }
+  let v1_6 = protocol == OcppVersion::V1_6;
+  let denied = if v1_6 {
+    json!({"transactionId":42, "idTagInfo":{"status":"Invalid"}})
+  } else {
+    json!({"idTokenInfo":{"status":"Invalid"}})
+  };
+  peer.reply(&request, denied).await;
   let error = start.wait_for(DEADLINE).await.unwrap().unwrap_err();
   assert_eq!(error.kind(), ErrorKind::Rejected);
-  let (_, report) = peer
-    .exchange(earlier, "StatusNotification", json!({}))
+  let end = peer.frame().await;
+  let reason = if v1_6 {
+    &end[3]["reason"]
+  } else {
+    &end[3]["transactionInfo"]["stoppedReason"]
+  };
+  assert_eq!(reason, "DeAuthorized");
+
+  let mut released = if let Some(op) = early {
+    op
+  } else {
+    let op = release(&peer);
+    peer.wait_queued(op.id()).await;
+    op
+  };
+  let snapshot = peer.handle.observations().snapshot();
+  let connector = &snapshot.connectors[&1];
+  assert!(connector.transaction.as_ref().unwrap().deauthorized);
+  assert_eq!(connector.phase, ConnectorPhase::Available);
+  assert_eq!(connector.status, ConnectorStatus::Available);
+
+  if reject_stop {
+    peer.send(json!([4, end[1], "GenericError", "", {}])).await;
+    assert_eq!(
+      wait_operation(&mut stop).await.unwrap_err().kind(),
+      ErrorKind::Protocol
+    );
+  } else {
+    peer.reply(&end, json!({})).await;
+    wait_operation(&mut stop).await.unwrap();
+  }
+  let snapshot = peer.handle.observations().snapshot();
+  let connector = &snapshot.connectors[&1];
+  assert_eq!(connector.transaction.is_some(), reject_stop);
+  assert_eq!(connector.phase, ConnectorPhase::Available);
+  assert_eq!(connector.status, ConnectorStatus::Available);
+
+  // The 1.6 start reply also queues a report. Only a denial before
+  // release can have observed a vehicle still on the connector.
+  if v1_6 && !release_first {
+    peer.expect_status_report("Finishing").await;
+  }
+  peer.expect_status_report("Available").await;
+  wait_operation(&mut released).await.unwrap();
+  if v1_6 && release_first {
+    peer.expect_status_report("Available").await;
+  }
+  peer.expect_status_report("Available").await;
+  if reject_stop {
+    // Releasing the cable does not authorize charging or end the session.
+    let mut resume = peer
+      .handle
+      .set_connector_phase(1, ConnectorPhase::Charging)
+      .unwrap();
+    assert_eq!(
+      wait_operation(&mut resume).await.unwrap_err().kind(),
+      ErrorKind::Unavailable
+    );
+    let mut retry = peer.handle.stop_transaction(1, None).unwrap();
+    let request = peer.frame().await;
+    peer.reply(&request, json!({})).await;
+    wait_operation(&mut retry).await.unwrap();
+    peer.expect_status_report("Available").await;
+  }
+  peer.finish().await;
+}
+
+#[tokio::test]
+async fn repeating_the_phase_preserves_start_rollback_and_stop_delivery() {
+  use ocppsim::ConnectorStatus::{Available, Finishing};
+
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for starting in [true, false] {
+      let mut peer = Csms::connect(protocol, 4).await;
+      let mut start = peer.handle.start_transaction(1, "driver").unwrap();
+      let mut request = peer.frame().await;
+      let mut stop = None;
+      if !starting {
+        peer
+          .reply(&request, accepted_start_response(protocol))
+          .await;
+        start.wait_for(DEADLINE).await.unwrap().unwrap();
+        let initial = peer.frame().await;
+        peer.acknowledge_status(&initial).await;
+        stop = Some(peer.handle.stop_transaction(1, None).unwrap());
+        request = peer.frame().await;
+      }
+      let before = peer.handle.observations().snapshot();
+      let mut same = peer
+        .handle
+        .set_connector_phase(1, before.connectors[&1].phase)
+        .unwrap();
+      peer.wait_queued(same.id()).await;
+      assert_eq!(
+        peer.handle.observations().snapshot().connectors,
+        before.connectors
+      );
+      if let Some(mut stop) = stop {
+        peer.reply(&request, json!({})).await;
+        wait_operation(&mut stop).await.unwrap();
+      } else {
+        peer
+          .send(json!([4, request[1], "GenericError", "", {}]))
+          .await;
+        start.wait_for(DEADLINE).await.unwrap().unwrap_err();
+      }
+      let snapshot = peer.handle.observations().snapshot();
+      assert!(snapshot.connectors[&1].transaction.is_none());
+      assert_eq!(
+        snapshot.connectors[&1].status,
+        if starting { Available } else { Finishing }
+      );
+      let v1_6 = protocol == OcppVersion::V1_6;
+      let during = if !v1_6 {
+        "Occupied"
+      } else if starting {
+        "Charging"
+      } else {
+        "Finishing"
+      };
+      peer.expect_status_report(during).await;
+      wait_operation(&mut same).await.unwrap();
+      peer
+        .expect_status_report(if starting { "Available" } else { during })
+        .await;
+      peer.finish().await;
+    }
+  }
+}
+
+#[tokio::test]
+async fn rejected_connector_changes_preserve_all_inputs() {
+  use ocppsim::{ConnectorCondition, ConnectorPhase};
+
+  let mut peer = Csms::connect(OcppVersion::V2_1, 1).await;
+  let mut pending = peer.handle.heartbeat().unwrap();
+  let heartbeat = peer.frame().await;
+  let queued = peer.handle.heartbeat().unwrap();
+  peer.wait_queued(queued.id()).await;
+  let before = peer.handle.observations().snapshot();
+  for mut change in [
+    peer
+      .handle
+      .set_connector_phase(1, ConnectorPhase::Preparing)
+      .unwrap(),
+    peer
+      .handle
+      .set_connector_condition(1, ConnectorCondition::Faulted)
+      .unwrap(),
+  ] {
+    let error = wait_operation(&mut change).await.unwrap_err();
+    assert!(!error.was_applied());
+    assert_eq!(error.delivery(), Delivery::NotSent);
+    assert_eq!(
+      peer.handle.observations().snapshot().connectors,
+      before.connectors
+    );
+  }
+  peer.reply_background(&heartbeat).await;
+  wait_operation(&mut pending).await.unwrap();
+  peer
+    .exchange(queued, "Heartbeat", json!({"currentTime":NOW}))
     .await;
-  assert_eq!(report[3]["connectorStatus"], "Available");
+  peer.finish().await;
+}
+
+#[tokio::test]
+async fn csms_requests_cannot_clear_local_unavailability() {
+  use ocppsim::{ConnectorCondition, ConnectorStatus};
+
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 4).await;
+    let local = peer
+      .handle
+      .set_connector_condition(1, ConnectorCondition::Unavailable)
+      .unwrap();
+    peer.exchange(local, "StatusNotification", json!({})).await;
+    for (id, target) in [
+      ("same", "Operative"),
+      ("down", "Inoperative"),
+      ("restore", "Operative"),
+    ] {
+      let change = if protocol == OcppVersion::V1_6 {
+        json!({"connectorId":1, "type":target})
+      } else {
+        json!({"evse":{"id":1,"connectorId":1}, "operationalStatus":target})
+      };
+      peer
+        .send(json!([2, id, "ChangeAvailability", change]))
+        .await;
+      assert_eq!(peer.response(id).await["status"], "Accepted");
+      let snapshot = peer.handle.observations().snapshot();
+      assert_eq!(
+        snapshot.connectors[&1].condition,
+        ConnectorCondition::Unavailable
+      );
+      assert_eq!(snapshot.connectors[&1].status, ConnectorStatus::Unavailable);
+    }
+    let mut blocked = peer.handle.start_transaction(1, "driver").unwrap();
+    let error = blocked.wait_for(DEADLINE).await.unwrap().unwrap_err();
+    assert!(!error.was_applied());
+    // Drain automatic reports before the operator restores service.
+    let beat = peer.handle.heartbeat().unwrap();
+    peer
+      .exchange(beat, "Heartbeat", json!({"currentTime":NOW}))
+      .await;
+    let restore = peer
+      .handle
+      .set_connector_condition(1, ConnectorCondition::Normal)
+      .unwrap();
+    peer
+      .exchange(restore, "StatusNotification", json!({}))
+      .await;
+    let _ = peer.start_local_transaction(protocol).await;
+    peer.finish().await;
+  }
+}
+
+#[tokio::test]
+async fn plugging_in_without_a_token_keeps_the_reservation_until_canceled() {
+  use ocppsim::{ConnectorPhase, ConnectorStatus};
+
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 4).await;
+    peer
+      .send(json!([2, "reserve", "ReserveNow", {
+        "evseId":1, "id":42, "expiryDateTime":"2035-01-01T00:00:00Z",
+        "idToken":{"type":"Central", "idToken":"owner"}
+      }]))
+      .await;
+    assert_eq!(peer.response("reserve").await["status"], "Accepted");
+    peer.expect_status_report("Reserved").await;
+    for phase in [ConnectorPhase::Preparing, ConnectorPhase::Occupied] {
+      let change = peer.handle.set_connector_phase(1, phase).unwrap();
+      let (_, report) =
+        peer.exchange(change, "StatusNotification", json!({})).await;
+      assert_eq!(report[3]["connectorStatus"], "Reserved");
+      let snapshot = peer.handle.observations().snapshot();
+      assert_eq!(snapshot.connectors[&1].phase, phase);
+      assert_eq!(snapshot.connectors[&1].reservation_id, Some(42));
+      assert_eq!(snapshot.connectors[&1].status, ConnectorStatus::Reserved);
+    }
+    peer
+      .send(json!([2, "cancel", "CancelReservation", {"reservationId":42}]))
+      .await;
+    assert_eq!(peer.response("cancel").await["status"], "Accepted");
+    peer.expect_status_report("Occupied").await;
+    let snapshot = peer.handle.observations().snapshot();
+    assert!(snapshot.connectors[&1].reservation_id.is_none());
+    assert_eq!(snapshot.connectors[&1].status, ConnectorStatus::Occupied);
+    peer.finish().await;
+  }
+}
+
+#[tokio::test]
+async fn local_repairs_respect_administrative_outages_and_occupancy() {
+  use ocppsim::{ConnectorCondition, ConnectorPhase, ConnectorStatus};
+
+  let mut peer = Csms::connect(OcppVersion::V2_0_1, 1).await;
+  let _ = peer.start_local_transaction(OcppVersion::V2_0_1).await;
+  let initial = peer.frame().await;
+  peer.acknowledge_status(&initial).await;
+  let change = peer
+    .handle
+    .set_connector_condition(1, ConnectorCondition::Faulted)
+    .unwrap();
+  let (_, fault) = peer.exchange(change, "StatusNotification", json!({})).await;
+  assert_eq!(fault[3]["connectorStatus"], "Faulted");
+  let stop = peer.handle.stop_transaction(1, None).unwrap();
+  peer.exchange(stop, "TransactionEvent", json!({})).await;
+  let report = peer.frame().await;
+  assert_eq!(report[3]["connectorStatus"], "Faulted");
+  peer.acknowledge_status(&report).await;
+
+  let request = |id, status| {
+    json!([2, id, "ChangeAvailability", {
+      "evse":{"id":1,"connectorId":1}, "operationalStatus":status
+    }])
+  };
+  peer.send(request("down", "Inoperative")).await;
+  assert_eq!(peer.response("down").await["status"], "Accepted");
+  // Drain the automatic reports before requesting the operator's report.
+  let beat = peer.handle.heartbeat().unwrap();
+  peer
+    .exchange(beat, "Heartbeat", json!({"currentTime":NOW}))
+    .await;
+  let repair = peer
+    .handle
+    .set_connector_condition(1, ConnectorCondition::Normal)
+    .unwrap();
+  let (_, report) =
+    peer.exchange(repair, "StatusNotification", json!({})).await;
+  assert_eq!(report[3]["connectorStatus"], "Unavailable");
+  let snapshot = peer.handle.observations().snapshot();
+  assert_eq!(snapshot.connectors[&1].phase, ConnectorPhase::Finishing);
+  assert_eq!(
+    snapshot.connectors[&1].condition,
+    ConnectorCondition::Normal
+  );
+  peer.send(request("up", "Operative")).await;
+  assert_eq!(peer.response("up").await["status"], "Accepted");
+  let report = peer.frame().await;
+  assert_eq!(report[3]["connectorStatus"], "Occupied");
   assert_eq!(
     peer.handle.observations().snapshot().connectors[&1].status,
-    SuspendedEvse
+    ConnectorStatus::Finishing
   );
-
-  peer.handle.disconnect().unwrap().wait().await.unwrap();
-  let mut change = peer.handle.set_connector_status(1, Available).unwrap();
-  wait_operation(&mut change).await.unwrap();
-  reconnect(&mut peer).await;
-  let mut heartbeat = peer.handle.heartbeat().unwrap();
-  let replay = peer.frame().await;
-  assert_eq!(replay[2], "StatusNotification");
-  assert_eq!(replay[3]["evseId"], 1);
-  assert_eq!(replay[3]["connectorStatus"], "Available");
-  peer.acknowledge_status(&replay).await;
-  let frame = peer.frame().await;
-  assert_eq!(frame[2], "Heartbeat");
-  peer.reply_background(&frame).await;
-  wait_operation(&mut heartbeat).await.unwrap();
+  peer.acknowledge_status(&report).await;
   peer.finish().await;
+}
+
+#[tokio::test]
+async fn a_denial_before_disconnect_preserves_the_offline_status_change() {
+  use ocppsim::ConnectorStatus::{Available, Faulted};
+
+  for outage in [false, true] {
+    let mut peer = Csms::connect(OcppVersion::V2_0_1, 1).await;
+    let mut start = peer.handle.start_transaction(1, "driver").unwrap();
+    let request = peer.call("TransactionEvent").await;
+    // Fill the queue so the denial cannot enqueue an end. The retained
+    // transaction must not make a released connector look occupied.
+    let earlier = peer.handle.set_connector_status(1, Available).unwrap();
+    peer.wait_queued(earlier.id()).await;
+    peer
+      .reply(&request, json!({"idTokenInfo": {"status": "Blocked"}}))
+      .await;
+    let error = start.wait_for(DEADLINE).await.unwrap().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Rejected);
+    let (_, report) = peer
+      .exchange(earlier, "StatusNotification", json!({}))
+      .await;
+    assert_eq!(report[3]["connectorStatus"], "Available");
+    let snapshot = peer.handle.observations().snapshot();
+    assert_eq!(snapshot.connectors[&1].status, Available);
+    assert!(
+      snapshot.connectors[&1]
+        .transaction
+        .as_ref()
+        .unwrap()
+        .deauthorized
+    );
+
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    if outage {
+      let mut fault = peer.handle.set_connector_status(1, Faulted).unwrap();
+      wait_operation(&mut fault).await.unwrap();
+    }
+    let mut change = peer.handle.set_connector_status(1, Available).unwrap();
+    wait_operation(&mut change).await.unwrap();
+    reconnect(&mut peer).await;
+    let mut heartbeat = peer.handle.heartbeat().unwrap();
+    if outage {
+      peer.expect_status_report("Available").await;
+    }
+    let frame = peer.frame().await;
+    assert_eq!(frame[2], "Heartbeat");
+    peer.reply_background(&frame).await;
+    wait_operation(&mut heartbeat).await.unwrap();
+    peer.finish().await;
+  }
 }
 
 #[tokio::test]
@@ -3753,12 +4130,12 @@ async fn denied_start_preserves_earlier_reports_and_corrects_the_phase() {
   let mut peer = Csms::connect(OcppVersion::V1_6, 10).await;
   let mut start = peer.handle.start_transaction(1, "driver").unwrap();
   let request = peer.call("StartTransaction").await;
-  let mut stop = peer.handle.stop_transaction(1, None).unwrap();
   let earlier = peer
     .handle
     .set_connector_status(1, ConnectorStatus::Charging)
     .unwrap();
-  peer.wait_queued(earlier.id()).await;
+  let mut stop = peer.handle.stop_transaction(1, None).unwrap();
+  peer.wait_queued(stop.id()).await;
   peer
     .reply(
       &request,
@@ -3767,6 +4144,12 @@ async fn denied_start_preserves_earlier_reports_and_corrects_the_phase() {
     .await;
   let error = start.wait_for(DEADLINE).await.unwrap().unwrap_err();
   assert_eq!(error.kind(), ErrorKind::Rejected);
+  // A denial cannot rewrite the charging report queued before the stop.
+  let (_, previous) = peer
+    .exchange(earlier, "StatusNotification", json!({}))
+    .await;
+  assert_eq!(previous[3]["status"], "Charging");
+  assert!(previous[3]["timestamp"].is_string());
   let end = peer.frame().await;
   assert_eq!(end[2], "StopTransaction");
   assert_eq!(end[3]["reason"], "DeAuthorized");
@@ -3774,29 +4157,16 @@ async fn denied_start_preserves_earlier_reports_and_corrects_the_phase() {
   let error = wait_operation(&mut stop).await.unwrap_err();
   assert_eq!(error.kind(), ErrorKind::Protocol);
 
-  // The earlier receipt still belongs to the historical report. Check
-  // every later report up to a heartbeat queued after the failed stop.
-  let (_, previous) = peer
-    .exchange(earlier, "StatusNotification", json!({}))
-    .await;
-  assert_eq!(previous[3]["status"], "Charging");
-  assert!(previous[3]["timestamp"].is_string());
-  let mut heartbeat = peer.handle.heartbeat().unwrap();
-  let mut corrected = false;
-  loop {
-    let frame = peer.frame().await;
-    if frame[2] == "Heartbeat" {
-      peer.reply_background(&frame).await;
-      break;
-    }
-    assert_eq!(frame[2], "StatusNotification");
-    assert_eq!(frame[3]["connectorId"], 1);
-    assert_eq!(frame[3]["status"], "SuspendedEVSE");
-    peer.reply_background(&frame).await;
-    corrected = true;
+  // The start reply observed the pending stop. Its rejection then
+  // reveals the suspension on the still occupied connector.
+  for expected in ["Finishing", "SuspendedEVSE"] {
+    peer.expect_status_report(expected).await;
   }
+  let mut heartbeat = peer.handle.heartbeat().unwrap();
+  let frame = peer.frame().await;
+  assert_eq!(frame[2], "Heartbeat");
+  peer.reply_background(&frame).await;
   wait_operation(&mut heartbeat).await.unwrap();
-  assert!(corrected);
   let snapshot = peer.handle.observations().snapshot();
   let state = &snapshot.connectors[&1];
   assert_eq!(state.status, ConnectorStatus::SuspendedEvse);

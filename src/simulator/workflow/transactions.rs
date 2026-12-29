@@ -1,9 +1,10 @@
 //! Manages local sessions and their outstanding transaction requests.
 
+use super::super::connector::ConnectorChange;
 use super::super::payloads::{
   StartTransactionV1_6Request, StopTransactionV1_6Request, to_value,
 };
-use super::super::types::StopState;
+use super::super::types::{Authorization, StopState};
 use super::super::{
   ConnectorStatus, Engine, IdTokenType, LogLevel, OcppVersion, OutgoingAction,
   PendingContext, QueuedCall, REDACTED_SENSITIVE_VALUE, Result, StopReason,
@@ -56,32 +57,32 @@ impl Engine {
       self.ensure_outbound_queue_capacity(action)?;
     }
 
-    let status = self.active_charging_status(connector);
+    let phase = self.charging_phase(connector);
 
     let local_tx_id = self.next_tx_id;
     self.next_tx_id = self.next_tx_id.saturating_add(1);
 
     let connector_state = self.connector_mut(connector)?;
-    connector_state.meter_values.begin_transaction();
-    connector_state.transaction = Some(TransactionState {
-      charging_profile: None,
-      started_online: is_connected,
-      start_protocol,
-      start_rollback_status: connector_state.status,
-      stop: StopState::Idle,
-      local_id: local_tx_id,
-      transaction_uid: uuid::Uuid::new_v4().to_string(),
-      id_token: id_token.clone(),
-      id_token_type,
-      credential_generation: 0,
-      authorization_accepted: false,
-      deauthorized: false,
-      v1_6_transaction_id: None,
-      remote_start_id,
-      seq_no: 0,
-      highest_attempted_seq_no: 0,
-    });
-    connector_state.status = status;
+    connector_state.start(
+      TransactionState {
+        charging_profile: None,
+        started_online: is_connected,
+        start_protocol,
+        stop: StopState::Idle,
+        local_id: local_tx_id,
+        transaction_uid: uuid::Uuid::new_v4().to_string(),
+        id_token: id_token.clone(),
+        id_token_type,
+        credential_generation: 0,
+        authorization: Authorization::Pending,
+        v1_6_transaction_id: None,
+        remote_start_id,
+        seq_no: 0,
+        highest_attempted_seq_no: 0,
+      },
+      phase,
+    );
+    let status = connector_state.status();
     // Preserve the change even for an offline start or a lost start reply.
     self.remember_status(connector, status);
 
@@ -268,19 +269,11 @@ impl Engine {
       )?,
     }
     let state = self.connector_mut(connector)?;
-    if let Some(tx) = &mut state.transaction
-      && tx.stop != StopState::Uncertain
-    {
-      if !state.status.out_of_service()
-        && state.status != ConnectorStatus::Finishing
-      {
-        tx.stop = StopState::Pending(Some(state.status));
-        state.status = ConnectorStatus::Finishing;
-        self.remember_status(connector, ConnectorStatus::Finishing);
-      } else if tx.stop == StopState::Idle {
-        // A duplicate stop must retain the original rollback status.
-        tx.stop = StopState::Pending(None);
-      }
+    let previous = state.status();
+    state.begin_stop();
+    let status = state.status();
+    if previous != status {
+      self.remember_status(connector, status);
     }
     self.log_transaction_stopped(connector);
     self.emit_runtime_state();
@@ -326,15 +319,18 @@ impl Engine {
     // temporary unknown ID is replaced before transmission after start ACK.
     let tx_id = v1_6_tx_id.unwrap_or(-1);
     let timestamp = now_timestamp();
-    let stop_reason = if connector_state
-      .transaction
-      .as_ref()
-      .is_some_and(|transaction| transaction.deauthorized)
-    {
-      StopReason::DeAuthorized
-    } else {
-      map_stop_reason_v1_6(reason, remote_stop)
-    };
+    let stop_reason =
+      if connector_state
+        .transaction
+        .as_ref()
+        .is_some_and(|transaction| {
+          transaction.authorization == Authorization::Denied
+        })
+      {
+        StopReason::DeAuthorized
+      } else {
+        map_stop_reason_v1_6(reason, remote_stop)
+      };
     let reason_str =
       stop_reason.as_v1_6().unwrap_or(StopReason::Local.as_str());
     let payload = to_value(&StopTransactionV1_6Request {
@@ -460,7 +456,9 @@ impl Engine {
       .connector_ref(connector)?
       .transaction
       .as_ref()
-      .is_some_and(|transaction| transaction.deauthorized);
+      .is_some_and(|transaction| {
+        transaction.authorization == Authorization::Denied
+      });
     let (trigger_reason, stopped_reason) = if deauthorized {
       (
         TransactionTriggerReason::Deauthorized,
@@ -495,81 +493,76 @@ impl Engine {
     );
   }
 
-  /// Sets connector status locally and optionally notifies CSMS.
+  /// Parses terminal input in command order.
+  #[cfg(any(feature = "terminal", test))]
   pub(in crate::simulator) fn set_connector_status(
     &mut self,
     connector: u16,
     status: &str,
     is_connected: bool,
   ) -> Result<()> {
-    let status = ConnectorStatus::parse(status).ok_or_else(|| {
+    let status = ConnectorStatus::parse_local(status).ok_or_else(|| {
       anyhow!(
         "Invalid status. Use one of: Available, Preparing, Charging, \
          SuspendedEVSE, SuspendedEV, Finishing, Reserved, Unavailable, \
          Faulted, Occupied."
       )
     })?;
-    if is_connected {
+    self.change_connector(
+      connector,
+      ConnectorChange::Status(status),
+      is_connected,
+    )
+  }
+
+  /// Applies an operator action and reports its effective status.
+  pub(in crate::simulator) fn change_connector(
+    &mut self,
+    connector: u16,
+    change: ConnectorChange,
+    is_connected: bool,
+  ) -> Result<()> {
+    let notify = is_connected && self.post_boot_ocpp_requests_allowed();
+    if notify {
       self.ensure_operation_capacity(
         OutgoingAction::StatusNotification.as_str(),
       )?;
     }
-    if connector == 0 && self.config.protocol == OcppVersion::V1_6 {
-      if !crate::ConnectorStatus::CONTROLLER_V1_6.contains(&status.as_status())
-      {
-        return Err(anyhow!(
-          "The controller status must be Available, Unavailable or Faulted."
-        ));
+    let status = if connector == 0 && self.config.protocol == OcppVersion::V1_6
+    {
+      match change {
+        ConnectorChange::Status(status)
+          if ConnectorStatus::CONTROLLER_V1_6.contains(&status) =>
+        {
+          self.controller.set_local_status(status);
+        }
+        ConnectorChange::Condition(condition) => {
+          self.controller.condition = condition;
+        }
+        _ => {
+          return Err(anyhow!(
+            "The controller status must be Available, Unavailable or Faulted."
+          ));
+        }
       }
-      self.controller_status = status;
-      self.controller_inoperative_scheduled = false;
+      self.controller.status()
     } else {
-      self.set_physical_connector_status(connector, status)?;
-    }
+      let state = self.connector_mut(connector)?;
+      state.operate(change)?;
+      state.status()
+    };
     self.mark_operation_applied();
     self.log(
       LogLevel::Info,
-      format!("Connector {} status set to {}", connector, status.display()),
+      format!("Connector {} status set to {}", connector, status.as_str()),
     );
-    if is_connected {
+    if notify {
       self.enqueue_status_notification(connector)?;
     } else {
       self.remember_status(connector, status);
     }
-    self.reconcile_reservations(is_connected);
-    Ok(())
-  }
-
-  /// Preserves operator changes across transaction rollbacks.
-  fn set_physical_connector_status(
-    &mut self,
-    connector: u16,
-    status: ConnectorStatus,
-  ) -> Result<()> {
-    let connector_state = self.connector_mut(connector)?;
-    if matches!(
-      status,
-      ConnectorStatus::Charging | ConnectorStatus::Occupied
-    ) && connector_state
-      .transaction
-      .as_ref()
-      .is_some_and(|tx| tx.deauthorized)
-    {
-      return Err(
-        crate::OperationError::new(
-          crate::ErrorKind::Unavailable,
-          "Cannot resume charging on a deauthorized transaction.",
-        )
-        .into(),
-      );
-    }
-    connector_state.status = status;
-    if let Some(tx) = &mut connector_state.transaction {
-      // A failed start must undo only the transaction's own transitions.
-      tx.start_rollback_status = status;
-      if let StopState::Pending(previous) = &mut tx.stop {
-        *previous = None;
-      }
+    if connector == 0 {
+      self.reconcile_reservations(notify);
     }
     Ok(())
   }

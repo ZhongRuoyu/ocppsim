@@ -275,7 +275,7 @@ async fn interrupted_stop_writes_cannot_be_rolled_back_by_a_retry() {
     station.connected = true;
     station.stop_transaction(1, None, false, true).unwrap();
     station.handle_disconnect("retry never sent");
-    assert_eq!(station.connectors[&1].status, ConnectorStatus::Finishing);
+    assert_eq!(station.connectors[&1].status(), ConnectorStatus::Finishing);
   }
 }
 

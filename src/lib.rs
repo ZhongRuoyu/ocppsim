@@ -107,14 +107,14 @@ pub use ocpp::{
 };
 pub use simulator::{
   BootRegistrationStatus, ConfigurationOrigin, ConfigurationValue,
-  ConnectionState, Connector, DataTransferError, DataTransferOperation,
-  DataTransferResponse, Delivery, Direction, ErrorKind, Event, EventKind,
-  Events, InstanceId, MessageKind, ObservationError, Observations, Operation,
-  OperationError, OperationEvent, OperationId, OperationOutcome,
-  OperationStage, PasswordPolicy, PendingRequest, ProtocolObservation,
-  RuntimeFault, SettingsError, Simulator, SimulatorHandle, SimulatorSettings,
-  SimulatorSettingsBuilder, Snapshot, StartTransactionOperation, Transaction,
-  TransactionStart,
+  ConnectionState, Connector, ConnectorCondition, ConnectorPhase,
+  DataTransferError, DataTransferOperation, DataTransferResponse, Delivery,
+  Direction, ErrorKind, Event, EventKind, Events, InstanceId, MessageKind,
+  ObservationError, Observations, Operation, OperationError, OperationEvent,
+  OperationId, OperationOutcome, OperationStage, PasswordPolicy,
+  PendingRequest, ProtocolObservation, RuntimeFault, SettingsError, Simulator,
+  SimulatorHandle, SimulatorSettings, SimulatorSettingsBuilder, Snapshot,
+  StartTransactionOperation, Transaction, TransactionStart,
 };
 #[cfg(feature = "terminal")]
 pub use terminal::run;

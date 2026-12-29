@@ -4,6 +4,7 @@ use super::super::payloads::{
   IdTokenPayload, ListVersion_V2_X_Response, RequestStartTransactionResponse,
   to_value,
 };
+use super::super::types::Authorization;
 use super::super::{
   Engine, IncomingAction_V2_X, LogLevel, OcppErrorCode, PendingContext,
   ResponseStatus, Result, TransactionEventRequest, TransactionTriggerReason,
@@ -329,14 +330,14 @@ impl Engine {
       .remote_start_profile(connector, request.charging_profile.as_ref())?;
     let state = self.connector_ref(connector)?;
     // F01.FR.23 also applies when a transaction awaits authorization.
-    if state.status.out_of_service() {
-      return Err(anyhow!("EVSE {connector} is {}.", state.status.display()));
+    if state.status().out_of_service() {
+      return Err(anyhow!("EVSE {connector} is {}.", state.status().as_str()));
     }
     let transaction = state
       .transaction
       .as_ref()
       .ok_or_else(|| anyhow!("No active transaction on EVSE {connector}."))?;
-    if transaction.deauthorized {
+    if transaction.authorization == Authorization::Denied {
       return Err(anyhow!(
         "Transaction on EVSE {connector} is deauthorized; finish stopping \
         it before starting another transaction."

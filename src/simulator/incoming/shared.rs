@@ -1,5 +1,6 @@
 //! Implements request behavior shared across OCPP dialects.
 
+use super::super::connector::OperationalStatus;
 use super::super::support::payload_integer;
 use super::super::types::{ProfileScope, StoredChargingProfile};
 use super::super::{
@@ -42,35 +43,23 @@ impl Engine {
     let mut scheduled = false;
     let mut changed = Vec::new();
     for connector in targets {
-      let has_active_tx = self
-        .connectors
-        .get(&connector)
-        .and_then(|item| item.transaction.as_ref())
-        .is_some();
-      if has_active_tx {
-        if target_status == ConnectorStatus::Unavailable {
-          self.schedule_availability_status(connector, target_status)?;
-          scheduled = true;
-          continue;
-        }
-        self.connector_mut(connector)?.scheduled_availability = None;
-        continue;
+      let state = self.connector_mut(connector)?;
+      let busy = state.transaction.is_some();
+      state.request_availability(target_status, busy);
+      if busy {
+        scheduled |= target_status == OperationalStatus::Inoperative;
+      } else {
+        changed.push(connector);
       }
-
-      self.apply_availability_status(connector, target_status)?;
-      changed.push(connector);
     }
 
     if matches!(request.target, ConnectorTarget::All) {
-      self.controller_inoperative_scheduled = scheduled;
-      if !scheduled
-        && self.controller_status != ConnectorStatus::Faulted
-        && self.controller_status != target_status
+      let previous = self.controller.status();
+      self.controller.request(target_status, scheduled);
+      if self.config.protocol == OcppVersion::V1_6
+        && self.controller.status() != previous
       {
-        self.controller_status = target_status;
-        if self.config.protocol == OcppVersion::V1_6 {
-          self.enqueue_status_notification(0)?;
-        }
+        self.enqueue_status_notification(0)?;
       }
     }
     self.reconcile_reservations(self.connected);
@@ -92,14 +81,14 @@ impl Engine {
     requested_connector: u16,
     reservation_id: i64,
   ) -> Result<ResponseStatus> {
-    if self.reservations.contains_key(&reservation_id)
+    if self.reservation_connector(reservation_id).is_some()
       || (requested_connector != 0
         && !self.connectors.contains_key(&requested_connector))
     {
       return Ok(ResponseStatus::Rejected);
     }
     if self.config.protocol == OcppVersion::V1_6 {
-      match self.controller_status {
+      match self.controller.status() {
         ConnectorStatus::Faulted => return Ok(ResponseStatus::Faulted),
         ConnectorStatus::Unavailable => return Ok(ResponseStatus::Unavailable),
         _ => {}
@@ -113,16 +102,13 @@ impl Engine {
     let mut refusal = None;
     for (&id, state) in self.connectors.range(targets) {
       // A connector can still be occupied after its transaction ends.
-      let reason = match state.status {
+      let reason = match state.status() {
         ConnectorStatus::Faulted => ResponseStatus::Faulted,
         ConnectorStatus::Unavailable => ResponseStatus::Unavailable,
         ConnectorStatus::Available
-          if state.transaction.is_none()
-            && !self.connector_has_reservation(id)
-            && !self.remote_start_pending(id) =>
+          if state.transaction.is_none() && !self.remote_start_pending(id) =>
         {
-          self.connector_mut(id)?.status = ConnectorStatus::Reserved;
-          self.reservations.insert(reservation_id, id);
+          self.connector_mut(id)?.reserve(reservation_id);
           self.enqueue_status_notification(id)?;
           self.emit_snapshot();
           return Ok(ResponseStatus::Accepted);
@@ -143,11 +129,11 @@ impl Engine {
     &mut self,
     reservation_id: i64,
   ) -> Result<ResponseStatus> {
-    let Some(connector) = self.reservations.remove(&reservation_id) else {
+    let Some(connector) = self.reservation_connector(reservation_id) else {
       return Ok(ResponseStatus::Rejected);
     };
 
-    if self.release_reserved_status(connector) {
+    if self.connector_mut(connector)?.release_reservation() {
       self.enqueue_status_notification(connector)?;
     }
     self.emit_snapshot();
@@ -466,19 +452,19 @@ impl Engine {
       })
       .collect();
     let result = edit(self);
-    let mut status_changed = false;
+    let mut phase_changed = false;
     for (id, old, was_affected) in previous {
       if was_affected
         || affected(self, id)
         || self.connector_schedule_limit(id) != old
       {
-        status_changed |= self
+        phase_changed |= self
           .apply_charging_profile_state(id)
           .expect("active connector is retained");
       }
     }
     // A disconnected profile switch publishes once all settings are applied.
-    if status_changed && self.connected {
+    if phase_changed && self.connected {
       self.emit_snapshot();
     }
     result

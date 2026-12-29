@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use super::types::Authorization;
 use super::{
   Engine, OcppFrame, OcppVersion, PendingCall, QueuedCall, TransactionState,
 };
@@ -50,8 +51,8 @@ impl TransactionState {
         .then(|| self.transaction_uid.clone()),
       csms_id: self.v1_6_transaction_id,
       remote_start_id: self.remote_start_id,
-      authorization_accepted: self.authorization_accepted,
-      deauthorized: self.deauthorized,
+      authorization_accepted: self.authorization == Authorization::Accepted,
+      deauthorized: self.authorization == Authorization::Denied,
     }
   }
 }
@@ -144,7 +145,7 @@ impl Engine {
     snapshot.pending_reconnect = self.security.pending_reconnect.is_some();
     snapshot.requires_tls = self.security.requires_tls();
     let controller = (self.config.protocol == OcppVersion::V1_6)
-      .then(|| self.controller_status.as_status());
+      .then(|| self.controller.status());
     if controller != snapshot.controller_status {
       snapshot.controller_status = controller;
       if let Some(events) = &mut events {
@@ -153,7 +154,10 @@ impl Engine {
     }
     for id in changes.connectors {
       let next = self.connectors.get(&id).map(|state| Connector {
-        status: state.status.as_status(),
+        status: state.status(),
+        phase: state.phase(),
+        condition: state.condition(),
+        reservation_id: state.reservation_id(),
         readings: state.meter_values.snapshot(),
         transaction: state.transaction.as_ref().map(TransactionState::snapshot),
       });

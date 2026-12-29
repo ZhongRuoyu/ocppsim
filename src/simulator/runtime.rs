@@ -7,6 +7,7 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 
+use super::connector::{ConnectorChange, ConnectorCondition, ConnectorPhase};
 use super::events::Publisher;
 use super::operation::Submission;
 use super::{Command, Diagnostic, EngineMessage, MeterInput, PasswordPolicy};
@@ -388,28 +389,79 @@ impl SimulatorHandle {
     })
   }
 
-  /// Changes connector status locally.
-  /// In OCPP 1.6, zero addresses the independent main controller and
-  /// accepts only `Available`, `Unavailable`, and `Faulted`.
-  /// An OCPP 1.6 outage releases reservations on the affected connectors.
-  /// When connected and registered, the receipt also covers the resulting
-  /// `StatusNotification`.
-  /// Otherwise it completes locally.
+  /// Sets the local inputs corresponding to a simulated connector status.
+  ///
+  /// An operative status clears the local service condition and sets the
+  /// phase or simulates a reservation. A fault or outage preserves the
+  /// phase and ends reservations. CSMS restrictions, real reservations
+  /// and an outstanding stop can still determine the reported status.
+  /// Use [`Self::set_connector_phase`] or [`Self::set_connector_condition`]
+  /// to change just one of these inputs.
+  ///
+  /// In OCPP 1.6, zero addresses the main controller and accepts only
+  /// `Available`, `Unavailable` and `Faulted`. A controller outage ends
+  /// reservations on all connectors.
+  ///
+  /// When connected and registered, the receipt covers the effective
+  /// `StatusNotification`. Otherwise it completes locally.
   ///
   /// # Errors
   ///
-  /// An unknown connector, invalid controller status, or full outbound
-  /// queue prevents the change.
-  /// A deauthorized transaction rejects `Charging` and `Occupied` with
-  /// [`ErrorKind::Unavailable`] until it ends.
+  /// An unknown connector, invalid controller status or full outbound
+  /// queue prevents the change. A deauthorized transaction rejects
+  /// `Charging` and `Occupied` until it ends.
   pub fn set_connector_status(
     &self,
     connector: u16,
     status: ConnectorStatus,
   ) -> Result<Operation, OperationError> {
-    self.submit(Command::SetConnectorStatus {
+    self.submit(Command::ChangeConnector {
       connector,
-      status: status.as_str().to_owned(),
+      change: ConnectorChange::Status(status),
+    })
+  }
+
+  /// Sets the physical phase without clearing a fault or outage.
+  ///
+  /// For example, `Available` releases the cable even when the visible
+  /// status remains `Faulted`. This does not start or end a transaction,
+  /// authorize a driver or consume a reservation. Repeating the phase
+  /// leaves start rollback and stop delivery unchanged.
+  /// The receipt follows [`Self::set_connector_status`].
+  ///
+  /// # Errors
+  ///
+  /// An unknown connector, controller zero or full outbound queue prevents
+  /// the change. A deauthorized transaction rejects `Charging` and `Occupied`.
+  pub fn set_connector_phase(
+    &self,
+    connector: u16,
+    phase: ConnectorPhase,
+  ) -> Result<Operation, OperationError> {
+    self.submit(Command::ChangeConnector {
+      connector,
+      change: ConnectorChange::Phase(phase),
+    })
+  }
+
+  /// Sets the local service condition without changing the physical phase.
+  ///
+  /// CSMS requests cannot clear a local fault or outage. Restoring local
+  /// service with `Normal` leaves CSMS restrictions in effect.
+  /// Zero addresses the OCPP 1.6 main controller. Reservation release and
+  /// receipt behavior follow [`Self::set_connector_status`].
+  ///
+  /// # Errors
+  ///
+  /// An unknown connector or full outbound queue prevents the change.
+  pub fn set_connector_condition(
+    &self,
+    connector: u16,
+    condition: ConnectorCondition,
+  ) -> Result<Operation, OperationError> {
+    self.submit(Command::ChangeConnector {
+      connector,
+      change: ConnectorChange::Condition(condition),
     })
   }
 

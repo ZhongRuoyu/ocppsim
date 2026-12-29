@@ -1,8 +1,10 @@
 //! Maintains live configuration, charging limits, and connector state.
 
+use super::super::connector::{ConnectorPhase, TransactionEnd};
 use super::super::security::validate_configured_connection;
 use super::super::types::{
-  SecurityProfileFallback, SecurityReconnectPlan, SimulatorConfig, StopState,
+  Authorization, SecurityProfileFallback, SecurityReconnectPlan,
+  SimulatorConfig, StopState,
 };
 use super::super::{
   ConfigurationKey, ConfigurationOrigin, ConnectorState, ConnectorStatus,
@@ -337,54 +339,42 @@ impl Engine {
     }
   }
 
-  /// Returns true when any active reservation targets this connector.
-  pub(in crate::simulator) fn connector_has_reservation(
+  /// Looks up the connector that owns a CSMS reservation.
+  pub(in crate::simulator) fn reservation_connector(
     &self,
-    connector: u16,
-  ) -> bool {
-    self.reservations.values().any(|item| *item == connector)
+    id: i64,
+  ) -> Option<u16> {
+    self.connectors.iter().find_map(|(&connector, state)| {
+      (state.reservation_id() == Some(id)).then_some(connector)
+    })
   }
 
-  /// Restores the idle status only while a reservation still owns it.
-  pub(in crate::simulator) fn release_reserved_status(
-    &mut self,
-    connector: u16,
-  ) -> bool {
-    let state = self
-      .connector_mut(connector)
-      .expect("reserved connector exists");
-    if state.transaction.is_none() && state.status == ConnectorStatus::Reserved
-    {
-      state.status = ConnectorStatus::Available;
-      true
-    } else {
-      false
-    }
-  }
-
-  /// Ends reservations when the affected connectors go out of service.
+  /// Releases controller-wide reservations in their original ID order.
   pub(in crate::simulator) fn reconcile_reservations(&mut self, report: bool) {
-    // Only OCPP 1.6 has a separate main controller. In 2.x a station-wide
-    // availability change takes effect on each EVSE individually.
-    let station_down = self.config.protocol == OcppVersion::V1_6
-      && self.controller_status.out_of_service();
-    let released: Vec<_> = self
-      .reservations
-      .extract_if(.., |_, id| {
-        station_down || self.connectors[id].status.out_of_service()
+    if self.config.protocol != OcppVersion::V1_6
+      || !self.controller.status().out_of_service()
+    {
+      return;
+    }
+    let mut held: Vec<_> = self
+      .connectors
+      .iter()
+      .filter_map(|(&id, state)| {
+        state.reservation_id().map(|reservation| (reservation, id))
       })
-      .map(|(_, id)| id)
       .collect();
-    for id in released {
-      if !self.release_reserved_status(id) {
+    held.sort_unstable();
+    for (_, id) in held {
+      let state = self.connector_mut(id).expect("reserved connector exists");
+      if !state.release_reservation() {
         continue;
       }
+      let status = state.status();
       if report {
-        // The command's receipt belongs to its own status report. Additional
-        // physical connector reports can wait for queue capacity.
-        self.defer_status_notification(id, ConnectorStatus::Available);
+        // The initiating operation owns only its controller report.
+        self.defer_status_notification(id, status);
       } else {
-        self.remember_status(id, ConnectorStatus::Available);
+        self.remember_status(id, status);
       }
     }
   }
@@ -418,14 +408,14 @@ impl Engine {
       .get(&connector)
       .ok_or_else(|| anyhow!("Connector {connector} does not exist."))?;
     if self.config.protocol == OcppVersion::V1_6
-      && self.controller_status.out_of_service()
+      && self.controller.status().out_of_service()
     {
       return Err(
         crate::OperationError::new(
           crate::ErrorKind::Unavailable,
           format!(
             "Cannot start a transaction while the controller is {}.",
-            self.controller_status.display()
+            self.controller.status().as_str()
           ),
         )
         .into(),
@@ -439,88 +429,46 @@ impl Engine {
     if self.remote_start_pending(connector) {
       return Err(anyhow!("Connector {connector} is awaiting authorization."));
     }
-    if self.connector_has_reservation(connector) {
+    if state.reservation_id().is_some() {
       return Err(anyhow!("Connector {connector} is reserved."));
     }
-    match state.status {
+    match state.status() {
       ConnectorStatus::Available | ConnectorStatus::Preparing => Ok(()),
       other => Err(anyhow!(
         "Connector {} is not startable while {}.",
         connector,
-        other.display()
+        other.as_str()
       )),
     }
   }
 
-  /// Applies an immediate availability state to one connector.
-  pub(in crate::simulator) fn apply_availability_status(
-    &mut self,
-    connector: u16,
-    target_status: ConnectorStatus,
-  ) -> Result<()> {
-    let has_reservation = self.connector_has_reservation(connector);
-    let connector_state = self.connector_mut(connector)?;
-    connector_state.scheduled_availability = None;
-    if connector_state.status == ConnectorStatus::Faulted {
-      return Ok(());
-    }
-    connector_state.status =
-      if target_status == ConnectorStatus::Available && has_reservation {
-        ConnectorStatus::Reserved
-      } else {
-        target_status
-      };
-    Ok(())
-  }
-
-  /// Stores an availability state to apply after the current transaction.
-  pub(in crate::simulator) fn schedule_availability_status(
-    &mut self,
-    connector: u16,
-    target_status: ConnectorStatus,
-  ) -> Result<()> {
-    self.connector_mut(connector)?.scheduled_availability = Some(target_status);
-    Ok(())
-  }
-
-  /// Releases a stopped or canceled transaction and applies pending changes.
+  /// Finalizes the session before comparing effective wire statuses.
   fn clear_transaction(
     &mut self,
     connector: u16,
-    default_status: ConnectorStatus,
+    outcome: TransactionEnd,
   ) -> Result<()> {
     let registered = self.connected && self.post_boot_ocpp_requests_allowed();
     let local_only = self.has_local_only_transaction(connector);
-    let has_reservation = self.connector_has_reservation(connector);
     let state = self.connector_mut(connector)?;
-    let scheduled = state.scheduled_availability.take();
-    let status = if default_status.out_of_service() {
-      default_status
-    } else if let Some(status) = scheduled {
-      status
-    } else if has_reservation {
-      ConnectorStatus::Reserved
-    } else {
-      default_status
-    };
-    let previous = state.status;
-    state.transaction = None;
-    state.meter_values.clear_transaction_readings();
-    state.status = status;
+    let previous = state.status();
+    let scheduled = state.end(outcome);
+    let status = state.status();
 
-    if self.controller_inoperative_scheduled
+    let controller = self.controller.status();
+    if self.controller.has_pending()
       && self
         .connectors
         .values()
         .all(|state| state.transaction.is_none())
     {
-      self.controller_inoperative_scheduled = false;
-      if self.controller_status == ConnectorStatus::Available {
-        self.controller_status = ConnectorStatus::Unavailable;
+      self.controller.complete();
+      let current = self.controller.status();
+      if current != controller {
         if self.config.protocol == OcppVersion::V1_6 && registered {
-          self.defer_status_notification(0, self.controller_status);
+          self.defer_status_notification(0, current);
         } else {
-          self.remember_status(0, self.controller_status);
+          self.remember_status(0, current);
         }
       }
     }
@@ -529,7 +477,7 @@ impl Engine {
     // In 2.x, both charging and finishing map to Occupied.
     let changed = previous.wire_status(self.config.protocol)
       != status.wire_status(self.config.protocol);
-    if registered && changed && (local_only || scheduled.is_some()) {
+    if registered && changed && (local_only || scheduled) {
       self.defer_status_notification(connector, status);
     } else {
       self.remember_status(connector, status);
@@ -645,13 +593,13 @@ impl Engine {
       }
       !dependent
     });
-    if let Some(tx) = self
+    if self
       .connector_ref(connector)?
       .transaction
       .as_ref()
-      .filter(|tx| tx.local_id == local_tx_id)
+      .is_some_and(|tx| tx.local_id == local_tx_id)
     {
-      self.clear_transaction(connector, tx.start_rollback_status)?;
+      self.clear_transaction(connector, TransactionEnd::CanceledStart)?;
     }
     if !canceled.is_empty() {
       self.publish_state();
@@ -679,66 +627,48 @@ impl Engine {
     {
       return Ok(());
     }
-    // An online stop already set Finishing when queued. Only active charging
-    // phases (including an offline stop) still need that transition.
-    let default_status = match state.status {
-      ConnectorStatus::Charging
-      | ConnectorStatus::SuspendedEvse
-      | ConnectorStatus::SuspendedEv
-      | ConnectorStatus::Occupied => ConnectorStatus::Finishing,
-      status => status,
-    };
-    self.clear_transaction(connector, default_status)
+    self.clear_transaction(connector, TransactionEnd::Stopped)
   }
 
-  /// Retires rollback state when the CSMS may already have ended the
-  /// session. A later retry cannot establish that the first stop failed.
+  /// Preserves uncertainty across retries that cannot resolve the first stop.
   pub(in crate::simulator) fn mark_stop_uncertain(
     &mut self,
     context: &PendingContext,
   ) {
-    if let Some((connector, local_tx_id)) = context.stop_target()
-      && let Ok(state) = self.connector_mut(connector)
-      && let Some(tx) = &mut state.transaction
-      && tx.local_id == local_tx_id
-    {
-      // Retain a suspension imposed by authorization or a charging limit.
-      // An explicit status override has already released the transition.
-      if let StopState::Pending(Some(previous)) = tx.stop
-        && (tx.deauthorized || previous == ConnectorStatus::SuspendedEvse)
-      {
-        state.status = ConnectorStatus::SuspendedEvse;
-      }
-      tx.stop = StopState::Uncertain;
-      let status = state.status;
-      self.remember_status(connector, status);
-    }
+    self.fail_stop(context, StopState::Uncertain);
   }
 
-  /// Clears a failed or unsent stop and undoes any transition it still owns.
+  /// Removes the last failed stop's indication, revealing the current phase.
   pub(in crate::simulator) fn roll_back_stop(
     &mut self,
     context: &PendingContext,
   ) {
-    // Multiple 1.6 stops can share the same transition.
-    if let Some((connector, local_tx_id)) = context.stop_target()
-      && !self.transaction_end_pending(connector, local_tx_id)
-      && let Ok(state) = self.connector_mut(connector)
-      && let Some(tx) = &mut state.transaction
-      && tx.local_id == local_tx_id
-      && let StopState::Pending(previous) = tx.stop
+    self.fail_stop(context, StopState::Idle);
+  }
+
+  /// Applies the failure to the session that submitted this attempt.
+  fn fail_stop(&mut self, context: &PendingContext, outcome: StopState) {
+    let Some((connector, local_tx_id)) = context.stop_target() else {
+      return;
+    };
+    // Multiple 1.6 attempts can share a single pending stop.
+    if outcome == StopState::Idle
+      && self.transaction_end_pending(connector, local_tx_id)
     {
-      tx.stop = StopState::Idle;
-      let Some(previous) = previous else {
-        return;
-      };
-      let status = if tx.deauthorized {
-        ConnectorStatus::SuspendedEvse
-      } else {
-        previous
-      };
-      state.status = status;
-      self.remember_status(connector, status);
+      return;
+    }
+    if let Ok(state) = self.connector_mut(connector)
+      && state
+        .transaction
+        .as_ref()
+        .is_some_and(|tx| tx.local_id == local_tx_id)
+    {
+      let previous = state.status();
+      state.fail_stop(outcome);
+      let status = state.status();
+      if previous != status {
+        self.remember_status(connector, status);
+      }
     }
   }
 
@@ -797,7 +727,7 @@ impl Engine {
       .connectors
       .get(&connector)
       .and_then(|state| state.transaction.as_ref())
-      .is_some_and(|tx| tx.authorization_accepted)
+      .is_some_and(|tx| tx.authorization == Authorization::Accepted)
   }
 
   /// Finds a connector by OCPP 2.x transaction ID.
@@ -840,61 +770,42 @@ impl Engine {
     Ok(state)
   }
 
-  /// Returns the active status allowed by authorization and the stored limit.
-  pub(in crate::simulator) fn active_charging_status(
+  /// Resolves the charging phase requested by the current power limit.
+  pub(in crate::simulator) fn charging_phase(
     &self,
     connector: u16,
-  ) -> ConnectorStatus {
-    let state = self.connectors.get(&connector);
-    let suspended = self
+  ) -> ConnectorPhase {
+    if self
       .composite_schedule_limit(connector, None)
-      .is_some_and(|(limit, _)| limit <= 0.0);
-    let deauthorized = state
-      .and_then(|state| state.transaction.as_ref())
-      .is_some_and(|transaction| transaction.deauthorized);
-    if deauthorized || suspended {
-      ConnectorStatus::SuspendedEvse
+      .is_some_and(|(limit, _)| limit <= 0.0)
+    {
+      ConnectorPhase::SuspendedEvse
     } else if self.config.protocol == OcppVersion::V1_6 {
-      ConnectorStatus::Charging
+      ConnectorPhase::Charging
     } else {
-      ConnectorStatus::Occupied
+      ConnectorPhase::Occupied
     }
   }
 
-  /// Applies the profile limit and reports whether the visible status changed.
+  /// Publishes a phase change even when a fault or stop hides it on the wire.
   pub(in crate::simulator) fn apply_charging_profile_state(
     &mut self,
     connector: u16,
   ) -> Result<bool> {
-    let target = self.active_charging_status(connector);
+    let phase = self.charging_phase(connector);
     let state = self.connector_mut(connector)?;
-    let Some(tx) = &mut state.transaction else {
-      return Ok(false);
-    };
-    // Limits only affect charging and station-imposed suspension. During a
-    // stop, update the phase to restore without changing the visible state.
-    let phase = match &mut tx.stop {
-      StopState::Idle | StopState::Pending(None) => &mut state.status,
-      StopState::Pending(Some(previous)) => previous,
-      StopState::Uncertain => return Ok(false),
-    };
-    if !matches!(
-      phase,
-      ConnectorStatus::Charging
-        | ConnectorStatus::Occupied
-        | ConnectorStatus::SuspendedEvse
-    ) || *phase == target
-    {
+    let previous = state.status();
+    if !state.apply_limit(phase) {
       return Ok(false);
     }
-    *phase = target;
-    if matches!(tx.stop, StopState::Pending(Some(_))) {
-      return Ok(false);
+    let status = state.status();
+    if status == previous {
+      return Ok(true);
     }
     if self.connected {
       self.enqueue_status_notification(connector)?;
     } else {
-      self.remember_status(connector, target);
+      self.remember_status(connector, status);
     }
     Ok(true)
   }

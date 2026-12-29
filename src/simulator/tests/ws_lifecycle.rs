@@ -1525,7 +1525,7 @@ async fn remote_start_v1_6_applies_charging_profile_after_authorize() {
     simulator
       .connectors
       .get(&1)
-      .map(|item| item.status.display()),
+      .map(|item| item.status().as_str()),
     Some("SuspendedEVSE")
   );
   assert!(
@@ -1708,7 +1708,7 @@ async fn request_start_v2_x_applies_charging_profile() {
       simulator
         .connectors
         .get(&1)
-        .map(|item| item.status.display()),
+        .map(|item| item.status().as_str()),
       Some("SuspendedEVSE")
     );
     assert!(
@@ -1914,7 +1914,7 @@ async fn request_start_v2_x_rejects_faulted_or_unavailable_active_evse() {
       simulator.try_send_next(&mut write).await.unwrap();
       let _ = read_ocpp_frame(&mut server_read).await;
       simulator
-        .set_connector_status(1, status.display(), false)
+        .set_connector_status(1, status.as_str(), false)
         .unwrap();
 
       simulator
@@ -1936,7 +1936,7 @@ async fn request_start_v2_x_rejects_faulted_or_unavailable_active_evse() {
       };
       assert_eq!(payload, json!({"status": "Rejected"}));
       let state = &simulator.connectors[&1];
-      assert_eq!(state.status, status);
+      assert_eq!(state.status(), status);
       let tx = state.transaction.as_ref().unwrap();
       assert_eq!(tx.id_token, "LOCAL");
       assert_eq!(tx.id_token_type, "Central");
@@ -2599,7 +2599,7 @@ async fn strict_mode_rejects_schema_invalid_v1_6_call_result() {
   assert!(simulator.pending.is_none());
   assert!(simulator.connector_ref(1).unwrap().transaction.is_none());
   assert_eq!(
-    simulator.connector_ref(1).unwrap().status,
+    simulator.connector_ref(1).unwrap().status(),
     ConnectorStatus::Available
   );
 }
@@ -2842,7 +2842,7 @@ async fn integer_fields_preserve_wire_precision() {
           station
             .connectors
             .values()
-            .all(|state| { state.status == ConnectorStatus::Available })
+            .all(|state| { state.status() == ConnectorStatus::Available })
         );
       }
       let frame = r#"[2,"start","RequestStartTransaction",{
@@ -3167,7 +3167,7 @@ async fn malformed_or_unsupported_evses_never_select_other_connectors() {
             station
               .connectors
               .values()
-              .all(|state| state.status == ConnectorStatus::Available)
+              .all(|state| state.status() == ConnectorStatus::Available)
           );
         }
       }
@@ -3207,13 +3207,13 @@ fn evse_selection_for_reservations_requires_omission_or_a_positive_id() {
       station.reserve_now_v2_x(&request).unwrap(),
       ResponseStatus::Rejected
     );
-    assert!(station.reservations.is_empty());
+    assert_no_reservations(&station);
     request.as_object_mut().unwrap().remove("evseId");
     assert_eq!(
       station.reserve_now_v2_x(&request).unwrap(),
       ResponseStatus::Accepted
     );
-    assert_eq!(station.reservations[&7], 1);
+    assert_eq!(station.connectors[&1].reservation_id(), Some(7));
   }
 }
 
@@ -3384,7 +3384,7 @@ async fn mock_csms_remote_start_meter_and_stop_v2_x_lifecycle() {
       simulator
         .connectors
         .get(&1)
-        .map(|item| item.status.display()),
+        .map(|item| item.status().as_str()),
       Some("Finishing")
     );
   }
@@ -3491,8 +3491,11 @@ async fn remote_stop_v1_6_uses_only_the_csms_transaction_id() {
     stop.context,
     PendingContext::StopTxV1_6 { connector: 2, .. }
   ));
-  assert_eq!(simulator.connectors[&1].status, ConnectorStatus::Charging);
-  assert_eq!(simulator.connectors[&2].status, ConnectorStatus::Finishing);
+  assert_eq!(simulator.connectors[&1].status(), ConnectorStatus::Charging);
+  assert_eq!(
+    simulator.connectors[&2].status(),
+    ConnectorStatus::Finishing
+  );
 }
 
 #[tokio::test]
@@ -3631,7 +3634,10 @@ async fn v1_6_denied_start_ends_the_assigned_transaction_once() {
       assert_schema_valid("schemas/1.6/StopTransaction.json", &payload);
       assert_eq!(payload["transactionId"], json!(123));
       assert_eq!(payload["reason"], json!("DeAuthorized"));
-      assert_eq!(simulator.connectors[&1].status, ConnectorStatus::Finishing);
+      assert_eq!(
+        simulator.connectors[&1].status(),
+        ConnectorStatus::Finishing
+      );
       simulator
         .handle_ws_text(build_call_result(&message_id, &json!({})), &mut write)
         .await

@@ -67,8 +67,14 @@ pub struct Transaction {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Connector {
-  /// Local connector status, before protocol-specific mapping.
+  /// Effective local status before protocol-specific mapping.
   pub status: ConnectorStatus,
+  /// Underlying phase, even during a fault, outage or pending stop.
+  pub phase: super::ConnectorPhase,
+  /// Local service condition, independent of administrative availability.
+  pub condition: super::ConnectorCondition,
+  /// Reservation assigned by the CSMS, excluding simulated reservations.
+  pub reservation_id: Option<i64>,
   /// Stored readings with their units and measurement locations.
   pub readings: Vec<MeterReading>,
   /// The active transaction, including starts awaiting a central system ID.
@@ -282,7 +288,7 @@ pub enum EventKind {
   /// The OCPP 1.6 controller changed status or the protocol changed its
   /// visibility. The value matches [`Snapshot::controller_status`].
   ControllerStatusChanged(Option<ConnectorStatus>),
-  /// A connector was added, removed, or changed status or readings.
+  /// A connector was added, removed, or changed state or readings.
   #[non_exhaustive]
   ConnectorChanged {
     /// Connector ID.

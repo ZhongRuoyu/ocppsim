@@ -22,21 +22,22 @@ use tokio_tungstenite::{
   MaybeTlsStream, WebSocketStream, client_async_with_config,
 };
 
-use crate::metering::MeterReadings;
 use crate::ocpp::{
   BootReason, CertificateType, ChargingRateUnit, ConfigurationKey,
-  ExtendedTriggerMessage_V1_6, IdTokenType, IncomingAction_V1_6,
-  IncomingAction_V2_X, OcppErrorCode, OcppFrame, OcppVersion, OutgoingAction,
-  ReadingContext, ResponseStatus, StatusNotificationErrorCode, StopReason,
-  TransactionTriggerReason, TriggerMessage_V1_6, TriggerMessage_V2_X,
-  VariableAttributeType, build_call, build_call_error, build_call_result,
-  build_call_result_error, parse_frame, validate_boot_notification_fields,
-  validate_data_transfer_fields, validate_outbound_id_token,
+  ConnectorStatus, ExtendedTriggerMessage_V1_6, IdTokenType,
+  IncomingAction_V1_6, IncomingAction_V2_X, OcppErrorCode, OcppFrame,
+  OcppVersion, OutgoingAction, ReadingContext, ResponseStatus,
+  StatusNotificationErrorCode, StopReason, TransactionTriggerReason,
+  TriggerMessage_V1_6, TriggerMessage_V2_X, VariableAttributeType, build_call,
+  build_call_error, build_call_result, build_call_result_error, parse_frame,
+  validate_boot_notification_fields, validate_data_transfer_fields,
+  validate_outbound_id_token,
 };
 use crate::sensitive::redact_url_secrets;
 use crate::simulator::events::Publisher;
 use crate::simulator::operation::{PendingOperation, Submission};
 
+mod connector;
 mod events;
 mod observation;
 mod operation;
@@ -46,6 +47,8 @@ mod settings;
 mod support;
 mod types;
 
+pub use connector::{ConnectorCondition, ConnectorPhase};
+use connector::{ConnectorState, Service};
 pub use events::{
   ConfigurationValue, ConnectionState, Connector, Direction, Event, EventKind,
   Events, InstanceId, MessageKind, ObservationError, Observations,
@@ -78,10 +81,9 @@ pub(in crate::simulator) use support::{
   required_u16_field, required_u64_field, validate_websocket_response,
 };
 pub(in crate::simulator) use types::{
-  ConfigurationEntry, ConnectorState, ConnectorStatus, Engine, HeartbeatTask,
-  PendingCall, PendingContext, QueuedCall, SecurityProfileFallback,
-  SecurityState, TransactionEventRequest, TransactionState, TxEventType,
-  normalize_identifier,
+  ConfigurationEntry, Engine, HeartbeatTask, PendingCall, PendingContext,
+  QueuedCall, SecurityProfileFallback, SecurityState, TransactionEventRequest,
+  TransactionState, TxEventType, normalize_identifier,
 };
 use types::{
   EngineMessage, SecurityReconnectPlan, SimulatorConfig,
@@ -582,15 +584,7 @@ impl Engine {
     let configuration = default_configuration_entries(&config);
     let mut connectors = BTreeMap::new();
     for connector in 1..=config.connectors {
-      connectors.insert(
-        connector,
-        ConnectorState {
-          status: ConnectorStatus::Available,
-          meter_values: MeterReadings::default(),
-          scheduled_availability: None,
-          transaction: None,
-        },
-      );
+      connectors.insert(connector, ConnectorState::default());
     }
     let security = SecurityState::new(&config, &configuration);
 
@@ -607,12 +601,10 @@ impl Engine {
       incoming_message_ids: BTreeSet::new(),
       default_profiles: BTreeMap::new(),
       station_max_profile: None,
-      controller_status: ConnectorStatus::Available,
+      controller: Service::default(),
       reported_statuses: BTreeMap::new(),
-      controller_inoperative_scheduled: false,
       connectors,
       configuration,
-      reservations: BTreeMap::new(),
       security,
       dispatch: None,
       response_origin: None,
@@ -1012,15 +1004,13 @@ impl Engine {
         expected_local_id,
         reason,
         require_online,
-      } => {
-        self.stop_transaction_command(
-          connector,
-          expected_local_id,
-          reason,
-          require_online,
-          is_connected,
-        )?;
-      }
+      } => self.stop_transaction_command(
+        connector,
+        expected_local_id,
+        reason,
+        require_online,
+        is_connected,
+      )?,
       #[cfg(any(feature = "terminal", test))]
       Command::GetMeasurands {
         connector,
@@ -1042,18 +1032,20 @@ impl Engine {
         self.send_meter_update(connector, measurand, update, is_connected)?;
       }
       Command::Heartbeat => {
-        if !self.ensure_can_send_ocpp_command(is_connected, "Heartbeat") {
-          return Ok(());
+        if self.ensure_can_send_ocpp_command(is_connected, "Heartbeat") {
+          self.enqueue_heartbeat();
         }
-        self.enqueue_heartbeat();
       }
       Command::StartHeartbeat { seconds } => {
         self.start_local_heartbeat(seconds)?;
       }
       Command::StopHeartbeat => self.stop_heartbeat(),
+      Command::ChangeConnector { connector, change } => {
+        self.change_connector(connector, change, is_connected)?;
+      }
+      #[cfg(feature = "terminal")]
       Command::SetConnectorStatus { connector, status } => {
-        let notify = is_connected && self.post_boot_ocpp_requests_allowed();
-        self.set_connector_status(connector, &status, notify)?;
+        self.set_connector_status(connector, &status, is_connected)?;
       }
       Command::Connect(_) | Command::Disconnect => {
         unreachable!("lifecycle commands are dispatched separately")
@@ -1289,15 +1281,7 @@ impl Engine {
     if count > current {
       for connector in current.saturating_add(1)..=count {
         self.remember_status(connector, ConnectorStatus::Available);
-        self.connectors.insert(
-          connector,
-          ConnectorState {
-            status: ConnectorStatus::Available,
-            meter_values: MeterReadings::default(),
-            scheduled_availability: None,
-            transaction: None,
-          },
-        );
+        self.connectors.insert(connector, ConnectorState::default());
       }
     } else if count < current {
       self.connectors.retain(|connector, _| *connector <= count);
@@ -1305,7 +1289,6 @@ impl Engine {
       self.deferred_statuses.retain(|_, (id, _)| *id <= count);
       self.reported_statuses.retain(|id, _| *id <= count);
       self.default_profiles.retain(|target, _| *target <= count);
-      self.reservations.retain(|_, connector| *connector <= count);
     }
   }
 

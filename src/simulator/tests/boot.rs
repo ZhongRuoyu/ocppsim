@@ -306,7 +306,7 @@ async fn rejected_v2_x_registration_blocks_calls_until_retry() {
       assert_eq!(code, "SecurityError");
     }
 
-    assert_eq!(station.connectors[&1].status, ConnectorStatus::Available);
+    assert_eq!(station.connectors[&1].status(), ConnectorStatus::Available);
     assert_eq!(
       station.boot_registration_status,
       BootRegistrationStatus::Rejected
@@ -347,7 +347,7 @@ async fn rejected_v2_x_calls_remain_duplicates_after_registration() {
         panic!("expected CALLERROR while {status:?}");
       };
       assert_eq!(code, expected);
-      assert_eq!(station.connectors[&1].status, ConnectorStatus::Available);
+      assert_eq!(station.connectors[&1].status(), ConnectorStatus::Available);
       assert!(station.queue.is_empty());
     }
   }

@@ -7,13 +7,13 @@ use tokio::time::Instant;
 use crate::ocpp::validate_heartbeat_interval;
 
 use super::super::support::{boot_interval_seconds, payload_integer};
-use super::super::types::{StopState, StoredChargingProfile};
+use super::super::types::{Authorization, StoredChargingProfile};
 use super::super::{
   BootRegistrationStatus, ConfigurationKey, ConfigurationOrigin,
-  ConnectorStatus, DEFAULT_BOOT_RETRY_INTERVAL, Engine, LogLevel,
-  MAX_BOOT_RETRY_INTERVAL, OcppVersion, PendingContext,
-  REDACTED_SENSITIVE_VALUE, ResponseStatus, Result, StopReason,
-  TransactionTriggerReason, TxEventType, Value, authorize_status,
+  DEFAULT_BOOT_RETRY_INTERVAL, Engine, LogLevel, MAX_BOOT_RETRY_INTERVAL,
+  OcppVersion, PendingContext, REDACTED_SENSITIVE_VALUE, ResponseStatus,
+  Result, StopReason, TransactionTriggerReason, TxEventType, Value,
+  authorize_status,
 };
 
 impl Engine {
@@ -320,6 +320,7 @@ impl Engine {
     local_tx_id: u64,
   ) -> Result<()> {
     let state = self.connector_mut(connector)?;
+    let previous = state.status();
     let Some(tx) = state
       .transaction
       .as_mut()
@@ -327,17 +328,11 @@ impl Engine {
     else {
       return Ok(());
     };
-    tx.deauthorized = true;
-    tx.authorization_accepted = false;
-    // A status override can release the stop's Finishing transition before
-    // the denial arrives. In that case no rollback will suspend charging.
-    if !state.status.out_of_service()
-      && !matches!(tx.stop, StopState::Pending(Some(_)))
-    {
-      state.status = ConnectorStatus::SuspendedEvse;
-      // A queued stop or a full queue can leave this as the last change
-      // before disconnect, even if an older report is acknowledged later.
-      self.remember_status(connector, ConnectorStatus::SuspendedEvse);
+    tx.authorization = Authorization::Denied;
+    // A full queue can leave the denial as the last change before disconnect.
+    let status = state.status();
+    if status != previous {
+      self.remember_status(connector, status);
     }
 
     // Every queued 1.6 attempt can reach the wire. Preserve the samples,
@@ -482,11 +477,11 @@ impl Engine {
   ) {
     // Only OCPP 2.x allows a remote start to replace a pending credential.
     if let Ok(tx) = self.transaction_mut(connector, local_tx_id)
-      && !tx.deauthorized
+      && tx.authorization != Authorization::Denied
       && (tx.start_protocol == OcppVersion::V1_6
         || credential_generation == Some(tx.credential_generation))
     {
-      tx.authorization_accepted = true;
+      tx.authorization = Authorization::Accepted;
     }
   }
 

@@ -381,9 +381,9 @@ impl Engine {
   /// Resolves a report target to its current local status.
   fn status_for_report(&self, connector: u16) -> Result<ConnectorStatus> {
     if connector == 0 && self.config.protocol == OcppVersion::V1_6 {
-      Ok(self.controller_status)
+      Ok(self.controller.status())
     } else {
-      Ok(self.connector_ref(connector)?.status)
+      Ok(self.connector_ref(connector)?.status())
     }
   }
 
@@ -519,21 +519,19 @@ impl Engine {
   ) {
     let change = &self.latest_statuses[&connector];
     let status = change.status;
+    let wire = status.wire_status(self.config.protocol).as_str();
     let timestamp = requested_at.unwrap_or(&change.timestamp);
     let payload = match self.config.protocol {
       OcppVersion::V1_6 => to_value(&StatusNotificationV1_6Request {
         connector_id: connector,
         error_code: StatusNotificationErrorCode::NoError.as_str(),
-        status: status.as_v1_6().as_v1_6().expect("1.6 wire status"),
+        status: wire,
         timestamp,
       }),
       OcppVersion::V2_0_1 | OcppVersion::V2_1 => {
         to_value(&StatusNotification_V2_X_Request {
           timestamp,
-          connector_status: status
-            .as_v2_x()
-            .as_v2_x()
-            .expect("2.x wire status"),
+          connector_status: wire,
           evse_id: connector,
           connector_id: 1,
         })
@@ -629,7 +627,7 @@ impl Engine {
     let action = OutgoingAction::TransactionEvent.as_str();
     self.ensure_outbound_queue_capacity(action)?;
     let protocol = self.config.protocol;
-    let status = self.connector_ref(request.connector)?.status;
+    let status = self.connector_ref(request.connector)?.status();
     let transaction =
       self.transaction_mut(request.connector, request.local_tx_id)?;
     transaction.seq_no = transaction.seq_no.saturating_add(1);

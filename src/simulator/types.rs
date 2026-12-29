@@ -12,13 +12,13 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use super::connector::{ConnectorChange, ConnectorState, Service};
 use crate::config::ResolvedConfig;
-use crate::metering::{MeterReadings, MeterUpdate};
+use crate::metering::MeterUpdate;
 use crate::ocpp::{
-  CertificateType, ChargingRateUnit, ConfigurationKey,
-  ConnectorStatus as OcppConnectorStatus, Measurand, OcppVersion,
-  SecurityEventType, StopReason, TransactionTriggerReason,
-  parse_file_transfer_protocols,
+  CertificateType, ChargingRateUnit, ConfigurationKey, ConnectorStatus,
+  Measurand, OcppVersion, SecurityEventType, StopReason,
+  TransactionTriggerReason, parse_file_transfer_protocols,
 };
 
 /// Engine settings for a charge point that may start without a target.
@@ -411,7 +411,15 @@ pub(crate) enum Command {
   },
   /// Cancel the periodic heartbeat timer.
   StopHeartbeat,
-  /// Change local connector state and report it when connected and registered.
+  /// Applies a typed operator action to a connector.
+  ChangeConnector {
+    /// Target physical connector or the 1.6 main controller.
+    connector: u16,
+    /// Local state to update.
+    change: ConnectorChange,
+  },
+  /// Parses a terminal status in command order.
+  #[cfg(feature = "terminal")]
   SetConnectorStatus {
     /// Physical connector to change.
     connector: u16,
@@ -461,97 +469,26 @@ impl From<Command> for EngineMessage {
   }
 }
 
-/// Local connector state before mapping to a protocol-specific status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::simulator) enum ConnectorStatus {
-  /// The connector is free for use.
-  Available,
-  /// A session is being prepared but energy transfer has not begun.
-  Preparing,
-  /// The connector is delivering energy.
-  Charging,
-  /// The station has paused energy delivery.
-  SuspendedEvse,
-  /// The vehicle has paused energy intake.
-  SuspendedEv,
-  /// Charging has ended but the connector is still in use.
-  Finishing,
-  /// A reservation holds this connector.
-  Reserved,
-  /// The connector is out of service.
-  Unavailable,
-  /// A fault prevents charging.
-  Faulted,
-  /// The connector is in use without a more specific charging phase.
-  Occupied,
-}
-
 impl ConnectorStatus {
-  /// Identifies service conditions that transaction changes cannot clear.
+  /// Identifies a condition that prevents service.
   pub(in crate::simulator) fn out_of_service(self) -> bool {
     matches!(self, Self::Faulted | Self::Unavailable)
   }
 
-  /// Returns the canonical internal display name for the connector status.
-  pub(in crate::simulator) fn display(self) -> &'static str {
-    self.as_status().as_str()
-  }
-
-  /// Preserves the local charging phase for public snapshots.
-  pub(in crate::simulator) fn as_status(self) -> OcppConnectorStatus {
-    match self {
-      Self::Available => OcppConnectorStatus::Available,
-      Self::Preparing => OcppConnectorStatus::Preparing,
-      Self::Charging => OcppConnectorStatus::Charging,
-      Self::SuspendedEvse => OcppConnectorStatus::SuspendedEvse,
-      Self::SuspendedEv => OcppConnectorStatus::SuspendedEv,
-      Self::Finishing => OcppConnectorStatus::Finishing,
-      Self::Reserved => OcppConnectorStatus::Reserved,
-      Self::Unavailable => OcppConnectorStatus::Unavailable,
-      Self::Faulted => OcppConnectorStatus::Faulted,
-      Self::Occupied => OcppConnectorStatus::Occupied,
-    }
-  }
-
-  /// Returns the status visible to the CSMS in the active protocol.
-  pub(in crate::simulator) fn wire_status(
-    self,
-    protocol: OcppVersion,
-  ) -> OcppConnectorStatus {
-    match protocol {
-      OcppVersion::V1_6 => self.as_v1_6(),
-      OcppVersion::V2_0_1 | OcppVersion::V2_1 => self.as_v2_x(),
-    }
-  }
-
-  /// Maps connector status to an OCPP 1.6 `StatusNotification.status` value.
-  pub(in crate::simulator) fn as_v1_6(self) -> OcppConnectorStatus {
-    match self {
-      Self::Available => OcppConnectorStatus::Available,
-      Self::Preparing => OcppConnectorStatus::Preparing,
-      Self::Charging | Self::Occupied => OcppConnectorStatus::Charging,
-      Self::SuspendedEvse => OcppConnectorStatus::SuspendedEvse,
-      Self::SuspendedEv => OcppConnectorStatus::SuspendedEv,
-      Self::Finishing => OcppConnectorStatus::Finishing,
-      Self::Reserved => OcppConnectorStatus::Reserved,
-      Self::Unavailable => OcppConnectorStatus::Unavailable,
-      Self::Faulted => OcppConnectorStatus::Faulted,
-    }
-  }
-
-  /// Maps connector status to an OCPP 2.x connector status value.
-  pub(in crate::simulator) fn as_v2_x(self) -> OcppConnectorStatus {
-    match self {
-      Self::Available => OcppConnectorStatus::Available,
-      Self::Reserved => OcppConnectorStatus::Reserved,
-      Self::Unavailable => OcppConnectorStatus::Unavailable,
-      Self::Faulted => OcppConnectorStatus::Faulted,
-      Self::Occupied
-      | Self::Preparing
-      | Self::Charging
-      | Self::SuspendedEvse
-      | Self::SuspendedEv
-      | Self::Finishing => OcppConnectorStatus::Occupied,
+  /// Converts the local status to its protocol-specific wire equivalent.
+  pub(in crate::simulator) fn wire_status(self, protocol: OcppVersion) -> Self {
+    match (protocol, self) {
+      (OcppVersion::V1_6, Self::Occupied) => Self::Charging,
+      (OcppVersion::V1_6, status) => status,
+      (
+        _,
+        Self::Preparing
+        | Self::Charging
+        | Self::SuspendedEvse
+        | Self::SuspendedEv
+        | Self::Finishing,
+      ) => Self::Occupied,
+      (_, status) => status,
     }
   }
 
@@ -569,23 +506,14 @@ impl ConnectorStatus {
     }
   }
 
-  /// Parses user or payload status text into a normalized enum value.
-  pub(in crate::simulator) fn parse(input: &str) -> Option<Self> {
+  /// Accepts the terminal's case and punctuation variants.
+  #[cfg(any(feature = "terminal", test))]
+  pub(in crate::simulator) fn parse_local(input: &str) -> Option<Self> {
     let normalized = normalize_identifier(input);
-
-    match normalized.as_str() {
-      "available" => Some(Self::Available),
-      "preparing" => Some(Self::Preparing),
-      "charging" => Some(Self::Charging),
-      "suspendedevse" => Some(Self::SuspendedEvse),
-      "suspendedev" => Some(Self::SuspendedEv),
-      "finishing" => Some(Self::Finishing),
-      "reserved" => Some(Self::Reserved),
-      "unavailable" => Some(Self::Unavailable),
-      "faulted" => Some(Self::Faulted),
-      "occupied" => Some(Self::Occupied),
-      _ => None,
-    }
+    Self::ALL
+      .iter()
+      .copied()
+      .find(|status| status.as_str().eq_ignore_ascii_case(&normalized))
   }
 }
 
@@ -647,41 +575,26 @@ impl StoredChargingProfile {
   }
 }
 
-/// Mutable state associated with one physical connector.
-#[derive(Debug, Clone)]
-pub(in crate::simulator) struct ConnectorState {
-  /// Current local availability and charging phase.
-  pub(in crate::simulator) status: ConnectorStatus,
-  /// Latest readings, including the persistent energy register.
-  pub(in crate::simulator) meter_values: MeterReadings,
-  /// Availability change deferred until the transaction ends.
-  pub(in crate::simulator) scheduled_availability: Option<ConnectorStatus>,
-  /// Current session, if the connector has one.
-  pub(in crate::simulator) transaction: Option<TransactionState>,
-}
-
-impl ConnectorState {
-  /// Returns the current session's override, if any.
-  pub(in crate::simulator) fn transaction_profile(
-    &self,
-  ) -> Option<&StoredChargingProfile> {
-    self
-      .transaction
-      .as_ref()
-      .and_then(|tx| tx.charging_profile.as_ref())
-  }
-}
-
-/// Tracks stop delivery and the connector status to restore on failure.
+/// Tracks delivery independently of what the connector reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::simulator) enum StopState {
+pub(super) enum StopState {
   /// No stop is outstanding.
   Idle,
-  /// A stop is queued or in flight. Only a stop that still owns the
-  /// transition to `Finishing` can restore the previous phase.
-  Pending(Option<ConnectorStatus>),
-  /// A write may have reached the CSMS without a usable reply.
+  /// At least one stop is queued or awaiting a response.
+  Pending,
+  /// The CSMS may already have ended this session.
   Uncertain,
+}
+
+/// Describes the decision on the current transaction credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Authorization {
+  /// No accepted response for this credential yet.
+  Pending,
+  /// The CSMS accepted the current credential.
+  Accepted,
+  /// The CSMS denied the transaction. A retry cannot authorize it again.
+  Denied,
 }
 
 /// Identities and delivery progress of a single charging session.
@@ -694,8 +607,6 @@ pub(in crate::simulator) struct TransactionState {
   pub(in crate::simulator) started_online: bool,
   /// Protocol used to interpret identifiers and subsequent events.
   pub(in crate::simulator) start_protocol: OcppVersion,
-  /// Status before the start or the latest explicit override during it.
-  pub(in crate::simulator) start_rollback_status: ConnectorStatus,
   /// Stop delivery and rollback state, independent of explicit statuses.
   pub(in crate::simulator) stop: StopState,
   /// Transaction number allocated within this simulator instance.
@@ -709,10 +620,8 @@ pub(in crate::simulator) struct TransactionState {
   pub(in crate::simulator) id_token_type: String,
   /// Distinguishes replacements even when a remote start ID is reused.
   pub(in crate::simulator) credential_generation: u64,
-  /// Whether the CSMS has accepted the transaction credential.
-  pub(in crate::simulator) authorization_accepted: bool,
-  /// Whether the transaction lost authorization.
-  pub(in crate::simulator) deauthorized: bool,
+  /// Authorization of the current credential.
+  pub(super) authorization: Authorization,
   /// Numeric ID returned by the CSMS in an OCPP 1.6 start response.
   pub(in crate::simulator) v1_6_transaction_id: Option<i64>,
   /// CSMS identifier linking an OCPP 2.x remote start to this session.
@@ -1212,19 +1121,14 @@ pub(in crate::simulator) struct Engine {
   /// Station-wide maximum shared by all physical connectors.
   pub(in crate::simulator) station_max_profile: Option<StoredChargingProfile>,
   /// Independent main controller status reported as connector zero in 1.6.
-  pub(in crate::simulator) controller_status: ConnectorStatus,
+  pub(in crate::simulator) controller: Service,
   /// Last acknowledged wire status for each target eligible for replay.
-  pub(in crate::simulator) reported_statuses:
-    BTreeMap<u16, OcppConnectorStatus>,
-  /// Whether the controller must go offline after the last transaction.
-  pub(in crate::simulator) controller_inoperative_scheduled: bool,
+  pub(in crate::simulator) reported_statuses: BTreeMap<u16, ConnectorStatus>,
   /// Physical connector state indexed by one-based ID.
   pub(in crate::simulator) connectors: BTreeMap<u16, ConnectorState>,
   /// Current OCPP values, access flags, and origins.
   pub(in crate::simulator) configuration:
     BTreeMap<ConfigurationKey, ConfigurationEntry>,
-  /// Reservation IDs mapped to their assigned connectors.
-  pub(in crate::simulator) reservations: BTreeMap<i64, u16>,
   /// Current security policy, inventory, and event history.
   pub(in crate::simulator) security: SecurityState,
   /// Version reported for the simulated local authorization list.

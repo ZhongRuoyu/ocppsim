@@ -2,10 +2,11 @@
 
 #![allow(non_camel_case_types)]
 
+use super::super::connector::OperationalStatus;
 use super::super::support::payload_integer;
 use super::super::{
-  ChargingRateUnit, ConnectorStatus, IdTokenType, OcppVersion, Result, Value,
-  anyhow, normalize_identifier, optional_u16_field, required_i64_field,
+  ChargingRateUnit, IdTokenType, OcppVersion, Result, Value, anyhow,
+  normalize_identifier, optional_u16_field, required_i64_field,
   required_string_field, required_u16_field, required_u64_field,
 };
 
@@ -140,8 +141,8 @@ impl ConnectorTarget {
 pub(in crate::simulator) struct AvailabilityRequest {
   /// Scope of the requested change.
   pub(super) target: ConnectorTarget,
-  /// Requested local state, or `None` for an unrecognized status.
-  pub target_status: Option<ConnectorStatus>,
+  /// Requested administrative state, or `None` for an unrecognized status.
+  pub target_status: Option<OperationalStatus>,
 }
 
 impl AvailabilityRequest {
@@ -567,12 +568,12 @@ impl UpdateFirmwareRequest_V2_X {
   }
 }
 
-/// Maps operative and inoperative states to local connector availability.
-fn parse_operational_status(value: &str) -> Option<ConnectorStatus> {
+/// Maps operative and inoperative states independently of connector occupancy.
+fn parse_operational_status(value: &str) -> Option<OperationalStatus> {
   let normalized = normalize_identifier(value);
   match normalized.as_str() {
-    "operative" => Some(ConnectorStatus::Available),
-    "inoperative" => Some(ConnectorStatus::Unavailable),
+    "operative" => Some(OperationalStatus::Operative),
+    "inoperative" => Some(OperationalStatus::Inoperative),
     _ => None,
   }
 }

@@ -81,6 +81,62 @@ async fn password_policy_checks_the_configured_profile_while_offline() {
 }
 
 #[tokio::test]
+async fn a_local_condition_can_hide_a_phase_change_without_losing_it() {
+  use ocppsim::{ConnectorCondition, ConnectorPhase};
+
+  let (simulator, mut events) =
+    Simulator::start(SimulatorSettings::default()).unwrap();
+  let handle = simulator.handle();
+  let before = handle.observations().snapshot();
+  let error = handle
+    .set_connector_phase(0, ConnectorPhase::Preparing)
+    .unwrap()
+    .wait()
+    .await
+    .unwrap_err();
+  assert_eq!(error.kind(), ErrorKind::InvalidInput);
+  assert!(!error.was_applied());
+  assert_eq!(handle.observations().snapshot(), before);
+
+  for mut operation in [
+    handle
+      .set_connector_condition(1, ConnectorCondition::Faulted)
+      .unwrap(),
+    handle
+      .set_connector_phase(1, ConnectorPhase::Preparing)
+      .unwrap(),
+  ] {
+    assert_eq!(operation.wait().await.unwrap(), OperationOutcome::Local);
+  }
+  let snapshot = handle.observations().snapshot();
+  let hidden = &snapshot.connectors[&1];
+  assert_eq!(hidden.phase, ConnectorPhase::Preparing);
+  assert_eq!(hidden.condition, ConnectorCondition::Faulted);
+  assert_eq!(hidden.status, ConnectorStatus::Faulted);
+  timeout(DEADLINE, async {
+    while !matches!(
+      events.recv().await.unwrap().kind,
+      EventKind::ConnectorChanged {connector: 1, state: Some(ref state), ..}
+        if state == hidden
+    ) {}
+  })
+  .await
+  .unwrap();
+
+  handle
+    .set_connector_condition(1, ConnectorCondition::Normal)
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+  assert_eq!(
+    handle.observations().snapshot().connectors[&1].status,
+    ConnectorStatus::Preparing
+  );
+  simulator.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn offline_controller_status_is_published_separately() {
   let (simulator, mut events) =
     Simulator::start(SimulatorSettings::default()).unwrap();

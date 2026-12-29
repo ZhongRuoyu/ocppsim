@@ -39,7 +39,7 @@ fn set_charging_profile_v1_6_updates_transaction_status() {
     simulator
       .connectors
       .get(&1)
-      .map(|item| item.status.display()),
+      .map(|item| item.status().as_str()),
     Some("SuspendedEVSE")
   );
 
@@ -51,7 +51,7 @@ fn set_charging_profile_v1_6_updates_transaction_status() {
     simulator
       .connectors
       .get(&1)
-      .map(|item| item.status.display()),
+      .map(|item| item.status().as_str()),
     Some("Charging")
   );
 }
@@ -95,7 +95,7 @@ fn set_charging_profile_v2_x_updates_transaction_status() {
       simulator
         .connectors
         .get(&1)
-        .map(|item| item.status.display()),
+        .map(|item| item.status().as_str()),
       Some("SuspendedEVSE")
     );
 
@@ -107,7 +107,7 @@ fn set_charging_profile_v2_x_updates_transaction_status() {
       simulator
         .connectors
         .get(&1)
-        .map(|item| item.status.display()),
+        .map(|item| item.status().as_str()),
       Some("Occupied")
     );
   });
@@ -197,7 +197,7 @@ fn clear_profile_distinguishes_station_connector_and_omitted_targets() {
     station.apply_set_charging_profile(1, &profile).unwrap();
     assert_eq!(clear(&mut station, Some(0), 0), ResponseStatus::Unknown);
     assert_eq!(
-      station.connectors[&1].status,
+      station.connectors[&1].status(),
       ConnectorStatus::SuspendedEvse
     );
 
@@ -218,13 +218,17 @@ fn clear_profile_distinguishes_station_connector_and_omitted_targets() {
       Some(0.0)
     );
     assert_eq!(
-      station.connectors[&1].status,
+      station.connectors[&1].status(),
       ConnectorStatus::SuspendedEvse
     );
     assert!(station.connector_profile(2).is_none());
     assert_eq!(
-      station.connectors[&2].status,
-      station.active_charging_status(2)
+      station.connectors[&2].status(),
+      if protocol == OcppVersion::V1_6 {
+        ConnectorStatus::Charging
+      } else {
+        ConnectorStatus::Occupied
+      }
     );
     assert_eq!(clear(&mut station, Some(0), 0), ResponseStatus::Unknown);
     assert_eq!(clear(&mut station, Some(1), 0), ResponseStatus::Accepted);
@@ -243,7 +247,7 @@ fn clear_profile_matches_inferred_purpose_and_stack_level() {
     station
       .start_transaction(1, "driver".into(), false, None, false)
       .unwrap();
-    let initial_status = station.connectors[&1].status;
+    let initial_status = station.connectors[&1].status();
     for field in ["chargingProfilePurpose", "stackLevel"] {
       let mut profile = zero_limit_profile(protocol);
       let value = profile.as_object_mut().unwrap().remove(field).unwrap();
@@ -252,7 +256,7 @@ fn clear_profile_matches_inferred_purpose_and_stack_level() {
         ResponseStatus::Accepted
       );
       assert_eq!(
-        station.connectors[&1].status,
+        station.connectors[&1].status(),
         ConnectorStatus::SuspendedEvse
       );
       let criteria = json!({(field): value});
@@ -269,7 +273,7 @@ fn clear_profile_matches_inferred_purpose_and_stack_level() {
         "{protocol:?}: {field}"
       );
       assert!(composite_schedule(&station, 1, None).is_none());
-      assert_eq!(station.connectors[&1].status, initial_status);
+      assert_eq!(station.connectors[&1].status(), initial_status);
     }
   }
 }
@@ -632,7 +636,7 @@ fn non_finite_limits_cannot_replace_a_suspending_profile() {
       assert!(station.apply_set_charging_profile(0, &profile).is_err());
       assert_eq!(station.connector_profile(1), Some(&stored));
       assert_eq!(
-        station.connectors[&1].status,
+        station.connectors[&1].status(),
         ConnectorStatus::SuspendedEvse
       );
       assert_eq!(
@@ -697,12 +701,15 @@ fn stored_zero_profile_suspends_subsequent_transaction_start() {
       simulator
         .apply_set_charging_profile(1, &zero_limit_profile(protocol))
         .unwrap();
-      assert_eq!(simulator.connectors[&1].status, ConnectorStatus::Available);
+      assert_eq!(
+        simulator.connectors[&1].status(),
+        ConnectorStatus::Available
+      );
       simulator
         .start_transaction(1, "TOKEN".into(), remote_start, None, true)
         .unwrap();
       assert_eq!(
-        simulator.connectors[&1].status,
+        simulator.connectors[&1].status(),
         ConnectorStatus::SuspendedEvse
       );
 
@@ -731,7 +738,7 @@ fn stored_zero_profile_suspends_subsequent_transaction_start() {
       } else {
         ConnectorStatus::Occupied
       };
-      assert_eq!(simulator.connectors[&1].status, expected);
+      assert_eq!(simulator.connectors[&1].status(), expected);
       assert!(simulator.connectors[&1].transaction.is_some());
     }
   }
@@ -750,17 +757,38 @@ fn limits_preserve_non_charging_states() {
         .start_transaction(1, "driver".into(), false, None, true)
         .unwrap();
       station
-        .set_connector_status(1, status.display(), false)
+        .set_connector_status(1, status.as_str(), false)
         .unwrap();
       station
         .apply_set_charging_profile(1, &zero_limit_profile(protocol))
         .unwrap();
-      assert_eq!(station.connectors[&1].status, status);
+      assert_eq!(station.connectors[&1].status(), status);
       station.clear_charging_profiles_matching(Some(1), |_| true);
-      assert_eq!(station.connectors[&1].status, status);
+      assert_eq!(station.connectors[&1].status(), status);
       assert_eq!(station.queue.len(), 1);
     }
   }
+}
+
+#[test]
+fn a_hidden_profile_change_updates_the_snapshot_without_a_report() {
+  use crate::ConnectorPhase;
+  use crate::simulator::events::Publisher;
+
+  let mut station = simulator_for_tests();
+  station.connected = true;
+  station
+    .start_transaction(1, "driver".into(), false, None, false)
+    .unwrap();
+  station.set_connector_status(1, "Faulted", false).unwrap();
+  let (publisher, observations, _) = Publisher::new(OcppVersion::V1_6);
+  station.initialize_observations(publisher);
+  let profile = zero_limit_profile(OcppVersion::V1_6);
+  station.apply_set_charging_profile(1, &profile).unwrap();
+  let snapshot = observations.snapshot();
+  assert_eq!(snapshot.connectors[&1].status, ConnectorStatus::Faulted);
+  assert_eq!(snapshot.connectors[&1].phase, ConnectorPhase::SuspendedEvse);
+  assert!(station.queue.is_empty());
 }
 
 #[test]
@@ -785,7 +813,7 @@ fn profile_changes_during_stop_apply_only_on_rollback() {
       } else {
         station.apply_set_charging_profile(1, &profile).unwrap();
       }
-      assert_eq!(station.connectors[&1].status, ConnectorStatus::Finishing);
+      assert_eq!(station.connectors[&1].status(), ConnectorStatus::Finishing);
       assert_eq!(station.queue.len(), 1);
       station.handle_disconnect("unsent stop");
       let expected = if !clear {
@@ -795,7 +823,7 @@ fn profile_changes_during_stop_apply_only_on_rollback() {
       } else {
         ConnectorStatus::Occupied
       };
-      assert_eq!(station.connectors[&1].status, expected);
+      assert_eq!(station.connectors[&1].status(), expected);
     }
   }
 }
@@ -836,7 +864,7 @@ fn zero_limit_remains_effective_after_stop_failure() {
           .unwrap();
       }
       assert_eq!(
-        simulator.connectors[&1].status,
+        simulator.connectors[&1].status(),
         ConnectorStatus::SuspendedEvse
       );
       assert!(simulator.connectors[&1].transaction.is_some());
@@ -971,7 +999,7 @@ async fn remote_start_limits_expire_on_cancellation_or_a_confirmed_stop() {
       }
       request_remote_start(&mut station, transaction_profile(protocol)).await;
       assert_eq!(
-        station.connectors[&1].status,
+        station.connectors[&1].status(),
         ConnectorStatus::SuspendedEvse
       );
       match outcome {
@@ -1036,7 +1064,7 @@ async fn remote_start_limits_expire_on_cancellation_or_a_confirmed_stop() {
         .start_transaction(1, "next".into(), false, None, false)
         .unwrap();
       assert_ne!(
-        station.connectors[&1].status,
+        station.connectors[&1].status(),
         ConnectorStatus::SuspendedEvse
       );
     }
@@ -1099,7 +1127,7 @@ fn set_transaction_profiles_require_a_matching_session() {
       ResponseStatus::Accepted
     );
     assert_eq!(
-      station.connectors[&1].status,
+      station.connectors[&1].status(),
       ConnectorStatus::SuspendedEvse
     );
     station.stop_transaction(1, None, false, false).unwrap();
@@ -1174,7 +1202,7 @@ fn reinstalling_an_effective_zero_limit_reconciles_the_local_phase() {
         ResponseStatus::Accepted
       );
       assert_eq!(
-        station.connectors[&1].status,
+        station.connectors[&1].status(),
         ConnectorStatus::SuspendedEvse
       );
       assert_eq!(station.queue.len(), 1);
@@ -1216,10 +1244,10 @@ fn clearing_a_transaction_profile_reapplies_an_equal_default() {
       Some((0.0, ChargingRateUnit::W))
     );
     assert_eq!(
-      station.connectors[&1].status,
+      station.connectors[&1].status(),
       ConnectorStatus::SuspendedEvse
     );
-    assert_eq!(station.connectors[&2].status, ConnectorStatus::Charging);
+    assert_eq!(station.connectors[&2].status(), ConnectorStatus::Charging);
     assert_eq!(station.queue.len(), 1);
   }
 }
@@ -1290,7 +1318,7 @@ fn unsupported_purposes_preserve_the_default_and_active_phase() {
       assert_eq!(status["status"], "Rejected");
       assert_eq!(station.connector_profile(1).unwrap().limit, 0.0);
       assert_eq!(
-        station.connectors[&1].status,
+        station.connectors[&1].status(),
         ConnectorStatus::SuspendedEvse
       );
     }
@@ -1385,7 +1413,7 @@ async fn unsupported_schedules_cannot_replace_a_station_limit() {
       assert_eq!(response["status"], "Rejected", "{key}");
       assert_eq!(response["statusInfo"]["reasonCode"], reason, "{key}");
       assert_eq!(
-        station.connectors[&2].status,
+        station.connectors[&2].status(),
         ConnectorStatus::SuspendedEvse
       );
       assert_eq!(
@@ -1490,7 +1518,7 @@ async fn disabled_schedule_options_preserve_ordinary_charging() {
   profile["id"] = json!(2);
   profile["chargingProfilePurpose"] = json!("TxProfile");
   request_remote_start(&mut station, profile).await;
-  assert_eq!(station.connectors[&1].status, ConnectorStatus::Occupied);
+  assert_eq!(station.connectors[&1].status(), ConnectorStatus::Occupied);
   assert_eq!(
     station.composite_schedule_limit(1, None),
     Some((16.0, ChargingRateUnit::A))
@@ -1568,7 +1596,7 @@ fn suspended_legacy_limits_do_not_offset_grid_consumption() {
         .unwrap();
     }
     assert_eq!(
-      station.connectors[&1].status,
+      station.connectors[&1].status(),
       ConnectorStatus::SuspendedEvse
     );
     for limit in [-5.0, -0.1, 0.0, 0.1] {
@@ -1626,7 +1654,7 @@ fn station_shares_round_down_from_the_supplied_decimal() {
           );
         }
         assert_eq!(
-          station.connectors[&1].status == ConnectorStatus::SuspendedEvse,
+          station.connectors[&1].status() == ConnectorStatus::SuspendedEvse,
           share == 0.0
         );
       }
@@ -1665,7 +1693,7 @@ fn v2_1_rejects_negative_limits_before_changing_the_schedule() {
     station.composite_schedule_limit(0, None),
     Some((10.0, ChargingRateUnit::W))
   );
-  assert_eq!(station.connectors[&1].status, ConnectorStatus::Occupied);
+  assert_eq!(station.connectors[&1].status(), ConnectorStatus::Occupied);
   // Keep the remote ID distinct so ownership cannot mask a sign error.
   let mut remote = profile_with_limit(protocol, "TxProfile", 2, "W", 0.0);
   for (limit, valid) in [
@@ -1736,7 +1764,7 @@ fn retained_limits_use_the_wire_precision_of_the_active_protocol() {
     ),
   ] {
     station.apply_connection_config(resized_station(protocol, 2));
-    assert_eq!(station.connectors[&2].status, status);
+    assert_eq!(station.connectors[&2].status(), status);
     for (id, expected) in (0..=2).zip(limits) {
       let schedule = composite_schedule(&station, id, Some("A")).unwrap();
       assert_eq!(schedule["chargingSchedulePeriod"][0]["limit"], expected);
@@ -1784,7 +1812,7 @@ fn station_maximum_caps_both_connectors_in_either_installation_order() {
           Some((0.0, ChargingRateUnit::W))
         );
         assert_eq!(
-          station.connectors[&id].status,
+          station.connectors[&id].status(),
           ConnectorStatus::SuspendedEvse
         );
       }
@@ -1799,7 +1827,7 @@ fn station_maximum_caps_both_connectors_in_either_installation_order() {
         Some((2.0, ChargingRateUnit::W))
       );
       assert_ne!(
-        station.connectors[&1].status,
+        station.connectors[&1].status(),
         ConnectorStatus::SuspendedEvse
       );
       assert_eq!(
@@ -1853,7 +1881,7 @@ fn a_profile_id_replaces_every_copy_across_scopes() {
     );
     assert_eq!(station.composite_schedule_limit(2, None), None);
     assert_eq!(
-      station.connectors[&1].status,
+      station.connectors[&1].status(),
       ConnectorStatus::SuspendedEvse
     );
     station.stop_transaction(1, None, false, false).unwrap();
@@ -1881,11 +1909,11 @@ fn clear_by_id_finds_hidden_defaults_and_live_transaction_profiles() {
   };
   assert_eq!(clear(&mut station, 41), ResponseStatus::Accepted);
   assert_eq!(
-    station.connectors[&1].status,
+    station.connectors[&1].status(),
     ConnectorStatus::SuspendedEvse
   );
   assert_eq!(clear(&mut station, 42), ResponseStatus::Accepted);
-  assert_eq!(station.connectors[&1].status, ConnectorStatus::Charging);
+  assert_eq!(station.connectors[&1].status(), ConnectorStatus::Charging);
   assert_no_charging_profiles(&station);
 }
 
@@ -1949,7 +1977,7 @@ async fn clearing_a_pending_profile_keeps_the_authorization() {
         )
         .unwrap();
       assert_eq!(station.queue.front().unwrap().action, "StartTransaction");
-      assert_eq!(station.connectors[&1].status, ConnectorStatus::Charging);
+      assert_eq!(station.connectors[&1].status(), ConnectorStatus::Charging);
       assert_no_charging_profiles(&station);
     }
   }
@@ -1994,7 +2022,7 @@ async fn station_cap_supersedes_a_remote_profile_awaiting_authorization() {
       .unwrap();
     assert_eq!(station.queue.front().unwrap().action, "StartTransaction");
     assert_eq!(
-      station.connectors[&1].status,
+      station.connectors[&1].status(),
       ConnectorStatus::SuspendedEvse
     );
     assert_eq!(
@@ -2063,7 +2091,7 @@ fn resizing_the_station_recalculates_its_charging_budget() {
     (2, 0.1, ConnectorStatus::Charging),
   ] {
     station.apply_connection_config(resized_station(protocol, count));
-    assert_eq!(station.connectors[&1].status, status);
+    assert_eq!(station.connectors[&1].status(), status);
     assert_eq!(station.latest_statuses[&1].status, status);
     assert_eq!(
       station.composite_schedule_limit(count, None),
@@ -2410,7 +2438,7 @@ async fn pending_authorizations_keep_their_profile_ids_until_cleared() {
         &json!({"idTagInfo":{"status":"Accepted"}}),
       )
       .unwrap();
-    assert_eq!(station.connectors[&1].status, ConnectorStatus::Charging);
+    assert_eq!(station.connectors[&1].status(), ConnectorStatus::Charging);
     assert!(station.connector_profile(1).is_none());
     assert!(station.remote_start_pending(2));
     assert_eq!(
@@ -2452,13 +2480,13 @@ async fn remote_rebinding_can_replace_only_its_own_override() {
     assert_eq!(tx.remote_start_id, Some(42));
     assert_eq!(tx.credential_generation, 0);
     assert_eq!(
-      station.connectors[&1].status,
+      station.connectors[&1].status(),
       ConnectorStatus::SuspendedEvse
     );
     assert!(station.remote_start_profile(2, Some(&temporary)).is_err());
     let accepted = profile_response(&mut station, action, rebind(1)).await;
     assert_eq!(accepted["status"], "Accepted");
-    assert_eq!(station.connectors[&1].status, ConnectorStatus::Occupied);
+    assert_eq!(station.connectors[&1].status(), ConnectorStatus::Occupied);
     assert_eq!(station.connector_profile(1).unwrap().limit, 6.0);
     assert_eq!(station.default_profiles[&1].id, Some(8));
     assert_eq!(

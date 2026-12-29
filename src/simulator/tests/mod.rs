@@ -75,6 +75,12 @@ fn simulator_for_tests() -> Engine {
   simulator_for_tests_with_protocol(OcppVersion::V1_6)
 }
 
+fn assert_no_reservations(station: &Engine) {
+  for (id, state) in &station.connectors {
+    assert_eq!(state.reservation_id(), None, "connector {id}");
+  }
+}
+
 fn drain_log_messages(
   ui_rx: &mut mpsc::UnboundedReceiver<Diagnostic>,
 ) -> Vec<String> {
