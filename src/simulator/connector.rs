@@ -118,6 +118,11 @@ impl Availability {
 
   /// Records the CSMS decision for this target.
   pub(super) fn request(&mut self, target: OperationalStatus, defer: bool) {
+    // A fault can make a retry match the visible state. Keep the
+    // original schedule until the transaction ends or the CSMS cancels it.
+    if self.pending == Some(target) {
+      return;
+    }
     if defer {
       self.pending = (target != self.current).then_some(target);
       return;
@@ -228,6 +233,22 @@ impl ConnectorState {
   /// Returns the local service condition before applying CSMS restrictions.
   pub(super) fn condition(&self) -> ConnectorCondition {
     self.service.condition
+  }
+
+  /// Reports the state of the addressed target before a request.
+  /// Independent parent and child restrictions affect the final report,
+  /// but cannot turn a differing G03 request into a matching one.
+  pub(super) fn inoperative_at(&self, scope: AvailabilityScope) -> bool {
+    match scope {
+      AvailabilityScope::All | AvailabilityScope::Station => {
+        self.status().out_of_service()
+      }
+      AvailabilityScope::Evse => {
+        self.condition() != ConnectorCondition::Normal
+          || self.evse.inoperative()
+      }
+      AvailabilityScope::Connector => self.service.restriction().is_some(),
+    }
   }
 
   /// Computes the single local status used by snapshots and OCPP reports.

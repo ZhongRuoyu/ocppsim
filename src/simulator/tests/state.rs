@@ -2045,6 +2045,93 @@ fn controller_availability_waits_for_the_last_transaction_and_can_be_canceled()
 }
 
 #[test]
+fn a_faulted_controller_defers_recovery_without_clearing_the_fault() {
+  let mut station = simulator_for_tests();
+  station
+    .start_transaction(1, "driver".into(), false, None, false)
+    .unwrap();
+  station.set_connector_status(0, "Faulted", false).unwrap();
+  assert_eq!(
+    change_station_availability(&mut station, "Operative"),
+    ResponseStatus::Scheduled
+  );
+  assert!(station.queue.is_empty());
+  station.stop_transaction(1, None, false, false).unwrap();
+  assert_eq!(station.controller.status(), ConnectorStatus::Faulted);
+  assert_eq!(
+    station.reserve_connector(2, 42).unwrap(),
+    ResponseStatus::Faulted
+  );
+}
+
+#[test]
+fn controller_recovery_keeps_reservations_blocked_until_the_last_stop() {
+  for override_fault in [false, true] {
+    let mut station = simulator_for_tests();
+    // An administratively disabled controller can still have to wait for
+    // transactions that started offline under a different protocol.
+    change_station_availability(&mut station, "Inoperative");
+    for id in 1..=2 {
+      station
+        .change_availability_v1_6(
+          &json!({"connectorId":id, "type":"Operative"}),
+        )
+        .unwrap();
+    }
+    station.apply_connection_config(connection_config_for_state_tests(
+      OcppVersion::V2_0_1,
+    ));
+    for id in 1..=2 {
+      station
+        .start_transaction(id, "driver".into(), false, None, false)
+        .unwrap();
+    }
+    station.apply_connection_config(connection_config_for_state_tests(
+      OcppVersion::V1_6,
+    ));
+    station.connected = true;
+    station.boot_registration_status = BootRegistrationStatus::Accepted;
+    station.queue.clear();
+    for _ in 0..2 {
+      assert_eq!(
+        change_station_availability(&mut station, "Operative"),
+        ResponseStatus::Scheduled
+      );
+    }
+    // A local stop reports its own phase before the last session ends.
+    station.stop_transaction(1, None, false, false).unwrap();
+    station.enqueue_deferred_status_notifications();
+    assert_eq!(queued_status_connector_ids(&station), [1]);
+    assert_eq!(station.queue[0].payload["status"], "Finishing");
+    station.set_connector_status(1, "Available", true).unwrap();
+    assert_eq!(station.queue[1].payload["status"], "Available");
+    station.queue.clear();
+    assert_eq!(
+      station.reserve_connector(1, 42).unwrap(),
+      ResponseStatus::Unavailable
+    );
+    assert!(station.queue.is_empty());
+    if override_fault {
+      station.set_connector_status(0, "Faulted", false).unwrap();
+    }
+    station.stop_transaction(2, None, false, false).unwrap();
+    station.enqueue_deferred_status_notifications();
+    assert_eq!(station.queue.back().unwrap().payload["status"], "Finishing");
+    if override_fault {
+      assert_eq!(station.controller.status(), ConnectorStatus::Faulted);
+      assert_eq!(queued_status_connector_ids(&station), [2]);
+    } else {
+      assert_eq!(queued_status_connector_ids(&station), [0, 2]);
+      assert_eq!(station.queue[0].payload["status"], "Available");
+      assert_eq!(
+        station.reserve_connector(1, 42).unwrap(),
+        ResponseStatus::Accepted
+      );
+    }
+  }
+}
+
+#[test]
 fn change_availability_v1_6_requires_connector_id() {
   let mut simulator = simulator_for_tests();
   let result = simulator.change_availability_v1_6(&json!({

@@ -677,16 +677,19 @@ A later local or remote stop retains the `DeAuthorized` reason and
 Charging profile changes and later authorization responses cannot restore
 charging, and remote starts cannot reuse the transaction before it ends.
 
-Availability changes to `Inoperative` are scheduled when the target connector
-has an active transaction.
-The scheduled `Unavailable` state is applied after the stop or transaction-end
-event is acknowledged.
-An explicit fault takes priority over scheduled or immediate availability
-changes until the operator changes the connector status.
-Stopping a transaction or denying its authorization preserves `Faulted` and
-`Unavailable`.
-A denial suspends charging even if an operator changed the connector status
-after queueing a stop.
+During a transaction, the station accepts a matching availability request
+and schedules a change in either direction.
+In OCPP 2.x, the station is operative while any EVSE can charge.
+The station decides a station-wide request before updating idle EVSEs.
+An EVSE or connector request uses that target's own state.
+An overlapping outage can therefore keep the connector unavailable after
+its own restriction ends.
+Only changed connector statuses require availability reports.
+
+Local faults and unavailability take precedence over administrative changes.
+The operator and CSMS must each lift their own restrictions.
+Restoring service preserves occupancy until the cable is removed.
+A denial prevents energy delivery while retaining the physical phase.
 The connector rejects local `Charging` and `Occupied` overrides until the
 deauthorized transaction ends.
 
@@ -695,8 +698,8 @@ In OCPP 1.6, a faulted or unavailable main controller returns `Faulted` or
 `Unavailable` for new reservations, including automatic connector selection.
 A fault or unavailability ends existing reservations on the affected connector,
 or on all connectors for a controller outage.
-A connector held in `Reserved` becomes `Available` when its reservation ends,
-unless it has itself gone out of service.
+A plug-in alone leaves the connector `Reserved`.
+Canceling a reservation reveals the underlying phase, including occupancy.
 Reservation support is partial in every version: token ownership and expiry
 fields are checked for presence but are not retained or enforced.
 Reservations do not expire automatically, and even the reservation owner cannot

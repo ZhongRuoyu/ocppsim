@@ -38,7 +38,7 @@ const UNREQUESTED_EXTENSION: ResponseHeader =
   (SEC_WEBSOCKET_EXTENSIONS, "permessage-deflate");
 const OTHER_UPGRADE: ResponseHeader = (UPGRADE, "h2c");
 
-/// OCPP 2.x availability targets for the first physical connector.
+/// Availability targets for the first physical connector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AvailabilityTarget {
   Station,
@@ -130,14 +130,22 @@ impl Csms {
     expected: &str,
   ) {
     let id = uuid::Uuid::new_v4().to_string();
-    let mut payload = json!({"operationalStatus": status});
-    match target {
-      AvailabilityTarget::Station => {}
-      AvailabilityTarget::Evse => payload["evse"] = json!({"id": 1}),
-      AvailabilityTarget::Connector => {
-        payload["evse"] = json!({"id": 1, "connectorId": 1});
+    let payload = match (self.handle.observations().snapshot().protocol, target)
+    {
+      (OcppVersion::V1_6, AvailabilityTarget::Evse) => {
+        panic!("1.6 has no EVSE target")
       }
-    }
+      (OcppVersion::V1_6, _) => json!({
+        "connectorId": u16::from(target == AvailabilityTarget::Connector), "type": status
+      }),
+      (_, AvailabilityTarget::Station) => json!({"operationalStatus":status}),
+      (_, AvailabilityTarget::Evse) => {
+        json!({"evse":{"id":1},"operationalStatus":status})
+      }
+      (_, AvailabilityTarget::Connector) => {
+        json!({"evse":{"id":1,"connectorId":1},"operationalStatus":status})
+      }
+    };
     self
       .send(json!([2, id, "ChangeAvailability", payload]))
       .await;
@@ -1151,6 +1159,214 @@ async fn reconnect_replays_the_connector_outage_after_start_rollback() {
     .await;
   peer.expect_connector_status("Available", Available).await;
   peer.finish().await;
+}
+
+#[tokio::test]
+async fn recovery_waits_for_the_session_even_under_another_outage() {
+  use AvailabilityTarget::{Connector, Evse, Station};
+  use ocppsim::{ConnectorCondition, ConnectorStatus};
+
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut cases = vec![(Connector, None)];
+    if protocol != OcppVersion::V1_6 {
+      for first in [Connector, Evse, Station] {
+        for second in [Station, Evse, Connector] {
+          if first != second {
+            cases.push((first, Some(second)));
+          }
+        }
+      }
+    }
+    for (target, other) in cases {
+      for (condition, pending) in [
+        (ConnectorCondition::Faulted, false),
+        (ConnectorCondition::Unavailable, false),
+        (ConnectorCondition::Faulted, true),
+        (ConnectorCondition::Unavailable, true),
+      ] {
+        if pending && other.is_none() {
+          continue;
+        }
+        let mut peer = Csms::connect(protocol, 1).await;
+        let _ = peer.start_local_transaction(protocol).await;
+        let initial = peer.frame().await;
+        peer.acknowledge_status(&initial).await;
+        if let Some(scope) = other
+          && pending
+        {
+          peer
+            .change_availability(scope, "Inoperative", "Scheduled")
+            .await;
+        }
+        let change = peer.handle.set_connector_condition(1, condition).unwrap();
+        peer.exchange(change, "StatusNotification", json!({})).await;
+        peer
+          .change_availability(target, "Inoperative", "Accepted")
+          .await;
+        if let Some(scope) = other
+          && !pending
+        {
+          peer
+            .change_availability(scope, "Inoperative", "Accepted")
+            .await;
+        }
+        for _ in 0..2 {
+          peer
+            .change_availability(target, "Operative", "Scheduled")
+            .await;
+        }
+        // Repairing the local condition must leave the administrative
+        // restriction in place until the CSMS acknowledges the stop.
+        let repair = peer
+          .handle
+          .set_connector_condition(1, ConnectorCondition::Normal)
+          .unwrap();
+        let (_, report) =
+          peer.exchange(repair, "StatusNotification", json!({})).await;
+        let v1_6 = protocol == OcppVersion::V1_6;
+        let field = if v1_6 { "status" } else { "connectorStatus" };
+        assert_eq!(report[3][field], "Unavailable");
+        let mut stop = peer.handle.stop_transaction_online(1, None).unwrap();
+        let end = peer.frame().await;
+        assert_eq!(
+          end[2],
+          if v1_6 {
+            "StopTransaction"
+          } else {
+            "TransactionEvent"
+          }
+        );
+        peer.reply(&end, json!({})).await;
+        wait_operation(&mut stop).await.unwrap();
+        if let Some(scope) = other {
+          peer
+            .expect_connector_status(
+              "Unavailable",
+              ConnectorStatus::Unavailable,
+            )
+            .await;
+          peer.expect_reservation("Unavailable").await;
+          peer
+            .change_availability(scope, "Operative", "Accepted")
+            .await;
+        }
+        let wire = if v1_6 { "Finishing" } else { "Occupied" };
+        peer
+          .expect_connector_status(wire, ConnectorStatus::Finishing)
+          .await;
+        peer.expect_reservation("Occupied").await;
+        peer.finish().await;
+      }
+    }
+  }
+}
+
+#[tokio::test]
+async fn station_availability_accounts_for_other_operational_evses() {
+  use AvailabilityTarget::Station;
+  use ocppsim::ConnectorCondition;
+
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let settings = SimulatorSettings::builder()
+      .protocol(protocol)
+      .connectors(2);
+    let mut peer = Csms::connect_with(settings, 2).await;
+    let second = peer.frame().await;
+    assert_eq!(second[3]["evseId"], 2);
+    peer.acknowledge_status(&second).await;
+    let _ = peer.start_local_transaction(protocol).await;
+    peer.expect_status_report("Occupied").await;
+    let fault = peer
+      .handle
+      .set_connector_condition(1, ConnectorCondition::Faulted)
+      .unwrap();
+    peer.exchange(fault, "StatusNotification", json!({})).await;
+
+    // EVSE 2 can still charge, so the station is operative.
+    peer
+      .change_availability(Station, "Operative", "Accepted")
+      .await;
+    peer
+      .change_availability(Station, "Inoperative", "Scheduled")
+      .await;
+    let idle = peer.frame().await;
+    assert_eq!(idle[3]["evseId"], 2);
+    assert_eq!(idle[3]["connectorStatus"], "Unavailable");
+    peer.acknowledge_status(&idle).await;
+
+    let repair = peer
+      .handle
+      .set_connector_condition(1, ConnectorCondition::Normal)
+      .unwrap();
+    let (_, active) =
+      peer.exchange(repair, "StatusNotification", json!({})).await;
+    assert_eq!(active[3]["connectorStatus"], "Occupied");
+    let stop = peer.handle.stop_transaction(1, None).unwrap();
+    peer.exchange(stop, "TransactionEvent", json!({})).await;
+    peer.expect_status_report("Unavailable").await;
+    peer.expect_reservation("Unavailable").await;
+    peer.finish().await;
+  }
+}
+
+#[tokio::test]
+async fn an_inoperative_retry_in_1_6_preserves_a_2_x_schedule() {
+  use AvailabilityTarget::{Connector, Evse, Station};
+  use ocppsim::{ConnectorCondition, ConnectorStatus};
+
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for target in [Station, Evse, Connector] {
+      let mut peer = Csms::connect(protocol, 10).await;
+      peer.handle.disconnect().unwrap().wait().await.unwrap();
+      let mut start = peer.handle.start_transaction(1, "driver").unwrap();
+      assert_eq!(
+        start.wait_for(DEADLINE).await.unwrap().unwrap().message_id,
+        None
+      );
+      reconnect(&mut peer).await;
+      if protocol == OcppVersion::V2_0_1 {
+        peer.expect_status_report("Occupied").await;
+      }
+      peer
+        .change_availability(target, "Inoperative", "Scheduled")
+        .await;
+      let change = peer
+        .handle
+        .set_connector_condition(1, ConnectorCondition::Unavailable)
+        .unwrap();
+      peer.exchange(change, "StatusNotification", json!({})).await;
+      peer.handle.disconnect().unwrap().wait().await.unwrap();
+      let url = format!("ws://{}/ocpp", peer.listener.local_addr().unwrap());
+      let settings = SimulatorSettings::builder()
+        .protocol(OcppVersion::V1_6)
+        .connection(url, "CP-TEST")
+        .build()
+        .unwrap();
+      let mut connect = peer.handle.connect_with(settings).unwrap();
+      peer.socket = Csms::accept(&peer.listener, OcppVersion::V1_6).await;
+      wait_operation(&mut connect).await.unwrap();
+      peer.register(OcppVersion::V1_6).await;
+      peer
+        .change_availability(Connector, "Inoperative", "Accepted")
+        .await;
+      let release = peer
+        .handle
+        .set_connector_status(1, ConnectorStatus::Available)
+        .unwrap();
+      let (_, report) = peer
+        .exchange(release, "StatusNotification", json!({}))
+        .await;
+      assert_eq!(report[3]["status"], "Available");
+      let mut stop = peer.handle.stop_transaction(1, None).unwrap();
+      assert_eq!(
+        wait_operation(&mut stop).await.unwrap(),
+        OperationOutcome::Local
+      );
+      peer.expect_status_report("Unavailable").await;
+      peer.expect_reservation("Unavailable").await;
+      peer.finish().await;
+    }
+  }
 }
 
 #[tokio::test]

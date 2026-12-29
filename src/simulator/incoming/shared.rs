@@ -53,14 +53,27 @@ impl Engine {
       _ => return Ok(ResponseStatus::Rejected),
     };
 
+    // G04 considers the whole station operative if it can still charge.
+    // Decide before changing even the first idle EVSE.
+    let inoperative = target_status == OperationalStatus::Inoperative;
+    let station_down = (scope == AvailabilityScope::Station).then(|| {
+      self
+        .connectors
+        .values()
+        .all(|state| state.inoperative_at(scope))
+    });
+    let mut active = false;
     let mut scheduled = false;
     let mut changed = Vec::new();
     for connector in targets {
       let state = self.connector_mut(connector)?;
       let busy = state.transaction.is_some();
+      active |= busy;
+      let down = station_down.unwrap_or_else(|| state.inoperative_at(scope));
+      let defer = busy && down != inoperative;
+      scheduled |= defer;
       let previous = state.status();
-      state.request_availability(scope, target_status, busy);
-      scheduled |= busy && target_status == OperationalStatus::Inoperative;
+      state.request_availability(scope, target_status, defer);
       if state.status() != previous {
         changed.push(connector);
       }
@@ -71,7 +84,9 @@ impl Engine {
       && matches!(request.target, ConnectorTarget::All)
     {
       let previous = self.controller.status();
-      self.controller.admin.request(target_status, scheduled);
+      let defer = active && previous.out_of_service() != inoperative;
+      scheduled |= defer;
+      self.controller.admin.request(target_status, defer);
       if self.controller.status() != previous {
         self.enqueue_status_notification(0)?;
       }
