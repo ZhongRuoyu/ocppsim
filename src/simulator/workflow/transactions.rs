@@ -547,8 +547,9 @@ impl Engine {
       }
       self.controller.status()
     } else {
+      let protocol = self.config.protocol;
       let state = self.connector_mut(connector)?;
-      state.operate(change)?;
+      state.operate(change, protocol)?;
       state.status()
     };
     self.mark_operation_applied();

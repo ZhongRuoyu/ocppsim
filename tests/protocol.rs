@@ -1370,6 +1370,164 @@ async fn an_inoperative_retry_in_1_6_preserves_a_2_x_schedule() {
 }
 
 #[tokio::test]
+async fn unplugging_applies_an_outage_even_if_the_stop_fails() {
+  use AvailabilityTarget::{Connector, Evse, Station};
+  use ocppsim::{ConnectorPhase, ConnectorStatus};
+
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for scope in [Station, Evse, Connector] {
+      let mut peer = Csms::connect(protocol, 1).await;
+      let _ = peer.start_local_transaction(protocol).await;
+      peer.expect_status_report("Occupied").await;
+      peer
+        .change_availability(scope, "Inoperative", "Scheduled")
+        .await;
+      let mut stop = peer.handle.stop_transaction_online(1, None).unwrap();
+      let end = peer.frame().await;
+      let mut unplug = peer
+        .handle
+        .set_connector_phase(1, ConnectorPhase::Available)
+        .unwrap();
+      peer.wait_queued(unplug.id()).await;
+      let snapshot = peer.handle.observations().snapshot();
+      let connector = &snapshot.connectors[&1];
+      assert_eq!(connector.phase, ConnectorPhase::Available);
+      assert_eq!(connector.status, ConnectorStatus::Unavailable);
+      assert!(connector.transaction.is_some());
+
+      peer.send(json!([4, end[1], "GenericError", "", {}])).await;
+      assert_eq!(
+        wait_operation(&mut stop).await.unwrap_err().kind(),
+        ErrorKind::Protocol
+      );
+      // Both the queued unplug report and the failure report must show
+      // the outage. A temporary Available report would mislead the CSMS.
+      peer.expect_status_report("Unavailable").await;
+      wait_operation(&mut unplug).await.unwrap();
+      peer.expect_status_report("Unavailable").await;
+      peer.expect_reservation("Unavailable").await;
+
+      // The transaction survived the failed stop, but the EV is gone.
+      peer
+        .send(json!([2, "state", "TriggerMessage", {
+          "requestedMessage": "TransactionEvent", "evse": {"id": 1}
+        }]))
+        .await;
+      assert_eq!(
+        peer.frame().await,
+        json!([3, "state", {"status": "Accepted"}])
+      );
+      let event = peer.frame().await;
+      assert_eq!(event[2], "TransactionEvent");
+      assert_eq!(event[3]["transactionInfo"]["chargingState"], "Idle");
+      peer.reply(&event, json!({})).await;
+
+      let retry = peer.handle.stop_transaction_online(1, None).unwrap();
+      peer.exchange(retry, "TransactionEvent", json!({})).await;
+      peer.expect_status_report("Unavailable").await;
+      peer
+        .change_availability(scope, "Operative", "Accepted")
+        .await;
+      peer
+        .expect_connector_status("Available", ConnectorStatus::Available)
+        .await;
+      peer.expect_reservation("Accepted").await;
+      peer.finish().await;
+    }
+  }
+}
+
+#[tokio::test]
+async fn station_outages_cover_both_sessions_regardless_of_fault_or_stop_order()
+{
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for fault_first in [false, true] {
+      for second_first in [false, true] {
+        check_station_outage(protocol, fault_first, second_first).await;
+      }
+    }
+  }
+}
+
+/// Checks a station decision with two transactions and a local repair.
+async fn check_station_outage(
+  protocol: OcppVersion,
+  fault_first: bool,
+  second_first: bool,
+) {
+  use ocppsim::{ConnectorCondition, ConnectorStatus};
+
+  let settings = SimulatorSettings::builder()
+    .protocol(protocol)
+    .connectors(2);
+  let mut peer = Csms::connect_with(settings, 4).await;
+  let initial = peer.frame().await;
+  peer.acknowledge_status(&initial).await;
+  let _ = peer.start_local_transaction(protocol).await;
+  peer.expect_status_report("Occupied").await;
+  let mut second = peer.handle.start_transaction(2, "second").unwrap();
+  let start = peer.frame().await;
+  peer.reply(&start, accepted_start_response(protocol)).await;
+  second.wait_for(DEADLINE).await.unwrap().unwrap();
+  let occupied = peer.frame().await;
+  assert_eq!(occupied[3]["evseId"], 2);
+  peer.acknowledge_status(&occupied).await;
+
+  for fault in [fault_first, !fault_first] {
+    if fault {
+      let op = peer
+        .handle
+        .set_connector_condition(1, ConnectorCondition::Faulted)
+        .unwrap();
+      peer.exchange(op, "StatusNotification", json!({})).await;
+    } else {
+      peer
+        .change_availability(
+          AvailabilityTarget::Station,
+          "Inoperative",
+          "Scheduled",
+        )
+        .await;
+    }
+  }
+  let order = if second_first { [2, 1] } else { [1, 2] };
+  for id in order {
+    let mut stop = peer.handle.stop_transaction_online(id, None).unwrap();
+    let end = peer.frame().await;
+    assert_eq!(end[3]["eventType"], "Ended");
+    // Clear the fault and release the cable while the end is outstanding.
+    let mut release = (id == 1).then(|| {
+      peer
+        .handle
+        .set_connector_status(1, ConnectorStatus::Available)
+        .unwrap()
+    });
+    if let Some(op) = &release {
+      peer.wait_queued(op.id()).await;
+    }
+    peer.reply(&end, json!({})).await;
+    wait_operation(&mut stop).await.unwrap();
+    if let Some(op) = &mut release {
+      peer.expect_status_report("Unavailable").await;
+      wait_operation(op).await.unwrap();
+    }
+    let report = peer.frame().await;
+    assert_eq!(report[3]["evseId"], id);
+    assert_eq!(report[3]["connectorStatus"], "Unavailable");
+    peer.acknowledge_status(&report).await;
+  }
+  peer.expect_reservation("Unavailable").await;
+  peer.send(json!([2, "restart", "RequestStartTransaction", {
+    "evseId":1,"remoteStartId":9,"idToken":{"type":"Central","idToken":"driver"}
+  }])).await;
+  assert_eq!(
+    peer.frame().await,
+    json!([3,"restart",{"status":"Rejected"}])
+  );
+  peer.finish().await;
+}
+
+#[tokio::test]
 async fn controller_outage_blocks_an_already_authorized_remote_start() {
   let mut peer = Csms::connect(OcppVersion::V1_6, 10).await;
   peer

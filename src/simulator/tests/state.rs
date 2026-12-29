@@ -1714,6 +1714,53 @@ fn a_1_6_retry_keeps_the_original_scope_across_a_round_trip() {
 }
 
 #[test]
+fn unplugging_neither_revives_a_canceled_outage_nor_accelerates_recovery() {
+  for recovering in [false, true] {
+    for_each_v2_x_simulator(|_, mut station| {
+      let change = |station: &mut Engine, status| {
+        station
+          .change_availability_v2_x(&json!({
+            "evse":{"id":1,"connectorId":1}, "operationalStatus":status
+          }))
+          .unwrap()
+      };
+      station
+        .start_transaction(1, "driver".into(), false, None, false)
+        .unwrap();
+      if recovering {
+        station.set_connector_status(1, "Faulted", false).unwrap();
+        assert_eq!(
+          change(&mut station, "Inoperative"),
+          ResponseStatus::Accepted
+        );
+        assert_eq!(
+          change(&mut station, "Operative"),
+          ResponseStatus::Scheduled
+        );
+      } else {
+        assert_eq!(
+          change(&mut station, "Inoperative"),
+          ResponseStatus::Scheduled
+        );
+        assert_eq!(change(&mut station, "Operative"), ResponseStatus::Accepted);
+      }
+      station.set_connector_status(1, "Available", false).unwrap();
+      let expected = if recovering {
+        ConnectorStatus::Unavailable
+      } else {
+        ConnectorStatus::Available
+      };
+      assert_eq!(station.connectors[&1].status(), expected);
+      station.stop_transaction(1, None, false, false).unwrap();
+      assert_eq!(
+        station.reserve_connector(1, 42).unwrap(),
+        ResponseStatus::Accepted
+      );
+    });
+  }
+}
+
+#[test]
 fn station_outage_covers_new_evses_and_preserves_individual_changes() {
   for_each_v2_x_simulator(|protocol, mut station| {
     change_station_availability(&mut station, "Inoperative");

@@ -251,7 +251,7 @@ fn denial_supersedes_charging_overrides_even_with_a_queued_stop() {
       }
       if failure == "error" {
         assert_eq!(station.queue.front().unwrap().payload, original);
-        assert_suspended_report(&mut station);
+        assert_triggered_state(&mut station, "SuspendedEVSE");
       }
       station.set_connector_status(1, "Faulted", false).unwrap();
       assert_eq!(station.connectors[&1].status(), ConnectorStatus::Faulted);
@@ -259,27 +259,73 @@ fn denial_supersedes_charging_overrides_even_with_a_queued_stop() {
   }
 }
 
-/// Checks the current phase reported to the CSMS after a failed stop.
-fn assert_suspended_report(station: &mut Engine) {
+/// Checks the connector or charging state reported to the CSMS on request.
+fn assert_triggered_state(station: &mut Engine, expected: &str) {
   use crate::ocpp::{TriggerMessage_V1_6, TriggerMessage_V2_X};
 
-  let field = if station.config.protocol == OcppVersion::V1_6 {
-    station
-      .trigger_message_v1_6_standard(
+  let (response, field) = if station.config.protocol == OcppVersion::V1_6 {
+    (
+      station.trigger_message_v1_6_standard(
         TriggerMessage_V1_6::StatusNotification,
         Some(1),
-      )
-      .unwrap();
-    "/status"
+      ),
+      "/status",
+    )
   } else {
-    station
-      .trigger_message_v2_x(TriggerMessage_V2_X::TransactionEvent, Some(1))
-      .unwrap();
-    "/transactionInfo/chargingState"
+    (
+      station
+        .trigger_message_v2_x(TriggerMessage_V2_X::TransactionEvent, Some(1)),
+      "/transactionInfo/chargingState",
+    )
   };
+  assert_eq!(response.unwrap(), ResponseStatus::Accepted);
   let report = station.queue.back().unwrap();
   assert!(report.triggered_by_csms);
-  assert_eq!(report.payload.pointer(field).unwrap(), "SuspendedEVSE");
+  assert_eq!(report.payload.pointer(field).unwrap(), expected);
+}
+
+#[test]
+fn charging_state_tracks_the_ev_under_a_status_override() {
+  use crate::simulator::connector::ConnectorChange::{Condition, Phase};
+  use crate::{ConnectorCondition, ConnectorPhase};
+
+  for protocol in v2_x_protocols() {
+    for (status, connected) in [
+      (ConnectorStatus::Faulted, "SuspendedEVSE"),
+      (ConnectorStatus::Unavailable, "SuspendedEVSE"),
+      // Simulating a reservation does not interrupt an active transfer.
+      (ConnectorStatus::Reserved, "Charging"),
+    ] {
+      let mut station = simulator_for_tests_with_protocol(protocol);
+      station
+        .start_transaction(1, "driver".into(), false, None, true)
+        .unwrap();
+      station
+        .set_connector_status(1, status.as_str(), false)
+        .unwrap();
+      assert_triggered_state(&mut station, connected);
+
+      // A physical change can leave the reported connector status intact.
+      station
+        .change_connector(1, Phase(ConnectorPhase::Available), false)
+        .unwrap();
+      assert_eq!(station.connectors[&1].status(), status);
+      assert_triggered_state(&mut station, "Idle");
+      station
+        .change_connector(1, Phase(ConnectorPhase::Occupied), false)
+        .unwrap();
+      assert_triggered_state(&mut station, connected);
+
+      // Restoring local service cannot lift a charging limit.
+      apply_test_limit(&mut station, Some(0.0));
+      station
+        .change_connector(1, Condition(ConnectorCondition::Normal), false)
+        .unwrap();
+      assert_triggered_state(&mut station, "SuspendedEVSE");
+      apply_test_limit(&mut station, None);
+      assert_triggered_state(&mut station, "Charging");
+    }
+  }
 }
 
 #[test]

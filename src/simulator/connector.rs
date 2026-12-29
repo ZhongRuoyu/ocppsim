@@ -4,7 +4,7 @@ use super::types::{
   Authorization, StopState, StoredChargingProfile, TransactionState,
 };
 use crate::metering::MeterReadings;
-use crate::{ConnectorStatus, ErrorKind, OperationError};
+use crate::{ConnectorStatus, ErrorKind, OcppVersion, OperationError};
 
 /// Describes the phase before applying fault, authorization and stop
 /// indications.
@@ -253,16 +253,42 @@ impl ConnectorState {
 
   /// Computes the single local status used by snapshots and OCPP reports.
   pub(super) fn status(&self) -> ConnectorStatus {
-    if let Some(status) = self.service.restriction() {
+    if let Some(status) = self.restriction() {
       return status;
-    }
-    if self.station.inoperative() || self.evse.inoperative() {
-      return ConnectorStatus::Unavailable;
     }
     // A plug-in alone cannot consume a reservation (2.x G01.FR.09).
     if self.reservation.is_some() {
       return ConnectorStatus::Reserved;
     }
+    self.transaction_phase().status()
+  }
+
+  /// Returns the OCPP 2.x charging state of the active transaction.
+  pub(super) fn charging_state(&self) -> &'static str {
+    use ConnectorPhase as Phase;
+
+    // Idle depends on the physical connection, even when an outage
+    // hides the unplug in the connector status.
+    match self.transaction_phase() {
+      Phase::Available => "Idle",
+      _ if self.restriction().is_some() => "SuspendedEVSE",
+      Phase::Charging | Phase::Occupied => "Charging",
+      Phase::Preparing | Phase::Finishing => "EVConnected",
+      Phase::SuspendedEv => "SuspendedEV",
+      Phase::SuspendedEvse => "SuspendedEVSE",
+    }
+  }
+
+  /// Returns the service restriction in effect across all three scopes.
+  fn restriction(&self) -> Option<ConnectorStatus> {
+    self.service.restriction().or(
+      (self.station.inoperative() || self.evse.inoperative())
+        .then_some(ConnectorStatus::Unavailable),
+    )
+  }
+
+  /// Applies transaction progress to the underlying physical phase.
+  fn transaction_phase(&self) -> ConnectorPhase {
     // Authorization and stop delivery only affect a vehicle still in use.
     // A release does not settle the transaction, but it does end occupancy.
     if self.phase.in_use()
@@ -271,18 +297,18 @@ impl ConnectorState {
       // While the stop is pending, retain Finishing. A failed attempt
       // must reveal any suspension instead of resuming charging.
       if tx.stop == StopState::Pending {
-        return ConnectorStatus::Finishing;
+        return ConnectorPhase::Finishing;
       }
       if tx.authorization == Authorization::Denied
         || self.phase == ConnectorPhase::SuspendedEvse
       {
-        return ConnectorStatus::SuspendedEvse;
+        return ConnectorPhase::SuspendedEvse;
       }
       if tx.stop == StopState::Uncertain {
-        return ConnectorStatus::Finishing;
+        return ConnectorPhase::Finishing;
       }
     }
-    self.phase.status()
+    self.phase
   }
 
   /// Returns the reservation ID used by the CSMS.
@@ -352,14 +378,16 @@ impl ConnectorState {
   pub(super) fn operate(
     &mut self,
     change: ConnectorChange,
+    protocol: OcppVersion,
   ) -> Result<(), OperationError> {
     use ConnectorStatus as S;
 
+    let previous = self.phase;
     match change {
       ConnectorChange::Condition(condition) => {
         self.service.condition = condition;
       }
-      ConnectorChange::Phase(phase) => return self.set_phase(phase),
+      ConnectorChange::Phase(phase) => self.set_phase(phase)?,
       ConnectorChange::Status(status) => {
         // Validate the phase before applying any other part of the command.
         match status {
@@ -376,6 +404,18 @@ impl ConnectorState {
         if self.reservation_id().is_none() {
           self.reservation =
             (status == S::Reserved).then_some(Reservation::Local);
+        }
+      }
+    }
+    // G01.FR.05 applies at physical disconnection, even if the Ended
+    // exchange is still pending. A scheduled recovery must still wait.
+    if protocol != OcppVersion::V1_6
+      && previous != ConnectorPhase::Available
+      && self.phase == ConnectorPhase::Available
+    {
+      for scope in self.scopes() {
+        if scope.pending == Some(OperationalStatus::Inoperative) {
+          scope.complete();
         }
       }
     }

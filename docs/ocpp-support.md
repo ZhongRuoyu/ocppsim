@@ -214,7 +214,9 @@ No partial set of connector reports is queued.
 Triggered OCPP 2.x `TransactionEvent` messages include the current
 `transactionInfo.chargingState`.
 An active transaction in the normal `Occupied` state reports `Charging`.
-Station faults and unavailability report `SuspendedEVSE`.
+With an EV connected, faults and unavailability report `SuspendedEVSE`.
+After unplugging, the charging state is `Idle` even if the connector
+reports `Faulted` or `Unavailable`.
 
 ## OCPP 2.x Support Matrix
 
@@ -685,6 +687,9 @@ An EVSE or connector request uses that target's own state.
 An overlapping outage can therefore keep the connector unavailable after
 its own restriction ends.
 Only changed connector statuses require availability reports.
+An OCPP 2.x connector scheduled to go out of service reports `Unavailable`
+directly when unplugged, even before the CSMS acknowledges the end.
+An unsuccessful stop leaves that outage in effect.
 
 Local faults and unavailability take precedence over administrative changes.
 The operator and CSMS must each lift their own restrictions.

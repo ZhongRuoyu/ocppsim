@@ -494,20 +494,6 @@ impl ConnectorStatus {
     }
   }
 
-  /// Maps the local phase of an active transaction to its OCPP 2.x state.
-  pub(in crate::simulator) fn charging_state(self) -> &'static str {
-    match self {
-      // Occupied is the normal active state for an OCPP 2.x transaction.
-      Self::Charging | Self::Occupied => "Charging",
-      Self::Preparing | Self::Finishing => "EVConnected",
-      Self::SuspendedEv => "SuspendedEV",
-      Self::SuspendedEvse | Self::Unavailable | Self::Faulted => {
-        "SuspendedEVSE"
-      }
-      Self::Available | Self::Reserved => "Idle",
-    }
-  }
-
   /// Accepts the terminal's case and punctuation variants.
   #[cfg(any(feature = "terminal", test))]
   pub(in crate::simulator) fn parse_local(input: &str) -> Option<Self> {

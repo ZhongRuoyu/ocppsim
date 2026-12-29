@@ -627,14 +627,15 @@ impl Engine {
     let action = OutgoingAction::TransactionEvent.as_str();
     self.ensure_outbound_queue_capacity(action)?;
     let protocol = self.config.protocol;
-    let status = self.connector_ref(request.connector)?.status();
+    let charging_state =
+      self.connector_ref(request.connector)?.charging_state();
     let transaction =
       self.transaction_mut(request.connector, request.local_tx_id)?;
     transaction.seq_no = transaction.seq_no.saturating_add(1);
     let payload = Self::transaction_event_v2_x_payload(
       request,
       transaction,
-      status,
+      charging_state,
       readings,
       protocol,
     );
@@ -806,7 +807,7 @@ impl Engine {
   fn transaction_event_v2_x_payload(
     request: &TransactionEventRequest,
     transaction: &TransactionState,
-    status: ConnectorStatus,
+    charging_state: &str,
     readings: &[MeterReading],
     protocol: OcppVersion,
   ) -> Value {
@@ -818,7 +819,6 @@ impl Engine {
       TxEventType::Updated => ReadingContext::SamplePeriodic,
       TxEventType::Ended => ReadingContext::TransactionEnd,
     };
-    let charging_state = triggered.then(|| status.charging_state());
     // F01.FR.25 correlates the remote start on its own event. Queued
     // samples can be overtaken by a replacement with a different ID.
     let remote_start_id =
@@ -838,7 +838,7 @@ impl Engine {
       seq_no: transaction.seq_no,
       transaction_info: TransactionInfoPayload {
         transaction_id: &transaction.transaction_uid,
-        charging_state,
+        charging_state: triggered.then_some(charging_state),
         remote_start_id,
         stopped_reason,
       },
