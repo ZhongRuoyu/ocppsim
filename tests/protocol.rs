@@ -2645,7 +2645,9 @@ async fn recover_transaction(
 mod tls_upgrade {
   use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
   use rustls::server::WebPkiClientVerifier;
-  use rustls::{RootCertStore, ServerConfig};
+  use rustls::{
+    DEFAULT_VERSIONS, RootCertStore, ServerConfig, SupportedProtocolVersion,
+  };
   use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
   use super::*;
@@ -2672,10 +2674,15 @@ mod tls_upgrade {
   enum ClientAuth {
     None,
     Required,
+    Optional,
     OptionalRsa,
   }
 
-  fn acceptor(auth: ClientAuth) -> TlsAcceptor {
+  /// Limits the loopback server to the TLS versions under test.
+  fn acceptor(
+    auth: ClientAuth,
+    versions: &[&'static SupportedProtocolVersion],
+  ) -> TlsAcceptor {
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     let verifier = if matches!(auth, ClientAuth::None) {
       WebPkiClientVerifier::no_client_auth()
@@ -2702,13 +2709,13 @@ mod tls_upgrade {
         roots.into(),
         verification.into(),
       );
-      if matches!(auth, ClientAuth::OptionalRsa) {
+      if matches!(auth, ClientAuth::Optional | ClientAuth::OptionalRsa) {
         verifier = verifier.allow_unauthenticated();
       }
       verifier.build().unwrap()
     };
     let server = ServerConfig::builder_with_provider(provider.into())
-      .with_safe_default_protocol_versions()
+      .with_protocol_versions(versions)
       .unwrap()
       .with_client_cert_verifier(verifier)
       .with_single_cert(
@@ -2719,9 +2726,32 @@ mod tls_upgrade {
     TlsAcceptor::from(std::sync::Arc::new(server))
   }
 
-  /// Checks the upgrade and returns the socket and its authorization header.
+  /// Accepts an OCPP 1.6 upgrade with the requested response headers.
   async fn accept_upgrade(
     peer: &Csms,
+    profile: &str,
+    headers: &[ResponseHeader],
+  ) -> (WebSocketStream<TlsStream<TcpStream>>, Option<HeaderValue>) {
+    let auth = if profile == "3" {
+      ClientAuth::Required
+    } else {
+      ClientAuth::None
+    };
+    accept_tls_websocket(
+      &peer.listener,
+      acceptor(auth, DEFAULT_VERSIONS),
+      OcppVersion::V1_6,
+      profile,
+      headers,
+    )
+    .await
+  }
+
+  /// Checks the station identity on the wire before completing the upgrade.
+  async fn accept_tls_websocket(
+    listener: &TcpListener,
+    server: TlsAcceptor,
+    protocol: OcppVersion,
     profile: &str,
     headers: &[ResponseHeader],
   ) -> (WebSocketStream<TlsStream<TcpStream>>, Option<HeaderValue>) {
@@ -2729,8 +2759,12 @@ mod tls_upgrade {
     // Tungstenite requires an unboxed HTTP error response in the callback.
     #[allow(clippy::result_large_err)]
     let callback = |request: &Request, mut response: Response| {
+      assert_eq!(request.method(), http::Method::GET);
       assert_eq!(request.uri().path(), "/ocpp/CP-TEST");
-      assert_eq!(request.headers()[SEC_WEBSOCKET_PROTOCOL], "ocpp1.6");
+      assert_eq!(
+        request.headers()[SEC_WEBSOCKET_PROTOCOL],
+        protocol.subprotocol()
+      );
       assert!(!request.headers().contains_key(SEC_WEBSOCKET_EXTENSIONS));
       let auth = request.headers().get(http::header::AUTHORIZATION);
       if profile == "2" {
@@ -2751,13 +2785,14 @@ mod tls_upgrade {
       Ok(response)
     };
     let socket = timeout(DEADLINE, async {
-      let (stream, _) = peer.listener.accept().await.unwrap();
-      let auth = if profile == "3" {
-        ClientAuth::Required
-      } else {
-        ClientAuth::None
-      };
-      let tls = acceptor(auth).accept(stream).await.unwrap();
+      let (stream, _) = listener.accept().await.unwrap();
+      let tls = server.accept(stream).await.unwrap();
+      if profile == "3" {
+        assert_eq!(
+          tls.get_ref().1.peer_certificates().unwrap()[0],
+          CertificateDer::from_pem_file(STATION).unwrap()
+        );
+      }
       accept_hdr_async(tls, callback).await.unwrap()
     })
     .await
@@ -2890,10 +2925,13 @@ mod tls_upgrade {
   }
 
   /// Checks that the station closes before sending even the HTTP GET.
-  async fn expect_unauthenticated_close(peer: &Csms, auth: ClientAuth) {
+  async fn expect_unauthenticated_close(
+    listener: &TcpListener,
+    server: TlsAcceptor,
+  ) {
     timeout(DEADLINE, async {
-      let (stream, _) = peer.listener.accept().await.unwrap();
-      let mut tls = acceptor(auth).accept(stream).await.unwrap();
+      let (stream, _) = listener.accept().await.unwrap();
+      let mut tls = server.accept(stream).await.unwrap();
       assert!(tls.get_ref().1.peer_certificates().is_none());
       assert!(tls.read_u8().await.is_err());
     })
@@ -2902,10 +2940,64 @@ mod tls_upgrade {
   }
 
   #[tokio::test]
+  async fn profile_three_authenticates_each_tls_connection_independently() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("wss://{}/ocpp", listener.local_addr().unwrap());
+    for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1]
+    {
+      let settings = SimulatorSettings::builder()
+        .protocol(protocol)
+        .security_profile(3)
+        .connection(&url, "CP-TEST")
+        .ca_certificate(CSMS)
+        .client_certificate(STATION, STATION)
+        .build()
+        .unwrap();
+      let (simulator, _) = Simulator::start(settings).unwrap();
+      let handle = simulator.handle();
+      for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+        // Reuse the station. A successful handshake cannot authenticate
+        // the next attempt, and a rejection must still allow a retry.
+        for auth in
+          [ClientAuth::Optional, ClientAuth::None, ClientAuth::Optional]
+        {
+          let server = acceptor(auth, &[version]);
+          let mut connect = handle.connect().unwrap();
+          if matches!(auth, ClientAuth::None) {
+            expect_unauthenticated_close(&listener, server).await;
+            let error = wait_operation(&mut connect).await.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Protocol);
+            assert!(error.message().contains("client certificate"));
+            continue;
+          }
+
+          let (_socket, _) = accept_tls_websocket(
+            &listener,
+            server,
+            protocol,
+            "3",
+            &[(SEC_WEBSOCKET_PROTOCOL, protocol.subprotocol())],
+          )
+          .await;
+          wait_operation(&mut connect).await.unwrap();
+          wait_operation(&mut handle.disconnect().unwrap())
+            .await
+            .unwrap();
+        }
+      }
+      simulator.shutdown().await.unwrap();
+    }
+  }
+
+  #[tokio::test]
   async fn profile_three_requires_client_authentication_before_upgrade() {
     for auth in [ClientAuth::None, ClientAuth::OptionalRsa] {
       let (peer, settings, mut connect) = begin_upgrade("3", false).await;
-      expect_unauthenticated_close(&peer, auth).await;
+      expect_unauthenticated_close(
+        &peer.listener,
+        acceptor(auth, DEFAULT_VERSIONS),
+      )
+      .await;
       let error = wait_operation(&mut connect).await.unwrap_err();
       assert_eq!(error.kind(), ErrorKind::Protocol);
       assert!(error.message().contains("client certificate"));
@@ -2923,7 +3015,11 @@ mod tls_upgrade {
     let _ = peer.start_local_transaction(OcppVersion::V1_6).await;
     let original = peer.handle.observations().snapshot();
     request_tls_upgrade(&mut peer, "3").await;
-    expect_unauthenticated_close(&peer, ClientAuth::None).await;
+    expect_unauthenticated_close(
+      &peer.listener,
+      acceptor(ClientAuth::None, DEFAULT_VERSIONS),
+    )
+    .await;
 
     peer.socket = Csms::accept(&peer.listener, OcppVersion::V1_6).await;
     peer.register(OcppVersion::V1_6).await;
