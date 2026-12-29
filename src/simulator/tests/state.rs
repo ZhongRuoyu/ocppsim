@@ -1359,6 +1359,93 @@ fn scheduled_controller_outage_releases_reservations_when_it_takes_effect() {
   assert_eq!(station.connectors[&2].status(), ConnectorStatus::Available);
 }
 
+fn change_station_availability(
+  station: &mut Engine,
+  status: &str,
+) -> ResponseStatus {
+  if station.config.protocol == OcppVersion::V1_6 {
+    station.change_availability_v1_6(&json!({"connectorId":0,"type":status}))
+  } else {
+    station.change_availability_v2_x(&json!({"operationalStatus":status}))
+  }
+  .unwrap()
+}
+
+fn request_station_outage(station: &mut Engine, busy: bool) {
+  let expected = if busy {
+    station
+      .start_transaction(1, "driver".into(), false, None, false)
+      .unwrap();
+    ResponseStatus::Scheduled
+  } else {
+    ResponseStatus::Accepted
+  };
+  assert_eq!(
+    change_station_availability(station, "Inoperative"),
+    expected
+  );
+}
+
+#[test]
+fn v2_x_outages_do_not_disable_the_v1_6_controller() {
+  for busy in [false, true] {
+    for_each_v2_x_simulator(|_, mut station| {
+      request_station_outage(&mut station, busy);
+      if busy {
+        station.stop_transaction(1, None, false, false).unwrap();
+      }
+      station.apply_connection_config(connection_config_for_state_tests(
+        OcppVersion::V1_6,
+      ));
+      assert_eq!(station.controller.status(), ConnectorStatus::Available);
+      assert_eq!(
+        station.connectors[&1].status(),
+        ConnectorStatus::Unavailable
+      );
+      station
+        .change_availability_v1_6(&json!({"connectorId":2,"type":"Operative"}))
+        .unwrap();
+      assert_eq!(
+        station.reserve_connector(2, 42).unwrap(),
+        ResponseStatus::Accepted
+      );
+    });
+  }
+}
+
+#[test]
+fn a_v2_x_recovery_cannot_cancel_a_v1_6_controller_outage() {
+  for protocol in v2_x_protocols() {
+    for busy in [false, true] {
+      let mut station = simulator_for_tests();
+      request_station_outage(&mut station, busy);
+      // Keep a connector usable while the controller is hidden.
+      station
+        .change_availability_v1_6(&json!({"connectorId":2,"type":"Operative"}))
+        .unwrap();
+      station
+        .apply_connection_config(connection_config_for_state_tests(protocol));
+      change_station_availability(&mut station, "Operative");
+      assert_eq!(
+        station.reserve_connector(2, 42).unwrap(),
+        ResponseStatus::Accepted
+      );
+      if busy {
+        station.stop_transaction(1, None, false, false).unwrap();
+      }
+      station.apply_connection_config(connection_config_for_state_tests(
+        OcppVersion::V1_6,
+      ));
+      assert_eq!(station.controller.status(), ConnectorStatus::Unavailable);
+      assert_no_reservations(&station);
+      assert_eq!(
+        station.reserve_connector(2, 42).unwrap(),
+        ResponseStatus::Unavailable
+      );
+    }
+  }
+}
+
 #[tokio::test]
 async fn entering_v1_6_reconciles_reservations_with_the_controller() {
   use crate::simulator::events::Publisher;

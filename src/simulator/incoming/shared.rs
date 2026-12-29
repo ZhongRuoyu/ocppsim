@@ -53,12 +53,13 @@ impl Engine {
       }
     }
 
-    if matches!(request.target, ConnectorTarget::All) {
+    // A station-wide 2.x request never addresses the 1.6 main controller.
+    if self.config.protocol == OcppVersion::V1_6
+      && matches!(request.target, ConnectorTarget::All)
+    {
       let previous = self.controller.status();
       self.controller.request(target_status, scheduled);
-      if self.config.protocol == OcppVersion::V1_6
-        && self.controller.status() != previous
-      {
+      if self.controller.status() != previous {
         self.enqueue_status_notification(0)?;
       }
     }
