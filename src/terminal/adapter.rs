@@ -1,8 +1,8 @@
 //! Translate ordered engine diagnostics into terminal presentation.
+pub(super) use crate::simulator::WorkState as SimulatorRuntimeState;
 use crate::simulator::{Diagnostic, LogLevel};
 use crate::{
-  ConfigurationKey, ConnectionState, MeterReading, OcppVersion, PendingRequest,
-  Snapshot, Transaction,
+  ConfigurationKey, MeterReading, OcppVersion, Snapshot, Transaction,
 };
 use std::sync::Arc;
 
@@ -35,21 +35,6 @@ pub(super) enum UiEvent {
   Snapshot(SimulatorSnapshot),
 }
 
-/// Work summary used to decide whether exiting needs confirmation.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct SimulatorRuntimeState {
-  /// Whether the WebSocket session is active.
-  pub connected: bool,
-  /// Number of calls waiting for transmission.
-  pub queue_depth: usize,
-  /// Action and message ID of the outstanding request.
-  pub pending_action: Option<String>,
-  /// Number of connectors with a transaction in progress.
-  pub active_transactions: usize,
-  /// Whether a security change has scheduled a reconnect.
-  pub pending_reconnect: bool,
-}
-
 /// Display and completion data extracted from a simulator snapshot.
 #[derive(Debug, Clone)]
 pub(super) struct SimulatorSnapshot {
@@ -65,14 +50,10 @@ pub(super) struct SimulatorSnapshot {
   pub connection_url: String,
   /// Whether the displayed configuration requires TLS for password changes.
   pub requires_tls: bool,
-  /// Whether the simulator has an established connection.
-  pub connected: bool,
+  /// Work outstanding at the time of this snapshot.
+  pub work: SimulatorRuntimeState,
   /// Current periodic heartbeat interval, if enabled.
   pub heartbeat_seconds: Option<u64>,
-  /// Number of outbound calls waiting in the queue.
-  pub queue_depth: usize,
-  /// Formatted action and message ID of the current call.
-  pub pending_action: Option<String>,
   /// OCPP 1.6 controller status shown in the station summary.
   pub controller_status: Option<crate::ConnectorStatus>,
   /// Connector details ordered by connector ID.
@@ -107,25 +88,12 @@ impl From<Diagnostic> for UiEvent {
   fn from(event: Diagnostic) -> Self {
     match event {
       Diagnostic::Log { level, message } => Self::Log { level, message },
-      Diagnostic::RuntimeState(state) => {
-        Self::RuntimeState(SimulatorRuntimeState {
-          connected: state.connected,
-          queue_depth: state.queue_depth,
-          pending_action: state.pending.as_ref().map(display_pending),
-          active_transactions: state.active_transactions,
-          pending_reconnect: state.pending_reconnect,
-        })
-      }
-      Diagnostic::Snapshot(snapshot) => {
-        Self::Snapshot(terminal_snapshot(snapshot))
+      Diagnostic::RuntimeState(state) => Self::RuntimeState(state),
+      Diagnostic::Snapshot(snapshot, work) => {
+        Self::Snapshot(terminal_snapshot(snapshot, work))
       }
     }
   }
-}
-
-/// Pairs the pending action with its OCPP message ID for display.
-fn display_pending(request: &PendingRequest) -> String {
-  format!("{} ({})", request.action, request.message_id)
 }
 
 /// Formats a 2.x transaction UUID or the local and CSMS IDs used for 1.6.
@@ -145,7 +113,10 @@ fn display_transaction(transaction: &Transaction) -> String {
 }
 
 /// Extracts terminal labels and completion metadata from a shared snapshot.
-fn terminal_snapshot(snapshot: Arc<Snapshot>) -> SimulatorSnapshot {
+fn terminal_snapshot(
+  snapshot: Arc<Snapshot>,
+  work: SimulatorRuntimeState,
+) -> SimulatorSnapshot {
   let state = Arc::unwrap_or_clone(snapshot);
   SimulatorSnapshot {
     configuration: state
@@ -161,12 +132,10 @@ fn terminal_snapshot(snapshot: Arc<Snapshot>) -> SimulatorSnapshot {
     protocol: state.protocol,
     connection_url: state.connection_url.unwrap_or_default(),
     requires_tls: state.requires_tls,
-    connected: state.connection == ConnectionState::Connected,
+    work,
     heartbeat_seconds: state
       .heartbeat_interval
       .map(|interval| interval.as_secs()),
-    queue_depth: state.queue_depth,
-    pending_action: state.pending.as_ref().map(display_pending),
     controller_status: state.controller_status,
     connectors: state
       .connectors

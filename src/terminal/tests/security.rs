@@ -28,11 +28,21 @@ fn profile_one(listener: &TcpListener) -> SimulatorSettings {
 }
 
 /// Submits both aliases without letting the engine run between commands.
-fn change_passwords(handle: &SimulatorHandle, app: &mut TerminalApp) {
+fn change_passwords(
+  handle: &SimulatorHandle,
+  app: &mut TerminalApp,
+  events: &mut mpsc::UnboundedReceiver<Diagnostic>,
+) {
   let cli = test_cli_args();
   for (key, byte) in [("AuthorizationKey", "41"), ("BasicAuthPassword", "42")] {
     let line = format!("config set {key} {}", byte.repeat(16));
-    assert!(!dispatch(&line, &cli, handle, app));
+    assert!(!handle_input(
+      InputAction::Submitted(line),
+      &cli,
+      handle,
+      app,
+      events,
+    ));
   }
 }
 
@@ -98,7 +108,7 @@ async fn offline_profile_is_published_before_the_terminal_acknowledges_it() {
         Some(profile)
       );
       let mut connect = handle.connect_with(settings).unwrap();
-      change_passwords(handle, &mut app);
+      change_passwords(handle, &mut app, &mut events);
       for event in pending {
         app.apply(event.into());
       }
@@ -137,9 +147,7 @@ async fn fallback_protects_writes_until_the_terminal_displays_profile_one() {
       let mut prefix = [0; 2];
       tls.read_exact(&mut prefix).await.unwrap();
       assert_eq!(prefix, [0x16, 0x03]);
-      while let Ok(event) = events.try_recv() {
-        app.apply(event.into());
-      }
+      apply_diagnostics(&mut app, &mut events);
       assert!(app.taskbar_line().contains("wss://"));
 
       // Fall back between drawing the prompt and submitting the command.
@@ -150,10 +158,8 @@ async fn fallback_protects_writes_until_the_terminal_displays_profile_one() {
         snapshot.configuration[&SecurityProfile].value.as_deref(),
         Some("1")
       );
-      change_passwords(handle, &mut app);
-      while let Ok(event) = events.try_recv() {
-        app.apply(event.into());
-      }
+      change_passwords(handle, &mut app, &mut events);
+      apply_diagnostics(&mut app, &mut events);
       assert!(app.taskbar_line().contains("ws://"));
       expect_rejections(&mut events).await;
       let mut fallback = accept_password(plain, 0xab).await;
@@ -161,7 +167,13 @@ async fn fallback_protects_writes_until_the_terminal_displays_profile_one() {
 
       // A fresh profile 1 write remains available after the redraw.
       let line = format!("config set BasicAuthPassword {}", "43".repeat(16));
-      assert!(!dispatch(&line, &cli, handle, &mut app));
+      assert!(!handle_input(
+        InputAction::Submitted(line),
+        &cli,
+        handle,
+        &mut app,
+        &mut events,
+      ));
       let _retry =
         accept_password(listener.accept().await.unwrap().0, 0x43).await;
       simulator.shutdown().await.unwrap();

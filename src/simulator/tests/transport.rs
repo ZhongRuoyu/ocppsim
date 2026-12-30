@@ -85,7 +85,7 @@ async fn oversized_number_omits_the_observation_payload_only() {
       panic!("expected a trigger response");
     };
     assert_eq!(payload["status"], "Accepted");
-    assert_eq!(station.queue[0].payload["evseId"], 1);
+    assert_eq!(sampled_payload(&station, &station.queue[0])["evseId"], 1);
   }
 }
 
@@ -434,6 +434,38 @@ async fn task_cancellation_rolls_back_only_unsubmitted_starts() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_trigger_shares_its_slot_with_an_earlier_deferred_change() {
+  use crate::ocpp::TriggerMessage_V2_X;
+
+  let mut station = super::boot::registered_station_for(OcppVersion::V2_1);
+  station.config.outbound_queue_limit = 1;
+  station.boot_registration_status = BootRegistrationStatus::AwaitingResponse;
+  station.set_connector_status(1, "Faulted", true).unwrap();
+  station
+    .trigger_message_v2_x(TriggerMessage_V2_X::StatusNotification, Some(1))
+    .unwrap();
+  station
+    .apply_call_result_context(
+      &PendingContext::Boot,
+      &json!({"status":"Accepted"}),
+    )
+    .unwrap();
+  let mut sink = NotReady;
+  {
+    let send = station.try_send_next(&mut sink);
+    tokio::pin!(send);
+    assert!(futures_util::poll!(&mut send).is_pending());
+  }
+  assert_eq!(station.queue.len(), 1);
+  assert!(!station.queue[0].triggered_by_csms);
+  assert!(station.pending.is_none());
+  let (mut write, _rx, _tx, _peer) = in_memory_ws_pair().await;
+  station.try_send_next(&mut write).await.unwrap();
+  assert_eq!(station.queue.len(), 1);
+  assert!(station.queue[0].triggered_by_csms);
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_an_attempted_status_invalidates_the_last_acknowledgment() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1] {
     for mut sink in [NotReady, StalledFlush] {
@@ -451,6 +483,7 @@ async fn only_an_attempted_status_invalidates_the_last_acknowledgment() {
           PendingContext::StatusNotification {
             connector: 1,
             status: ConnectorStatus::Available,
+            ..
           }
         ));
       }

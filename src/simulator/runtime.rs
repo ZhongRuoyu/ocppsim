@@ -155,7 +155,8 @@ impl DisconnectAdmission {
 /// Transaction starts return a [`StartTransactionOperation`] with the
 /// transaction's identity.
 /// Vendor transfers return a [`DataTransferOperation`] with private reply data.
-/// A full outbound OCPP queue produces [`ErrorKind::QueueFull`] on the receipt.
+/// An operation that requires an outbound queue slot reports
+/// [`ErrorKind::QueueFull`] on the receipt if no slot is available.
 ///
 /// Physical connectors use one-based IDs from the [snapshot][crate::Snapshot].
 /// [`set_connector_status`](Self::set_connector_status) also accepts zero for
@@ -404,12 +405,15 @@ impl SimulatorHandle {
   ///
   /// When connected and registered, the receipt covers the effective
   /// `StatusNotification`. Otherwise it completes locally.
+  /// During registration, the simulator retains reportable changes for
+  /// delivery on the same connection even when the outbound queue is full.
   ///
   /// # Errors
   ///
-  /// An unknown connector, invalid controller status or full outbound
-  /// queue prevents the change. A deauthorized transaction rejects
-  /// `Charging` and `Occupied` until it ends.
+  /// An unknown connector or invalid controller status prevents the change.
+  /// A full outbound queue prevents the change only when connected and
+  /// registered. A deauthorized transaction rejects `Charging` and
+  /// `Occupied` until it ends.
   pub fn set_connector_status(
     &self,
     connector: u16,
@@ -431,8 +435,9 @@ impl SimulatorHandle {
   ///
   /// # Errors
   ///
-  /// An unknown connector, controller zero or full outbound queue prevents
-  /// the change. A deauthorized transaction rejects `Charging` and `Occupied`.
+  /// An unknown connector or controller zero prevents the change.
+  /// A full outbound queue prevents the change only when connected and
+  /// registered. A deauthorized transaction rejects `Charging` and `Occupied`.
   pub fn set_connector_phase(
     &self,
     connector: u16,
@@ -453,7 +458,9 @@ impl SimulatorHandle {
   ///
   /// # Errors
   ///
-  /// An unknown connector or full outbound queue prevents the change.
+  /// An unknown connector prevents the change.
+  /// A full outbound queue prevents the change only when connected and
+  /// registered.
   pub fn set_connector_condition(
     &self,
     connector: u16,

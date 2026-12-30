@@ -3,8 +3,8 @@
 use super::super::connector::{ConnectorPhase, TransactionEnd};
 use super::super::security::validate_configured_connection;
 use super::super::types::{
-  Authorization, SecurityProfileFallback, SecurityReconnectPlan,
-  SimulatorConfig, StopState, TransactionIdV1_6,
+  Authorization, DeferredStatus, SecurityProfileFallback,
+  SecurityReconnectPlan, SimulatorConfig, StopState, TransactionIdV1_6,
 };
 use super::super::{
   ConfigurationKey, ConfigurationOrigin, ConnectorState, ConnectorStatus,
@@ -442,13 +442,21 @@ impl Engine {
     }
   }
 
-  /// Finalizes the session before comparing effective wire statuses.
+  /// Finalizes the session and captures any change caused by its outcome.
   fn clear_transaction(
     &mut self,
     connector: u16,
+    local_tx_id: u64,
     outcome: TransactionEnd,
-  ) -> Result<()> {
-    let registered = self.connected && self.post_boot_ocpp_requests_allowed();
+  ) -> Result<Option<DeferredStatus>> {
+    if self
+      .connector_ref(connector)?
+      .transaction
+      .as_ref()
+      .is_none_or(|tx| tx.local_id != local_tx_id)
+    {
+      return Ok(None);
+    }
     let local_only = self.has_local_only_transaction(connector);
     let state = self.connector_mut(connector)?;
     let previous = state.status();
@@ -465,25 +473,25 @@ impl Engine {
       self.controller.admin.complete();
       let current = self.controller.status();
       if current != controller {
-        if self.config.protocol == OcppVersion::V1_6 && registered {
+        if self.config.protocol == OcppVersion::V1_6 && self.connected {
           self.defer_status_notification(0, current);
         } else {
           self.remember_status(0, current);
         }
       }
     }
-    // A local stop has no CSMS reply to trigger a status report. Keep the
-    // receipt independent and compare the states the CSMS actually sees.
-    // In 2.x, both charging and finishing map to Occupied.
-    let changed = previous.wire_status(self.config.protocol)
-      != status.wire_status(self.config.protocol);
-    if registered && changed && (local_only || scheduled) {
-      self.defer_status_notification(connector, status);
-    } else {
-      self.remember_status(connector, status);
+    // Local stops and scheduled availability changes need a report even
+    // without a transaction reply. Return the same identity so a reply
+    // releases that change instead of requesting a separate observation.
+    let change = self.transaction_status(connector, previous, status);
+    if self.connected
+      && (local_only || scheduled)
+      && let Some(report) = &change
+    {
+      self.retain_status(report.clone());
     }
-    self.reconcile_reservations(registered);
-    Ok(())
+    self.reconcile_reservations(self.connected);
+    Ok(change)
   }
 
   /// Transaction events require an online start and cannot follow an end.
@@ -567,12 +575,12 @@ impl Engine {
     Ok(())
   }
 
-  /// Rolls back local start state when start is rejected or fails.
+  /// Returns the rollback transition so only a failed exchange reports it.
   pub(in crate::simulator) fn cancel_transaction_start(
     &mut self,
     connector: u16,
     local_tx_id: u64,
-  ) -> Result<()> {
+  ) -> Result<Option<DeferredStatus>> {
     // Keep dependent receipts until callers can see the rollback.
     let mut canceled = Vec::new();
     self.queue.retain_mut(|call| {
@@ -596,14 +604,11 @@ impl Engine {
       }
       !dependent
     });
-    if self
-      .connector_ref(connector)?
-      .transaction
-      .as_ref()
-      .is_some_and(|tx| tx.local_id == local_tx_id)
-    {
-      self.clear_transaction(connector, TransactionEnd::CanceledStart)?;
-    }
+    let change = self.clear_transaction(
+      connector,
+      local_tx_id,
+      TransactionEnd::CanceledStart,
+    )?;
     if !canceled.is_empty() {
       self.publish_state();
       for operation in canceled {
@@ -613,7 +618,7 @@ impl Engine {
         );
       }
     }
-    Ok(())
+    Ok(change)
   }
 
   /// Clears a stopped transaction while preserving newer connector changes.
@@ -621,16 +626,8 @@ impl Engine {
     &mut self,
     connector: u16,
     local_tx_id: u64,
-  ) -> Result<()> {
-    let state = self.connector_ref(connector)?;
-    if state
-      .transaction
-      .as_ref()
-      .is_none_or(|tx| tx.local_id != local_tx_id)
-    {
-      return Ok(());
-    }
-    self.clear_transaction(connector, TransactionEnd::Stopped)
+  ) -> Result<Option<DeferredStatus>> {
+    self.clear_transaction(connector, local_tx_id, TransactionEnd::Stopped)
   }
 
   /// Retains an attempted start across disconnects without waiting for an
@@ -642,55 +639,60 @@ impl Engine {
     if let PendingContext::StartTxV1_6 {
       connector,
       local_tx_id,
+    }
+    | PendingContext::TxEvent {
+      connector,
+      local_tx_id,
+      event_type: TxEventType::Started,
+      ..
     } = *context
       && let Ok(tx) = self.transaction_mut(connector, local_tx_id)
     {
-      tx.v1_6_transaction_id = TransactionIdV1_6::Unavailable;
-    } else {
-      self.mark_stop_uncertain(context);
-    }
-  }
-
-  /// Preserves uncertainty across retries that cannot resolve the first stop.
-  pub(in crate::simulator) fn mark_stop_uncertain(
-    &mut self,
-    context: &PendingContext,
-  ) {
-    self.fail_stop(context, StopState::Uncertain);
-  }
-
-  /// Removes the last failed stop's indication, revealing the current phase.
-  pub(in crate::simulator) fn roll_back_stop(
-    &mut self,
-    context: &PendingContext,
-  ) {
-    self.fail_stop(context, StopState::Idle);
-  }
-
-  /// Applies the failure to the session that submitted this attempt.
-  fn fail_stop(&mut self, context: &PendingContext, outcome: StopState) {
-    let Some((connector, local_tx_id)) = context.stop_target() else {
-      return;
-    };
-    // Multiple 1.6 attempts can share a single pending stop.
-    if outcome == StopState::Idle
-      && self.transaction_end_pending(connector, local_tx_id)
-    {
-      return;
-    }
-    if let Ok(state) = self.connector_mut(connector)
-      && state
-        .transaction
-        .as_ref()
-        .is_some_and(|tx| tx.local_id == local_tx_id)
-    {
-      let previous = state.status();
-      state.fail_stop(outcome);
-      let status = state.status();
-      if previous != status {
-        self.remember_status(connector, status);
+      tx.start_status = None;
+      if matches!(context, PendingContext::StartTxV1_6 { .. }) {
+        tx.v1_6_transaction_id = TransactionIdV1_6::Unavailable;
       }
+    } else {
+      self.fail_stop(context, StopState::Uncertain);
     }
+  }
+
+  /// Resolves the stop indication separately from a rollback. Disconnect
+  /// discards both reports and keeps only the latest replay state.
+  pub(in crate::simulator) fn fail_stop(
+    &mut self,
+    context: &PendingContext,
+    outcome: StopState,
+  ) -> [Option<DeferredStatus>; 2] {
+    let Some((connector, local_tx_id)) = context.stop_target() else {
+      return [None, None];
+    };
+    let protocol = self.config.protocol;
+    // A queued 1.6 retry keeps the first attempt's indication in effect.
+    let retry = outcome == StopState::Idle
+      && self.transaction_end_pending(connector, local_tx_id);
+    let Ok(state) = self.connector_mut(connector) else {
+      return [None, None];
+    };
+    let Some(tx) = state
+      .transaction
+      .as_mut()
+      .filter(|tx| tx.local_id == local_tx_id)
+    else {
+      return [None, None];
+    };
+    let pending = tx.stop_status.take();
+    let previous = state.status();
+    if !retry {
+      state.fail_stop(outcome);
+    }
+    // A fault can hide Finishing. Uncertainty can instead reveal a
+    // suspension, in which case the stop did not establish Finishing.
+    let finishing = state.transaction_phase() == ConnectorPhase::Finishing;
+    let stop = pending.and_then(|p| p.after_failure(protocol, finishing));
+    let status = state.status();
+    let rollback = self.transaction_status(connector, previous, status);
+    [stop, rollback]
   }
 
   /// Finds a connector by the transaction ID assigned by the OCPP 1.6 CSMS.
@@ -808,7 +810,7 @@ impl Engine {
     }
   }
 
-  /// Publishes a phase change even when a fault or stop hides it on the wire.
+  /// Reports wire status changes and returns whether the local phase changed.
   pub(in crate::simulator) fn apply_charging_profile_state(
     &mut self,
     connector: u16,
@@ -820,7 +822,10 @@ impl Engine {
       return Ok(false);
     }
     let status = state.status();
-    if status == previous {
+    // Suspending or resuming charging in 2.x leaves the connector
+    // occupied. Publish the new phase without queueing another report.
+    let protocol = self.config.protocol;
+    if previous.wire_status(protocol) == status.wire_status(protocol) {
       return Ok(true);
     }
     if self.connected {

@@ -309,11 +309,8 @@ impl Engine {
       self
         .remote_start_profile(connector, charging_profile.as_ref())
         .and_then(|profile| {
-          self.start_transaction(connector, id_token, true, None, true)?;
-          if let Some(profile) = profile {
-            self.install_profile(profile);
-          }
-          Ok(())
+          self
+            .start_remote_transaction(connector, id_token, None, None, profile)
         })
     };
     let status = if let Err(error) = result {

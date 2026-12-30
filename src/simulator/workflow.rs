@@ -7,6 +7,7 @@ mod io;
 mod metering;
 mod operation;
 mod state;
+mod status;
 mod transactions;
 mod trigger;
 

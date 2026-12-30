@@ -1,7 +1,5 @@
 //! Builds version-specific request payloads and queues outbound calls.
 
-use std::time::Duration;
-
 use crate::metering::MeterReading;
 
 use super::super::payloads::{
@@ -9,20 +7,15 @@ use super::super::payloads::{
   BootNotificationV1_6Request, ChargingStationInfo, DataTransferRequestPayload,
   EvsePayload, FirmwareStatus_V2_X_Payload, HeartbeatRequest, IdTokenPayload,
   LogStatusPayload, MeterValueEntry, MeterValues_V2_X_Request,
-  MeterValuesV1_6Request, SampledValue_V2_X, SampledValueV1_6,
-  StatusNotification_V2_X_Request, StatusNotificationV1_6Request,
-  StatusPayload, TransactionEvent_V2_X_Request, TransactionInfoPayload,
-  to_value,
+  MeterValuesV1_6Request, SampledValue_V2_X, SampledValueV1_6, StatusPayload,
+  TransactionEvent_V2_X_Request, TransactionInfoPayload, to_value,
 };
-use super::super::types::{
-  StatusReport, StopState, TransactionIdV1_6, TransactionSample,
-};
+use super::super::types::{StopState, TransactionIdV1_6, TransactionSample};
 use super::super::{
-  BootReason, ConfigurationKey, ConnectorStatus, Engine, IdTokenType, LogLevel,
-  OcppVersion, OutgoingAction, PendingContext, QueuedCall, ReadingContext,
-  ResponseStatus, Result, StatusNotificationErrorCode, TransactionEventRequest,
-  TransactionState, TransactionTriggerReason, TxEventType, Value, anyhow,
-  now_timestamp, validate_boot_notification_fields,
+  BootReason, Engine, IdTokenType, LogLevel, OcppVersion, OutgoingAction,
+  PendingContext, QueuedCall, ReadingContext, ResponseStatus, Result,
+  TransactionEventRequest, TransactionState, TransactionTriggerReason,
+  TxEventType, Value, anyhow, now_timestamp, validate_boot_notification_fields,
   validate_data_transfer_fields, validate_outbound_id_token,
 };
 
@@ -39,8 +32,7 @@ impl Engine {
       return false;
     }
 
-    let limit = self.config.outbound_queue_limit;
-    self.queue.push_back(QueuedCall {
+    let call = QueuedCall {
       operation_id: self.operation_origin(),
       operation: self
         .dispatch
@@ -50,7 +42,20 @@ impl Engine {
       payload,
       context,
       triggered_by_csms: false,
-    });
+    };
+    self.admit_call(call);
+    true
+  }
+
+  /// Consumes an available slot after the admission check.
+  pub(super) fn admit_call(&mut self, call: QueuedCall) {
+    self.admit_call_at(self.queue.len(), call);
+  }
+
+  /// Inserts a call at its delivery position after checking capacity.
+  pub(super) fn admit_call_at(&mut self, index: usize, call: QueuedCall) {
+    let limit = self.config.outbound_queue_limit;
+    self.queue.insert(index, call);
     if limit != 0 && self.queue.len() == limit {
       self.log(
         LogLevel::Warn,
@@ -61,7 +66,6 @@ impl Engine {
       );
     }
     self.emit_diagnostic_work();
-    true
   }
 
   /// A submitted operation must reserve capacity before a local change that
@@ -342,210 +346,6 @@ impl Engine {
     );
   }
 
-  /// Reports one physical connector or the OCPP 1.6 main controller.
-  pub(in crate::simulator) fn enqueue_status_notification(
-    &mut self,
-    connector: u16,
-  ) -> Result<()> {
-    let status = self.status_for_report(connector)?;
-    // A stop can defer both controller and connector changes before its
-    // acknowledgment requests the connector report again. Drain in order.
-    if self.dispatch.is_none()
-      && (!self.has_outbound_queue_capacity(1)
-        || !self.deferred_statuses.is_empty())
-    {
-      self.defer_status_notification(connector, status);
-      self.enqueue_deferred_status_notifications();
-    } else {
-      self.queue_current_status(connector, status);
-    }
-    Ok(())
-  }
-
-  /// Sends a requested snapshot independently of outstanding transitions.
-  /// The trigger handler has already reserved room for the whole batch.
-  pub(super) fn enqueue_triggered_status(
-    &mut self,
-    connector: u16,
-  ) -> Result<()> {
-    let status = self.status_for_report(connector)?;
-    self.queue_current_status(connector, status);
-    Ok(())
-  }
-
-  /// Gives each requested report its own timestamp and operation.
-  fn queue_current_status(&mut self, connector: u16, status: ConnectorStatus) {
-    let timestamp = now_timestamp();
-    self.record_transition(connector, status, &timestamp);
-    self.queue_status_report(connector, Some(&timestamp));
-  }
-
-  /// Resolves a report target to its current local status.
-  fn status_for_report(&self, connector: u16) -> Result<ConnectorStatus> {
-    if connector == 0 && self.config.protocol == OcppVersion::V1_6 {
-      Ok(self.controller.status())
-    } else {
-      Ok(self.connector_ref(connector)?.status())
-    }
-  }
-
-  /// Lists the targets shared by boot and unscoped status triggers.
-  pub(super) fn status_targets(&self) -> Vec<u16> {
-    (self.config.protocol == OcppVersion::V1_6)
-      .then_some(0)
-      .into_iter()
-      .chain(self.connectors.keys().copied())
-      .collect()
-  }
-
-  /// Starts a fresh reporting baseline after boot or a long outage.
-  pub(in crate::simulator) fn enqueue_all_status_notifications(
-    &mut self,
-  ) -> Result<()> {
-    self.reported_statuses.clear();
-    self.latest_statuses.clear();
-    self.deferred_statuses.clear();
-    for connector in self.status_targets() {
-      self.enqueue_status_notification(connector)?;
-    }
-    Ok(())
-  }
-
-  /// Resumes status reporting when registration survives a disconnect.
-  pub(in crate::simulator) fn enqueue_unreported_statuses(
-    &mut self,
-    offline: Duration,
-  ) -> Result<()> {
-    let protocol = self.config.protocol;
-    if protocol == OcppVersion::V2_1 {
-      // B04 uses NotifyEvent in 2.1, which is not implemented.
-      return Ok(());
-    }
-    if protocol == OcppVersion::V2_0_1 {
-      let seconds = self.configuration[&ConfigurationKey::OfflineThreshold]
-        .value
-        .parse::<i32>()?;
-      if offline > Duration::from_secs(seconds.try_into()?) {
-        return self.enqueue_all_status_notifications();
-      }
-    }
-    for id in self.status_targets() {
-      let status = self.status_for_report(id)?;
-      if self.reported_statuses.get(&id) != Some(&status.wire_status(protocol))
-      {
-        // Preserve occurrence order (1.6 section 4.9) without linking
-        // the replay to the original operation's receipt.
-        let sequence = self.record_transition(id, status, &now_timestamp());
-        self.deferred_statuses.insert(sequence, (id, None));
-      }
-    }
-    self.enqueue_deferred_status_notifications();
-    Ok(())
-  }
-
-  /// Records a transition that may precede its report or happen offline.
-  pub(in crate::simulator) fn remember_status(
-    &mut self,
-    connector: u16,
-    status: ConnectorStatus,
-  ) {
-    if self.config.protocol == OcppVersion::V1_6
-      || (self.config.protocol == OcppVersion::V2_0_1 && connector != 0)
-    {
-      self.record_transition(connector, status, &now_timestamp());
-    }
-  }
-
-  /// Advances history only for a change the CSMS can see. A repeated
-  /// report must not move a deferred change or replace its timestamp.
-  fn record_transition(
-    &mut self,
-    connector: u16,
-    status: ConnectorStatus,
-    timestamp: &str,
-  ) -> u64 {
-    let protocol = self.config.protocol;
-    if let Some(previous) = self.latest_statuses.get(&connector)
-      && previous.status.wire_status(protocol) == status.wire_status(protocol)
-    {
-      return previous.sequence;
-    }
-    if protocol == OcppVersion::V2_0_1 && self.disconnected_at.is_some() {
-      // B04.FR.02 includes a connector that changes while offline and
-      // later returns to its previously acknowledged wire status.
-      self.reported_statuses.remove(&connector);
-    }
-    let sequence = self.next_status_sequence;
-    self.next_status_sequence += 1;
-    let report = StatusReport {
-      sequence,
-      timestamp: timestamp.to_owned(),
-      status,
-    };
-    if let Some(previous) = self.latest_statuses.insert(connector, report) {
-      self.deferred_statuses.remove(&previous.sequence);
-    }
-    sequence
-  }
-
-  /// Retains the latest automatic report and its causal operation ID.
-  pub(in crate::simulator) fn defer_status_notification(
-    &mut self,
-    connector: u16,
-    status: ConnectorStatus,
-  ) {
-    let sequence = self.record_transition(connector, status, &now_timestamp());
-    let origin = self.operation_origin();
-    self
-      .deferred_statuses
-      .entry(sequence)
-      .or_insert((connector, origin));
-  }
-
-  /// Fills newly available slots without inheriting another call's origin.
-  pub(in crate::simulator) fn enqueue_deferred_status_notifications(&mut self) {
-    while self.has_outbound_queue_capacity(1)
-      && let Some((_, (connector, origin))) = self.deferred_statuses.pop_first()
-    {
-      self.with_response_origin(origin, |engine| {
-        engine.queue_status_report(connector, None);
-      });
-    }
-  }
-
-  /// Queues the recorded state and timestamp in the active protocol's format.
-  fn queue_status_report(
-    &mut self,
-    connector: u16,
-    requested_at: Option<&str>,
-  ) {
-    let change = &self.latest_statuses[&connector];
-    let status = change.status;
-    let wire = status.wire_status(self.config.protocol).as_str();
-    let timestamp = requested_at.unwrap_or(&change.timestamp);
-    let payload = match self.config.protocol {
-      OcppVersion::V1_6 => to_value(&StatusNotificationV1_6Request {
-        connector_id: connector,
-        error_code: StatusNotificationErrorCode::NoError.as_str(),
-        status: wire,
-        timestamp,
-      }),
-      OcppVersion::V2_0_1 | OcppVersion::V2_1 => {
-        to_value(&StatusNotification_V2_X_Request {
-          timestamp,
-          connector_status: wire,
-          evse_id: connector,
-          connector_id: 1,
-        })
-      }
-    };
-    self.enqueue_call(
-      OutgoingAction::StatusNotification.as_str(),
-      payload,
-      PendingContext::StatusNotification { connector, status },
-    );
-  }
-
   /// Reserves a connector report in response to a CSMS trigger.
   pub(in crate::simulator) fn enqueue_triggered_meter_values(
     &mut self,
@@ -573,12 +373,15 @@ impl Engine {
     (tx.stop == StopState::Idle).then_some(tx)
   }
 
-  /// Resolves each accepted reading request when its turn arrives.
-  pub(in crate::simulator) fn sample_triggered_readings(
+  /// Resolves each accepted live request when its turn arrives.
+  pub(in crate::simulator) fn sample_triggered_report(
     &self,
     call: &mut QueuedCall,
   ) -> Result<()> {
     match call.context {
+      PendingContext::TriggeredStatus { connector, order } => {
+        self.sample_triggered_status(call, connector, order)?;
+      }
       PendingContext::TriggeredMeterValues { connector } => {
         call.payload = self.triggered_meter_values_payload(connector)?;
       }

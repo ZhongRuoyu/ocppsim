@@ -165,8 +165,10 @@ OCPP 1.6 security `ExtendedTriggerMessage` accepts the whitepaper values:
 `StatusNotification`.
 
 Both OCPP 1.6 triggers follow section 5.17 for `StatusNotification`.
-Omitting `connectorId` requests the main controller followed by every physical
+Omitting `connectorId` requests the main controller and every physical
 connector.
+The controller normally reports first.
+A target waiting for earlier status changes can report after other targets.
 An explicit zero requests only the controller, despite the positive ID
 constraint in section 6.51.
 The simulator accepts the batch only if all reports fit in the queue.
@@ -668,9 +670,11 @@ The simulator queues no additional stop in that case.
 The local transaction is cleared after the stop is acknowledged.
 If the outbound queue is full or the stop fails, the transaction remains
 suspended with its CSMS ID, and a later local stop retries `DeAuthorized`.
-Status reports queued before the denial retain their original timestamps
-and states, including a previously requested `Charging` report.
-The subsequent reports reflect the denial and the outcome of the stop.
+Status reports captured and queued before the denial retain their original
+timestamps and states, including a `Charging` report requested by the operator.
+Subsequent automatic reports reflect the denial and the outcome of the stop.
+For a CSMS-triggered `StatusNotification`, the simulator samples the status
+and timestamp just before transmission.
 
 For OCPP 2.x, a `TransactionEvent` that includes an `idToken` requires
 `idTokenInfo.status` in the response, even when strict mode is disabled.
@@ -683,6 +687,8 @@ a replacement token.
 A non-accepted `TransactionEventResponse.idTokenInfo.status`
 for a `Started` or `Updated` event deauthorizes the transaction before queueing
 an `Ended` event.
+If the start changed the connector status to `Occupied`, the simulator
+reports that transition even if the vehicle disconnected before the denial.
 A queued end is reused with its original sequence number, timestamp, and meter
 reading, and its reason is changed to `DeAuthorized`.
 Queue pressure in this flow does not disconnect the simulator.
@@ -831,6 +837,10 @@ the connector into a suspended state while the transaction remains active.
 Only persistent limits carry over to a later transaction.
 Installing or clearing a governing profile reapplies the effective limit,
 even when the previous and current profiles specify the same value.
+The simulator sends a `StatusNotification` for a profile change only when
+the connector status changes on the wire.
+In OCPP 2.x, suspending or resuming charging changes the local phase while
+the connector remains `Occupied`.
 Changing a limit during a stop updates the phase to restore on failure.
 It leaves the visible stop, vehicle suspension, or service condition intact.
 `ClearChargingProfile` checks connector or EVSE, profile ID, purpose, and

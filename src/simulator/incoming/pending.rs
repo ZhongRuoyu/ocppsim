@@ -2,6 +2,7 @@
 
 use crate::{ErrorKind, OperationError, OperationOutcome};
 
+use super::super::types::StopState;
 use super::super::{
   Engine, LogLevel, OcppErrorCode, PendingContext, Result, TxEventType, Value,
 };
@@ -100,10 +101,12 @@ impl Engine {
     self.observe_invalid(message_id);
     let pending = self.pending.take().expect("pending exists");
     // A malformed reply proves the peer responded, but it may already have
-    // applied a stop. Retire rollback before handling the protocol error.
-    self.mark_stop_uncertain(&pending.call.context);
+    // applied a stop.
     let _ = self.with_response_origin(pending.call.operation_id, |engine| {
-      engine.handle_pending_failure_context(&pending.call.context)
+      engine.handle_pending_failure_context(
+        &pending.call.context,
+        StopState::Uncertain,
+      )
     });
     self.emit_runtime_state();
     if let Some(operation) = pending.call.operation {
@@ -146,9 +149,12 @@ impl Engine {
       format!("{} failed: {} {}", pending.call.action, code, description),
     );
 
-    let result = self
-      .with_response_origin(pending.call.operation_id, |engine| {
-        engine.handle_pending_failure_context(&pending.call.context)
+    let result =
+      self.with_response_origin(pending.call.operation_id, |engine| {
+        engine.handle_pending_failure_context(
+          &pending.call.context,
+          StopState::Idle,
+        )
       });
     if result.is_ok() {
       self.emit_runtime_state();

@@ -846,18 +846,7 @@ impl TerminalApp {
 
   /// Applies a simulator snapshot by logging summary and connector details.
   fn push_snapshot(&mut self, snapshot: SimulatorSnapshot) {
-    let active_transactions = snapshot
-      .connectors
-      .iter()
-      .filter(|item| item.transaction.is_some())
-      .count();
-    self.apply_runtime_state(SimulatorRuntimeState {
-      connected: snapshot.connected,
-      queue_depth: snapshot.queue_depth,
-      pending_action: snapshot.pending_action.clone(),
-      active_transactions,
-      pending_reconnect: self.runtime_state.pending_reconnect,
-    });
+    self.apply_runtime_state(snapshot.work);
 
     self.known_connectors =
       snapshot.connectors.iter().map(|item| item.id).collect();
@@ -872,16 +861,25 @@ impl TerminalApp {
         format!(" controller={}", status.as_str())
       });
 
+    let work = &self.runtime_state;
+    let deferred = match work.deferred_statuses {
+      0 => String::new(),
+      count => format!(" deferred={count}"),
+    };
+    let pending = work.pending.as_ref().map_or_else(
+      || "-".to_string(),
+      |request| format!("{} ({})", request.action, request.message_id),
+    );
     self.push_log(
       LogLevel::Info,
       format!(
-        "CP {} protocol={} connected={} heartbeat={} queue={} pending={}{controller}",
+        "CP {} protocol={} connected={} heartbeat={} queue={}{deferred} \
+         pending={pending}{controller}",
         display_taskbar_value(snapshot.cp_id.as_deref().unwrap_or("")),
         snapshot.protocol.label(),
-        snapshot.connected,
+        work.connected,
         display_heartbeat(snapshot.heartbeat_seconds),
-        snapshot.queue_depth,
-        snapshot.pending_action.unwrap_or_else(|| "-".to_string()),
+        work.queue_depth,
       ),
     );
 
@@ -947,7 +945,9 @@ fn exit_requires_confirmation(state: &SimulatorRuntimeState) -> bool {
   state.active_transactions > 0
     || state.pending_reconnect
     || (state.connected
-      && (state.queue_depth > 0 || state.pending_action.is_some()))
+      && (state.queue_depth > 0
+        || state.deferred_statuses > 0
+        || state.pending.is_some()))
 }
 
 /// Accepts an unmodified or shifted `y` as explicit confirmation.
@@ -1246,7 +1246,11 @@ mod tests {
     let mut app = TerminalApp::new(OcppVersion::V2_1);
     app.apply(UiEvent::RuntimeState(SimulatorRuntimeState {
       connected: true,
-      pending_action: Some("BootNotification (m1)".to_string()),
+      pending: Some(crate::PendingRequest {
+        action: "BootNotification".into(),
+        message_id: "m1".into(),
+        operation_id: None,
+      }),
       ..SimulatorRuntimeState::default()
     }));
 

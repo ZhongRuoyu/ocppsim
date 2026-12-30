@@ -19,7 +19,7 @@ use std::process;
 use std::thread;
 
 use crate::sensitive::redact_text_secrets;
-use crate::simulator::{Command, ConnectionTarget, MeterInput};
+use crate::simulator::{Command, ConnectionTarget, Diagnostic, MeterInput};
 use crate::{ErrorKind, Simulator, SimulatorHandle, StopReason};
 use anyhow::Result;
 use app::{InputAction, TerminalApp, TerminalSession, restore_console};
@@ -29,6 +29,7 @@ use commands::{
   ConnectTarget, UserCommand, help_text, parse_command,
   redact_sensitive_command, standards_text,
 };
+use tokio::sync::mpsc::UnboundedReceiver;
 
 /// Runs the interactive application with this process's arguments and terminal.
 ///
@@ -107,44 +108,60 @@ pub async fn run() -> Result<()> {
     to open a CSMS connection.",
   );
 
-  let mut should_exit = false;
-  while !should_exit {
-    while let Ok(event) = ui_rx.try_recv() {
-      app.apply(event.into());
-    }
-
+  loop {
+    apply_diagnostics(&mut app, &mut ui_rx);
     terminal.draw(&mut app)?;
-    match TerminalSession::poll_input(&mut app)? {
-      InputAction::None => {}
-      InputAction::ExitRequested => {
-        should_exit = app.request_exit();
-      }
-      InputAction::Submitted(line) => {
-        if line.is_empty() {
-          continue;
-        }
-        app.push_user_input(&redact_sensitive_command(&line));
-
-        match parse_command(&line) {
-          Ok(command) => {
-            should_exit = handle_user_command(
-              command,
-              &cli_args,
-              runtime.handle(),
-              &mut app,
-            );
-          }
-          Err(message) => {
-            app.push_error(message);
-          }
-        }
-      }
+    let input = TerminalSession::poll_input(&mut app)?;
+    if handle_input(input, &cli_args, runtime.handle(), &mut app, &mut ui_rx) {
+      break;
     }
   }
 
   terminal.draw(&mut app)?;
   let _ = runtime.shutdown().await;
   Ok(())
+}
+
+/// Applies all pending simulator updates without waiting for new ones.
+fn apply_diagnostics(
+  app: &mut TerminalApp,
+  diagnostics: &mut UnboundedReceiver<Diagnostic>,
+) {
+  while let Ok(event) = diagnostics.try_recv() {
+    app.apply(event.into());
+  }
+}
+
+/// Handles one poll result and returns whether the terminal should exit.
+fn handle_input(
+  input: InputAction,
+  cli_args: &CliArgs,
+  handle: &SimulatorHandle,
+  app: &mut TerminalApp,
+  diagnostics: &mut UnboundedReceiver<Diagnostic>,
+) -> bool {
+  let command = match input {
+    InputAction::ExitRequested => UserCommand::Exit,
+    InputAction::Submitted(line) if !line.is_empty() => {
+      app.push_user_input(&redact_sensitive_command(&line));
+      match parse_command(&line) {
+        Ok(command) => command,
+        Err(message) => {
+          app.push_error(message);
+          return false;
+        }
+      }
+    }
+    InputAction::None | InputAction::Submitted(_) => return false,
+  };
+
+  // Exit must account for work that arrived during the poll, including
+  // changes since a confirmation prompt. Other commands need the displayed
+  // state so an unseen fallback cannot weaken a password write's TLS policy.
+  if matches!(command, UserCommand::Exit) {
+    apply_diagnostics(app, diagnostics);
+  }
+  handle_user_command(command, cli_args, handle, app)
 }
 
 /// Installs a process-wide panic hook that restores the terminal and prints
@@ -370,7 +387,7 @@ mod tests {
   use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
   use super::*;
-  use crate::simulator::{Diagnostic, LogLevel};
+  use crate::simulator::LogLevel;
   use crate::{ConnectorStatus, EventKind, OcppVersion, SimulatorSettings};
 
   #[tokio::test]
@@ -636,14 +653,13 @@ mod tests {
     .await;
   }
 
-  async fn registered_terminal(
+  async fn connected_terminal(
     queue_limit: usize,
   ) -> (
     Simulator,
     TerminalApp,
     Peer,
     mpsc::UnboundedReceiver<Diagnostic>,
-    serde_json::Value,
   ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/ocpp", listener.local_addr().unwrap());
@@ -664,7 +680,21 @@ mod tests {
       simulator.handle(),
       &mut app
     ));
-    let mut peer = accept_peer(&listener, "/ocpp/CP").await;
+    let peer = accept_peer(&listener, "/ocpp/CP").await;
+    (simulator, app, peer, diagnostics)
+  }
+
+  async fn registered_terminal(
+    queue_limit: usize,
+  ) -> (
+    Simulator,
+    TerminalApp,
+    Peer,
+    mpsc::UnboundedReceiver<Diagnostic>,
+    serde_json::Value,
+  ) {
+    let (simulator, mut app, mut peer, diagnostics) =
+      connected_terminal(queue_limit).await;
     accept_boot(&mut peer).await;
     let status = receive_call(&mut peer, "StatusNotification").await;
     assert_eq!(status[3]["connectorId"], 0);
@@ -676,6 +706,102 @@ mod tests {
       &mut app
     ));
     (simulator, app, peer, diagnostics, status)
+  }
+
+  #[tokio::test]
+  async fn deferred_reports_require_a_current_exit_confirmation() {
+    use serde_json::{Value, json};
+
+    timeout(Duration::from_secs(3), async {
+      let (simulator, mut app, mut peer, mut diagnostics) =
+        connected_terminal(1).await;
+      let handle = simulator.handle();
+      let cli = test_cli_args();
+      let boot = receive_call(&mut peer, "BootNotification").await;
+      reply(
+        &mut peer,
+        &boot,
+        json!({
+          "status": "Pending",
+          "interval": 300,
+          "currentTime": "2026-12-01T00:00:00Z"
+        }),
+      )
+      .await;
+      while let Some(event) = diagnostics.recv().await {
+        let idle = matches!(&event, Diagnostic::RuntimeState(work)
+          if work.connected && work.queue_depth == 0 && work.pending.is_none());
+        app.apply(event.into());
+        if idle {
+          break;
+        }
+      }
+      assert_eq!(
+        handle.observations().snapshot().registration,
+        Some(crate::BootRegistrationStatus::Pending)
+      );
+      assert!(app.request_exit());
+
+      for change in ["Inoperative", "Operative"] {
+        let request = json!([2, change, "ChangeAvailability", {
+          "connectorId": 1, "type": change
+        }]);
+        peer.send(Message::text(request.to_string())).await.unwrap();
+        let response = peer.next().await.unwrap().unwrap();
+        assert_eq!(
+          serde_json::from_str::<Value>(response.to_text().unwrap()).unwrap(),
+          json!([3, change, {"status": "Accepted"}])
+        );
+        let input = if change == "Operative" {
+          // Confirmation can arrive while the second update is in the
+          // diagnostic channel. Applying it must invalidate the first yes.
+          let key = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+          let action = app.handle_key_event(key);
+          assert!(matches!(action, InputAction::ExitRequested));
+          action
+        } else {
+          InputAction::Submitted("exit".into())
+        };
+        assert!(!handle_input(
+          input,
+          &cli,
+          handle,
+          &mut app,
+          &mut diagnostics,
+        ));
+        let state = handle.observations().snapshot();
+        assert_eq!(state.queue_depth, 0);
+        assert!(state.pending.is_none());
+      }
+      // Local changes must also publish work without a status command.
+      assert!(!dispatch(
+        "connector-status 1 Faulted",
+        &cli,
+        handle,
+        &mut app,
+      ));
+      loop {
+        let event = diagnostics.recv().await.unwrap();
+        let updated = matches!(&event, Diagnostic::RuntimeState(work)
+          if work.deferred_statuses == 3 && work.queue_depth == 0);
+        app.apply(event.into());
+        if updated {
+          break;
+        }
+      }
+      assert!(!app.request_exit());
+      handle.disconnect().unwrap().wait().await.unwrap();
+      assert!(handle_input(
+        InputAction::Submitted("quit".into()),
+        &cli,
+        handle,
+        &mut app,
+        &mut diagnostics,
+      ));
+      simulator.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
   }
 
   #[tokio::test]
@@ -726,7 +852,7 @@ mod tests {
         assert!(!dispatch(input, &cli_args, handle, &mut app));
       }
       while let Some(event) = diagnostics.recv().await {
-        if let Diagnostic::Snapshot(snapshot) = event
+        if let Diagnostic::Snapshot(snapshot, _) = event
           && snapshot.connectors[&1].status == ConnectorStatus::Faulted
         {
           assert_eq!(snapshot.queue_depth, 1);
@@ -792,7 +918,7 @@ mod tests {
       // If the final disconnect was dropped, its snapshot is still Connecting.
       loop {
         let event = diagnostics.recv().await.unwrap();
-        if let Diagnostic::Snapshot(snapshot) = event
+        if let Diagnostic::Snapshot(snapshot, _) = event
           && snapshot.connectors[&1].readings[0].value().as_i64() == Some(73)
         {
           assert_eq!(snapshot.connection, ConnectionState::Disconnected);

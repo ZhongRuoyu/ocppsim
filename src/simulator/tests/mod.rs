@@ -149,10 +149,10 @@ fn queued_payload(simulator: &Engine, action: &str) -> Value {
     .expect("queued action")
 }
 
-/// Samples deferred readings without marking the call as attempted.
+/// Samples a live request without marking the call as attempted.
 fn sampled_payload(simulator: &Engine, call: &super::QueuedCall) -> Value {
   let mut call = call.clone();
-  simulator.sample_triggered_readings(&mut call).unwrap();
+  simulator.sample_triggered_report(&mut call).unwrap();
   call.payload
 }
 

@@ -218,9 +218,18 @@ async fn trigger(
   id: &str,
   requested: &str,
 ) -> Value {
+  send_trigger(station, action, id, json!({"requestedMessage": requested}))
+    .await
+}
+
+async fn send_trigger(
+  station: &mut Engine,
+  action: &str,
+  id: &str,
+  payload: Value,
+) -> Value {
   let (mut write, _read, _server_write, mut server_read) =
     in_memory_ws_pair().await;
-  let payload = json!({"requestedMessage": requested});
   station
     .handle_ws_text(build_call(id, action, &payload), &mut write)
     .await
@@ -231,6 +240,18 @@ async fn trigger(
     panic!("expected trigger response");
   };
   payload
+}
+
+async fn trigger_status_for(station: &mut Engine, action: &str, id: u16) {
+  let payload = if station.config.protocol == OcppVersion::V1_6 {
+    json!({"requestedMessage":"StatusNotification","connectorId":id})
+  } else {
+    json!({"requestedMessage":"StatusNotification",
+           "evse":{"id":id,"connectorId":1}})
+  };
+  let response =
+    send_trigger(station, action, &format!("live-{id}"), payload).await;
+  assert_eq!(response["status"], "Accepted");
 }
 
 /// Requests a boot through the selected trigger action.
@@ -484,9 +505,10 @@ async fn v1_6_status_triggers_select_the_controller_or_a_physical_connector() {
       let call = station.queue.pop_front().unwrap();
       assert!(call.triggered_by_csms);
       assert_eq!(call.action, "StatusNotification");
-      assert_eq!(call.payload["connectorId"], id);
-      assert_eq!(call.payload["status"], expected);
-      assert_schema_valid("schemas/1.6/StatusNotification.json", &call.payload);
+      let payload = sampled_payload(&station, &call);
+      assert_eq!(payload["connectorId"], id);
+      assert_eq!(payload["status"], expected);
+      assert_schema_valid("schemas/1.6/StatusNotification.json", &payload);
     }
   }
 }
@@ -517,6 +539,384 @@ async fn rejected_transaction_triggers_preserve_sequence_numbers() {
       assert_eq!(sampled_payload(&station, call)["seqNo"], 2);
       assert!(call.triggered_by_csms);
     }
+  }
+}
+
+/// Checks captured and live reports on the wire, with heartbeats as
+/// markers for unrelated traffic.
+async fn check_status_order(
+  station: &mut Engine,
+  reports: impl IntoIterator<Item = Option<(u16, &'static str, bool)>>,
+) {
+  let (mut write, _rx, _tx, mut peer) = in_memory_ws_pair().await;
+  let (target, field) = if station.config.protocol == OcppVersion::V1_6 {
+    ("connectorId", "status")
+  } else {
+    ("evseId", "connectorStatus")
+  };
+  for report in reports {
+    station.try_send_next(&mut write).await.unwrap();
+    let OcppFrame::Call {
+      action,
+      payload,
+      message_id,
+      ..
+    } = read_ocpp_frame(&mut peer).await
+    else {
+      panic!("expected a CALL");
+    };
+    let Some((id, expected, live)) = report else {
+      assert_eq!(action, "Heartbeat");
+      station
+        .handle_call_result(
+          &message_id,
+          &json!({"currentTime":now_timestamp()}),
+        )
+        .unwrap();
+      continue;
+    };
+    assert_eq!(action, "StatusNotification");
+    assert_eq!(payload[target], id);
+    assert_eq!(payload[field], expected);
+    assert_eq!(
+      station.pending.as_ref().unwrap().call.triggered_by_csms,
+      live
+    );
+    station.handle_call_result(&message_id, &json!({})).unwrap();
+  }
+  assert!(station.queue.is_empty());
+  assert!(station.waiting_status_triggers.is_empty());
+  assert!(station.deferred_statuses.is_empty());
+}
+
+#[tokio::test]
+async fn live_status_batches_preserve_changes_and_unrelated_call_order() {
+  for (protocol, action) in TRIGGERS {
+    let mut station = registered_station_for(protocol);
+    let response =
+      trigger(&mut station, action, "live", "StatusNotification").await;
+    assert_eq!(response["status"], "Accepted");
+    station.enqueue_heartbeat();
+    let first = u16::from(protocol != OcppVersion::V1_6);
+    station
+      .set_connector_status(first, "Faulted", true)
+      .unwrap();
+    station
+      .set_connector_status(first, "Unavailable", true)
+      .unwrap();
+
+    // Ready targets keep their places before the heartbeat. Only the
+    // first target has to wait for both changes behind the heartbeat.
+    let ready = (first + 1..=2).map(|id| Some((id, "Available", true)));
+    check_status_order(
+      &mut station,
+      ready.chain([
+        None,
+        Some((first, "Faulted", false)),
+        Some((first, "Unavailable", false)),
+        Some((first, "Unavailable", true)),
+      ]),
+    )
+    .await;
+  }
+}
+
+#[tokio::test]
+async fn a_busy_connector_cannot_delay_another_status_target() {
+  for (protocol, action) in TRIGGERS {
+    for (batch, slots, both_blocked) in [
+      (false, 2, false),
+      (false, 3, false),
+      (false, 2, true),
+      (true, 2, false),
+      (true, 3, false),
+      (true, 2, true),
+    ] {
+      let mut station = registered_station_for(protocol);
+      let (mut write, _rx, _tx, mut peer) = in_memory_ws_pair().await;
+      let legacy = protocol == OcppVersion::V1_6;
+      let controller = batch && legacy;
+      station.config.outbound_queue_limit = slots + usize::from(controller);
+      if batch {
+        let response =
+          trigger(&mut station, action, "all", "StatusNotification").await;
+        assert_eq!(response["status"], "Accepted");
+      } else {
+        for id in [1, 2] {
+          trigger_status_for(&mut station, action, id).await;
+        }
+      }
+      // Replenishing connector 1's work must only delay its own sample.
+      let target = if legacy { "connectorId" } else { "evseId" };
+      let mut expected = Vec::new();
+      if controller {
+        expected.push((0, true));
+      }
+      if both_blocked {
+        // Both targets must first yield their slots to captured reports.
+        station.enqueue_status_notification(2).unwrap();
+        expected.extend([(2, false), (1, false)]);
+      }
+      station.enqueue_status_notification(1).unwrap();
+      expected.extend([(2, true), (1, false), (1, false), (1, true)]);
+      for (id, live) in expected {
+        station.try_send_next(&mut write).await.unwrap();
+        let OcppFrame::Call {
+          payload,
+          message_id,
+          ..
+        } = read_ocpp_frame(&mut peer).await
+        else {
+          panic!("expected status");
+        };
+        assert_eq!(payload[target], id);
+        assert_eq!(
+          station.pending.as_ref().unwrap().call.triggered_by_csms,
+          live
+        );
+        if id == 2 {
+          station.enqueue_status_notification(1).unwrap();
+        }
+        station.handle_call_result(&message_id, &json!({})).unwrap();
+      }
+      assert!(station.queue.is_empty());
+    }
+  }
+}
+
+#[tokio::test]
+async fn a_trigger_behind_its_own_change_keeps_its_place() {
+  for (protocol, action) in TRIGGERS {
+    for (slots, boot) in [(4, false), (8, false), (4, true), (8, true)] {
+      let mut station = registered_station_for(protocol);
+      station.config.outbound_queue_limit = slots;
+      trigger_status_for(&mut station, action, 1).await;
+      station.set_connector_status(2, "Faulted", true).unwrap();
+      if boot {
+        station.boot_registration_status =
+          BootRegistrationStatus::AwaitingResponse;
+        station
+          .set_connector_status(1, "Unavailable", true)
+          .unwrap();
+      }
+      trigger_status_for(&mut station, action, 2).await;
+      let response = trigger(&mut station, action, "beat", "Heartbeat").await;
+      assert_eq!(response["status"], "Accepted");
+      if boot {
+        station
+          .apply_call_result_context(
+            &PendingContext::Boot,
+            &json!({"status":"Accepted"}),
+          )
+          .unwrap();
+      } else {
+        station
+          .set_connector_status(1, "Unavailable", true)
+          .unwrap();
+      }
+
+      // Only the first request would pass its own change. The second
+      // must retain its position ahead of the heartbeat.
+      let mut reports = vec![
+        Some((2, "Faulted", false)),
+        Some((2, "Faulted", true)),
+        None,
+        Some((1, "Unavailable", false)),
+      ];
+      if boot && protocol == OcppVersion::V1_6 {
+        reports.push(Some((0, "Available", false)));
+      }
+      reports.push(Some((1, "Unavailable", true)));
+      check_status_order(&mut station, reports).await;
+    }
+  }
+}
+
+#[tokio::test]
+async fn boot_keeps_a_trigger_behind_an_intervening_status_report() {
+  for (protocol, action) in TRIGGERS {
+    for slots in [3, 8] {
+      let mut station = registered_station_for(protocol);
+      station.config.outbound_queue_limit = slots;
+      station
+        .start_transaction(2, "driver".into(), false, None, true)
+        .unwrap();
+      station.begin_call_write("start".into());
+      station.set_connector_status(1, "Faulted", true).unwrap();
+      station.enqueue_boot_with_registration_state().unwrap();
+      let legacy = protocol == OcppVersion::V1_6;
+      let response = if legacy {
+        json!({"transactionId":42, "idTagInfo":{"status":"Accepted"}})
+      } else {
+        json!({"idTokenInfo":{"status":"Accepted"}})
+      };
+      station.handle_call_result("start", &response).unwrap();
+
+      let (mut write, _rx, _tx, mut peer) = in_memory_ws_pair().await;
+      station.try_send_next(&mut write).await.unwrap();
+      let OcppFrame::Call {
+        message_id,
+        action: boot,
+        ..
+      } = read_ocpp_frame(&mut peer).await
+      else {
+        panic!("expected a boot")
+      };
+      assert_eq!(boot, "BootNotification");
+      trigger_status_for(&mut station, action, 2).await;
+      let response = trigger(&mut station, action, "beat", "Heartbeat").await;
+      assert_eq!(response["status"], "Accepted");
+      station
+        .handle_call_result(&message_id, &json!({"status":"Accepted"}))
+        .unwrap();
+
+      // The start is deferred, but it must precede the queued fault.
+      // A trigger behind the fault already follows the start.
+      let active = if legacy { "Charging" } else { "Occupied" };
+      let mut reports = vec![
+        Some((2, active, false)),
+        Some((1, "Faulted", false)),
+        Some((2, active, true)),
+        None,
+      ];
+      if legacy {
+        reports.push(Some((0, "Available", false)));
+      }
+      check_status_order(&mut station, reports).await;
+    }
+  }
+}
+
+#[tokio::test]
+async fn live_status_follows_an_already_captured_sample_for_the_same_target() {
+  use crate::ocpp::TriggerMessage_V2_X;
+
+  for (refresh, starting) in [(false, false), (true, false), (false, true)] {
+    let mut station = registered_station_for(OcppVersion::V2_1);
+    station.config.outbound_queue_limit = 1;
+    // A start can predate the request while its reply arrives later.
+    let start = starting.then(|| {
+      station
+        .start_transaction(1, "driver".into(), false, None, true)
+        .unwrap();
+      station.queue.pop_front().unwrap()
+    });
+    if refresh {
+      station.boot_registration_status =
+        BootRegistrationStatus::AwaitingResponse;
+    }
+    station
+      .trigger_message_v2_x(TriggerMessage_V2_X::StatusNotification, Some(1))
+      .unwrap();
+    if refresh {
+      station
+        .apply_call_result_context(
+          &PendingContext::Boot,
+          &json!({"status":"Accepted"}),
+        )
+        .unwrap();
+    } else if let Some(start) = start {
+      station
+        .apply_call_result_context(
+          &start.context,
+          &json!({"idTokenInfo":{"status":"Accepted"}}),
+        )
+        .unwrap();
+    } else {
+      station.enqueue_status_notification(1).unwrap();
+    }
+    let (mut write, _rx, _tx, mut peer) = in_memory_ws_pair().await;
+    let mut sampled = Vec::new();
+    while !station.queue.is_empty() {
+      station.try_send_next(&mut write).await.unwrap();
+      let OcppFrame::Call {
+        payload,
+        message_id,
+        ..
+      } = read_ocpp_frame(&mut peer).await
+      else {
+        panic!("expected status");
+      };
+      if payload["evseId"] == 1 {
+        sampled.push(station.pending.as_ref().unwrap().call.triggered_by_csms);
+      }
+      station.handle_call_result(&message_id, &json!({})).unwrap();
+    }
+    assert_eq!(sampled, [false, true], "refresh={refresh} start={starting}");
+  }
+}
+
+#[test]
+fn yielding_status_triggers_preserves_interleaved_meter_requests() {
+  use crate::ocpp::TriggerMessage_V1_6::{MeterValues, StatusNotification};
+
+  let (mut station, mut diagnostics) =
+    simulator_for_tests_with_protocol_and_ui(OcppVersion::V1_6);
+  station.connected = true;
+  for id in [2, 1] {
+    for request in [StatusNotification, MeterValues] {
+      station
+        .trigger_message_v1_6_standard(request, Some(id))
+        .unwrap();
+    }
+  }
+  for id in [1, 2] {
+    station
+      .start_transaction(id, "driver".into(), false, None, true)
+      .unwrap();
+  }
+  // Both types of trigger must wait. Only the status requests yield
+  // their slots, in their original order.
+  let next = station.take_next_call().unwrap();
+  assert!(matches!(
+    next.context,
+    PendingContext::StartTxV1_6 { connector: 1, .. }
+  ));
+  station.emit_snapshot();
+  let Diagnostic::Snapshot(_, work) =
+    std::iter::from_fn(|| diagnostics.try_recv().ok())
+      .last()
+      .unwrap()
+  else {
+    panic!("expected a snapshot");
+  };
+  assert_eq!(work.deferred_statuses, 2);
+  assert_eq!(work.queue_depth, 3);
+  for id in [2, 1] {
+    assert!(matches!(
+      station.queue.pop_front().unwrap().context,
+      PendingContext::TriggeredMeterValues { connector } if connector == id
+    ));
+    assert_eq!(station.waiting_status_triggers.pop_front().unwrap().1, id);
+  }
+}
+
+#[test]
+fn replacing_a_deferred_refresh_changes_the_terminal_work_summary() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let (mut station, mut diagnostics) =
+      simulator_for_tests_with_protocol_and_ui(protocol);
+    station.connected = true;
+    station.config.outbound_queue_limit = 1;
+    station.enqueue_all_status_notifications().unwrap();
+    let mut next_work = || {
+      loop {
+        if let Diagnostic::RuntimeState(work) = diagnostics.try_recv().unwrap()
+        {
+          break work;
+        }
+      }
+    };
+    let initial = next_work();
+    // Connector 2 is waiting for the only slot in every protocol.
+    station.set_connector_status(2, "Faulted", true).unwrap();
+    let replaced = next_work();
+    assert_eq!(initial.queue_depth, 1);
+    assert_eq!(replaced.queue_depth, 1);
+    assert_eq!(initial.deferred_statuses, replaced.deferred_statuses);
+    assert_ne!(initial, replaced);
+    station.emit_diagnostic_work();
+    assert_eq!(next_work(), replaced);
   }
 }
 
@@ -873,7 +1273,7 @@ fn replay_preserves_offline_transitions_across_a_second_disconnect() {
 }
 
 #[test]
-fn deferred_statuses_keep_the_order_of_the_surviving_changes() {
+fn deferred_statuses_keep_every_wire_change_in_order() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     let mut station = simulator_for_tests_with_protocol(protocol);
     station.connected = true;
@@ -889,7 +1289,12 @@ fn deferred_statuses_keep_the_order_of_the_surviving_changes() {
     } else {
       ("evseId", "connectorStatus")
     };
-    for (id, status) in [(2, "Faulted"), (1, "Unavailable")] {
+    let first = if protocol == OcppVersion::V1_6 {
+      "Preparing"
+    } else {
+      "Occupied"
+    };
+    for (id, status) in [(1, first), (2, "Faulted"), (1, "Unavailable")] {
       station.enqueue_deferred_status_notifications();
       let report = station.queue.pop_front().unwrap();
       assert_eq!(report.payload[target], id);
@@ -900,7 +1305,80 @@ fn deferred_statuses_keep_the_order_of_the_surviving_changes() {
 }
 
 #[test]
-fn automatic_status_reports_coalesce_only_while_out_of_space() {
+fn registration_replaces_only_refreshes_and_keeps_wire_changes() {
+  for protocol in v2_x_protocols() {
+    let mut station = registered_station_for(protocol);
+    station.enqueue_all_status_notifications().unwrap();
+    station.set_connector_status(1, "Faulted", true).unwrap();
+    station.boot_registration_status = BootRegistrationStatus::Pending;
+    station.set_connector_status(1, "Available", true).unwrap();
+    for status in ["Preparing", "Charging", "Available"] {
+      station.set_connector_status(2, status, true).unwrap();
+    }
+    station.enqueue_deferred_status_notifications();
+    assert_eq!(station.queue.len(), 3);
+    station
+      .apply_call_result_context(
+        &PendingContext::Boot,
+        &json!({"status":"Accepted"}),
+      )
+      .unwrap();
+
+    // The two old boot reports expire. Preparing and Charging describe
+    // the same occupancy. The final transitions also cover the new boot.
+    for (id, status) in [
+      (1, "Faulted"),
+      (1, "Available"),
+      (2, "Occupied"),
+      (2, "Available"),
+    ] {
+      let report = station.queue.pop_front().unwrap();
+      assert_eq!(report.payload["evseId"], id);
+      assert_eq!(report.payload["connectorStatus"], status);
+    }
+    assert!(station.queue.is_empty());
+    assert!(station.deferred_statuses.is_empty());
+  }
+}
+
+#[test]
+fn controller_outages_keep_reservation_changes_during_registration() {
+  let mut station = registered_station();
+  station.boot_registration_status = BootRegistrationStatus::Pending;
+  assert_eq!(
+    station.reserve_connector(1, 42).unwrap(),
+    ResponseStatus::Accepted
+  );
+  station.set_connector_status(0, "Faulted", true).unwrap();
+  station.set_connector_status(0, "Available", true).unwrap();
+  assert_eq!(
+    station.reserve_connector(1, 43).unwrap(),
+    ResponseStatus::Accepted
+  );
+  assert!(station.queue.is_empty());
+  station
+    .apply_call_result_context(
+      &PendingContext::Boot,
+      &json!({"status":"Accepted"}),
+    )
+    .unwrap();
+  for (id, status) in [
+    (1, "Reserved"),
+    (0, "Faulted"),
+    (1, "Available"),
+    (0, "Available"),
+    (1, "Reserved"),
+    (2, "Available"),
+  ] {
+    let report = station.queue.pop_front().unwrap();
+    assert_eq!(report.payload["connectorId"], id);
+    assert_eq!(report.payload["status"], status);
+  }
+  assert!(station.queue.is_empty());
+}
+
+#[test]
+fn required_availability_transitions_survive_a_full_queue() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     let mut station = simulator_for_tests_with_protocol(protocol);
     station.config.outbound_queue_limit = 1;
@@ -920,9 +1398,9 @@ fn automatic_status_reports_coalesce_only_while_out_of_space() {
       assert_eq!(station.queue.len(), 1);
     }
     let first = u16::from(protocol != OcppVersion::V1_6);
-    let deferred = (first..=2).map(|id| (id, "Available"));
-    for (connector, expected) in
-      std::iter::once((first, "Unavailable")).chain(deferred)
+    for (connector, expected) in ["Unavailable", "Available"]
+      .into_iter()
+      .flat_map(|value| (first..=2).map(move |id| (id, value)))
     {
       station.enqueue_deferred_status_notifications();
       assert_eq!(station.queue.len(), 1);
@@ -994,10 +1472,9 @@ pub(super) fn registered_station_for(protocol: OcppVersion) -> Engine {
   let mut station = simulator_for_tests_with_protocol(protocol);
   station.connected = true;
   station.enqueue_all_status_notifications().unwrap();
-  while let Some(call) = station.queue.pop_front() {
-    station
-      .apply_call_result_context(&call.context, &json!({}))
-      .unwrap();
+  while !station.queue.is_empty() {
+    station.begin_call_write("initial".into());
+    station.handle_call_result("initial", &json!({})).unwrap();
   }
   station
 }
@@ -1023,15 +1500,30 @@ async fn stop_confirmation_cannot_reorder_unacknowledged_changes() {
       station.enqueue_heartbeat();
     }
     station.set_connector_status(1, "Faulted", true).unwrap();
-    let then = "2024-01-01T00:00:00Z";
-    station.latest_statuses.get_mut(&1).unwrap().timestamp = then.into();
+    // Make a replay from current state distinguishable from the report
+    // already captured while the queue was full.
+    let original = station.latest_statuses[&1].timestamp.clone();
+    let replay = "2024-01-01T00:00:00Z";
+    station.latest_statuses.get_mut(&1).unwrap().timestamp = replay.into();
     station
       .set_connector_status(2, "Unavailable", true)
       .unwrap();
     station.handle_call_result(&message_id, &json!({})).unwrap();
     if full {
       assert_eq!(station.queue.pop_front().unwrap().action, "Heartbeat");
-    } else {
+    }
+    station.try_send_next(&mut write).await.unwrap();
+    let OcppFrame::Call {
+      message_id,
+      payload,
+      ..
+    } = read_ocpp_frame(&mut peer).await
+    else {
+      panic!("expected the confirmed stop")
+    };
+    assert_eq!(payload["status"], "Finishing");
+    station.handle_call_result(&message_id, &json!({})).unwrap();
+    if !full {
       station.try_send_next(&mut write).await.unwrap();
       let OcppFrame::Call { payload, .. } = read_ocpp_frame(&mut peer).await
       else {
@@ -1055,12 +1547,82 @@ async fn stop_confirmation_cannot_reorder_unacknowledged_changes() {
       assert_eq!(payload["connectorId"], id, "full={full}");
       assert_eq!(payload["status"], status);
       if id == 1 {
-        assert_eq!(payload["timestamp"], then);
+        assert_eq!(payload["timestamp"], if full { &original } else { replay });
       }
       station.handle_call_result(&message_id, &json!({})).unwrap();
     }
     assert!(station.queue.is_empty());
     assert!(station.deferred_statuses.is_empty());
+  }
+}
+
+#[test]
+fn automatic_reports_distinguish_an_unreported_change_from_a_repeat() {
+  for protocol in v2_x_protocols() {
+    for (full, reconnect) in [(false, false), (true, false), (true, true)] {
+      let mut station = registered_station_for(protocol);
+      station
+        .start_transaction(1, "driver".into(), false, None, true)
+        .unwrap();
+      let start = station.queue.pop_front().unwrap();
+      // The local change precedes its first report. A boot queued before
+      // the reply must preserve that change, including its original time.
+      let then = "2024-01-01T00:00:00Z";
+      let replay = "2025-01-01T00:00:00Z";
+      station.latest_statuses.get_mut(&1).unwrap().timestamp = replay.into();
+      let tx = station.transaction_mut(1, 1).unwrap();
+      tx.start_status.as_mut().unwrap().change.report.timestamp = then.into();
+      station.boot_registration_status =
+        BootRegistrationStatus::AwaitingResponse;
+      station
+        .apply_call_result_context(
+          &start.context,
+          &json!({"idTokenInfo":{"status":"Accepted"}}),
+        )
+        .unwrap();
+      station
+        .apply_call_result_context(
+          &PendingContext::Boot,
+          &json!({"status":"Accepted"}),
+        )
+        .unwrap();
+      let occupied = station.queue.pop_front().unwrap();
+      assert_eq!(occupied.payload["timestamp"], then);
+      assert_eq!(occupied.payload["connectorStatus"], "Occupied");
+      station
+        .apply_call_result_context(&occupied.context, &json!({}))
+        .unwrap();
+      let other = station.queue.pop_front().unwrap();
+      assert_eq!(other.payload["evseId"], 2);
+      station
+        .apply_call_result_context(&other.context, &json!({}))
+        .unwrap();
+      assert!(station.queue.is_empty());
+      if reconnect {
+        station.handle_disconnect("resume registration");
+        station.connected = true;
+        station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
+        assert!(station.queue.is_empty());
+      }
+      station.stop_transaction(1, None, false, true).unwrap();
+      let stop = station.queue.pop_front().unwrap();
+      if full {
+        station.config.outbound_queue_limit = 1;
+        station.enqueue_heartbeat();
+      }
+      station
+        .apply_call_result_context(&stop.context, &json!({}))
+        .unwrap();
+      if full {
+        assert_eq!(station.queue.pop_front().unwrap().action, "Heartbeat");
+        station.enqueue_deferred_status_notifications();
+      }
+      let report = station.queue.pop_front().unwrap();
+      assert_eq!(report.payload["connectorStatus"], "Occupied");
+      assert_ne!(report.payload["timestamp"], then);
+      assert_ne!(report.payload["timestamp"], replay);
+      assert_eq!(station.latest_statuses[&1].timestamp, replay);
+    }
   }
 }
 
@@ -1084,7 +1646,7 @@ fn fresh_reports_do_not_move_a_transition_or_survive_a_fresh_boot() {
     .unwrap();
   let triggered = station.queue.back().unwrap();
   assert!(triggered.triggered_by_csms);
-  assert_ne!(triggered.payload["timestamp"], then);
+  assert_ne!(sampled_payload(&station, triggered)["timestamp"], then);
   station.handle_disconnect("replay");
   station.connected = true;
   station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
@@ -1096,6 +1658,18 @@ fn fresh_reports_do_not_move_a_transition_or_survive_a_fresh_boot() {
   station.enqueue_all_status_notifications().unwrap();
   assert_ne!(station.queue[0].payload["timestamp"], then);
   assert_eq!(station.queue[1].payload["connectorId"], 1);
+  assert_eq!(station.queue.len(), 3);
+
+  // A short reconnect must replay the interrupted baseline without
+  // resurrecting timestamps or ordering from the previous registration.
+  let baseline = station.queue[0].payload["timestamp"].clone();
+  station.handle_disconnect("interrupted fresh boot");
+  station.connected = true;
+  station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
+  assert_eq!(station.queue[0].payload["timestamp"], baseline);
+  for (id, call) in station.queue.iter().enumerate() {
+    assert_eq!(call.payload["connectorId"], id);
+  }
   assert_eq!(station.queue.len(), 3);
 }
 

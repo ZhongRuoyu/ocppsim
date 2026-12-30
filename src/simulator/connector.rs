@@ -288,7 +288,7 @@ impl ConnectorState {
   }
 
   /// Applies transaction progress to the underlying physical phase.
-  fn transaction_phase(&self) -> ConnectorPhase {
+  pub(super) fn transaction_phase(&self) -> ConnectorPhase {
     // Authorization and stop delivery only affect a vehicle still in use.
     // A release does not settle the transaction, but it does end occupancy.
     if self.phase.in_use()
@@ -407,6 +407,23 @@ impl ConnectorState {
         }
       }
     }
+    // Only a genuine physical input replaces the start's rollback point.
+    // A stop still overlays an in-use phase until a physical release or
+    // explicit Finishing. Later faults and reversals cannot change which
+    // indication that first independent input established.
+    if previous != self.phase
+      && let Some(tx) = &mut self.transaction
+    {
+      let wire = self.phase.status().wire_status(protocol);
+      if let Some(start) = &mut tx.start_status {
+        start.replaced_by.get_or_insert(wire);
+      }
+      if !self.phase.in_use()
+        && let Some(stop) = &mut tx.stop_status
+      {
+        stop.replaced_by.get_or_insert(wire);
+      }
+    }
     // G01.FR.05 applies at physical disconnection, even if the Ended
     // exchange is still pending. A scheduled recovery must still wait.
     if protocol != OcppVersion::V1_6
@@ -501,7 +518,7 @@ impl ConnectorState {
 
   /// Applies a profile only to transfers controlled by the station.
   pub(super) fn apply_limit(&mut self, phase: ConnectorPhase) -> bool {
-    let Some(tx) = &self.transaction else {
+    let Some(tx) = &mut self.transaction else {
       return false;
     };
     if tx.stop == StopState::Uncertain
@@ -517,6 +534,14 @@ impl ConnectorState {
     }
     if self.phase == phase {
       return false;
+    }
+    // A profile cannot establish the start. A change on the wire does
+    // end that occurrence, unlike a 2.x change within Occupied.
+    if let Some(start) = &mut tx.start_status {
+      let wire = phase.status().wire_status(tx.start_protocol);
+      if self.phase.status().wire_status(tx.start_protocol) != wire {
+        start.replaced_by.get_or_insert(wire);
+      }
     }
     self.set_charging_phase(phase);
     true

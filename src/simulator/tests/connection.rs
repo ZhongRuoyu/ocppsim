@@ -136,7 +136,7 @@ async fn pending_handshake_keeps_commands_and_shutdown_responsive() {
     runtime.wait_for_log("Connection already in progress").await;
     runtime
       .wait_for_event(|event| {
-        matches!(event, Diagnostic::Snapshot(snapshot)
+        matches!(event, Diagnostic::Snapshot(snapshot, _)
         if snapshot.connection != crate::ConnectionState::Connected && snapshot.connectors[&1].readings.iter().any(|reading|
             reading.measurand() == crate::Measurand::EnergyActiveImportRegister
               && reading.value().as_i64() == Some(42)))
@@ -203,7 +203,7 @@ async fn handshake_deadline_is_not_reset_by_incoming_commands() {
     runtime.send(Command::Status);
     runtime
       .wait_for_event(|event| {
-        matches!(event, Diagnostic::Snapshot(snapshot) if snapshot.connection != crate::ConnectionState::Connected)
+        matches!(event, Diagnostic::Snapshot(snapshot, _) if snapshot.connection != crate::ConnectionState::Connected)
       })
       .await;
     runtime.shutdown().await;

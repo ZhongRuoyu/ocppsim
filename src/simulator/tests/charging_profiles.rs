@@ -57,6 +57,41 @@ fn set_charging_profile_v1_6_updates_transaction_status() {
 }
 
 #[test]
+fn a_blocked_writer_preserves_start_and_profile_transitions() {
+  let mut station = simulator_for_tests();
+  station.connected = true;
+  station.config.outbound_queue_limit = 1;
+  station
+    .start_transaction(1, "driver".into(), false, None, true)
+    .unwrap();
+  let start = station.queue.pop_front().unwrap();
+  station.enqueue_heartbeat();
+  station
+    .apply_call_result_context(
+      &start.context,
+      &json!({
+        "transactionId":42, "idTagInfo":{"status":"Accepted"}
+      }),
+    )
+    .unwrap();
+  for limit in [0.0, 16.0] {
+    let profile =
+      profile_with_limit(OcppVersion::V1_6, "TxDefaultProfile", 1, "W", limit);
+    assert_eq!(
+      station.apply_set_charging_profile(1, &profile).unwrap(),
+      ResponseStatus::Accepted
+    );
+  }
+  assert_eq!(station.queue.pop_front().unwrap().action, "Heartbeat");
+  for expected in ["Charging", "SuspendedEVSE", "Charging"] {
+    station.enqueue_deferred_status_notifications();
+    let call = station.queue.pop_front().unwrap();
+    assert_eq!(call.payload["status"], expected);
+  }
+  assert!(station.deferred_statuses.is_empty());
+}
+
+#[test]
 fn set_charging_profile_v2_x_updates_transaction_status() {
   for_each_v2_x_simulator(|_, mut simulator| {
     simulator
@@ -693,11 +728,27 @@ fn invalid_profile_unit_is_rejected_before_mutation() {
   });
 }
 
+/// Checks changes between charging and suspension on connector 1.
+/// Only OCPP 1.6 distinguishes these phases in a status notification.
+fn assert_profile_reports(station: &Engine, status_v1_6: &str) {
+  if station.config.protocol == OcppVersion::V1_6 {
+    assert_eq!(station.queue.len(), 1);
+    let report = &station.queue[0];
+    assert_eq!(report.action, "StatusNotification");
+    assert_eq!(report.payload["connectorId"], 1);
+    assert_eq!(report.payload["status"], status_v1_6);
+  } else {
+    assert!(station.queue.is_empty());
+  }
+  assert!(station.deferred_statuses.is_empty());
+}
+
 #[test]
 fn stored_zero_profile_suspends_subsequent_transaction_start() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     for remote_start in [false, true] {
       let mut simulator = simulator_for_tests_with_protocol(protocol);
+      simulator.connected = true;
       simulator
         .apply_set_charging_profile(1, &zero_limit_profile(protocol))
         .unwrap();
@@ -722,11 +773,12 @@ fn stored_zero_profile_suspends_subsequent_transaction_start() {
       simulator
         .apply_call_result_context(&context, &response)
         .unwrap();
-      let status = queued_payload(&simulator, "StatusNotification");
+      let report = simulator.queue.pop_front().unwrap();
+      assert_eq!(report.action, "StatusNotification");
       if protocol == OcppVersion::V1_6 {
-        assert_eq!(status["status"], "SuspendedEVSE");
+        assert_eq!(report.payload["status"], "SuspendedEVSE");
       } else {
-        assert_eq!(status["connectorStatus"], "Occupied");
+        assert_eq!(report.payload["connectorStatus"], "Occupied");
       }
 
       assert_eq!(
@@ -740,6 +792,7 @@ fn stored_zero_profile_suspends_subsequent_transaction_start() {
       };
       assert_eq!(simulator.connectors[&1].status(), expected);
       assert!(simulator.connectors[&1].transaction.is_some());
+      assert_profile_reports(&simulator, "Charging");
     }
   }
 }
@@ -980,6 +1033,25 @@ async fn remote_start_publishes_only_the_overridden_phase() {
         }
       }
       assert_eq!(phases, [expected]);
+
+      // The default phase is also invisible to the CSMS, even if it
+      // differs on the wire from the override.
+      let start = station.queue.pop_front().unwrap();
+      assert!(station.queue.is_empty());
+      let (response, field, wire) = if protocol == OcppVersion::V1_6 {
+        (
+          json!({"transactionId":42,"idTagInfo":{"status":"Accepted"}}),
+          "status",
+          expected.as_str(),
+        )
+      } else {
+        (json!({}), "connectorStatus", "Occupied")
+      };
+      station
+        .apply_call_result_context(&start.context, &response)
+        .unwrap();
+      assert_eq!(station.queue.len(), 1);
+      assert_eq!(station.queue[0].payload[field], wire);
     }
   }
 }
@@ -1205,9 +1277,9 @@ fn reinstalling_an_effective_zero_limit_reconciles_the_local_phase() {
         station.connectors[&1].status(),
         ConnectorStatus::SuspendedEvse
       );
-      assert_eq!(station.queue.len(), 1);
+      assert_profile_reports(&station, "SuspendedEVSE");
       station.apply_set_charging_profile(target, &zero).unwrap();
-      assert_eq!(station.queue.len(), 1);
+      assert_profile_reports(&station, "SuspendedEVSE");
     }
   }
 }
@@ -1248,7 +1320,7 @@ fn clearing_a_transaction_profile_reapplies_an_equal_default() {
       ConnectorStatus::SuspendedEvse
     );
     assert_eq!(station.connectors[&2].status(), ConnectorStatus::Charging);
-    assert_eq!(station.queue.len(), 1);
+    assert_profile_reports(&station, "SuspendedEVSE");
   }
 }
 
@@ -2463,6 +2535,10 @@ async fn remote_rebinding_can_replace_only_its_own_override() {
     let (mut write, _rx, _tx, _peer) = in_memory_ws_pair().await;
     station.try_send_next(&mut write).await.unwrap();
     let original = station.pending.as_ref().unwrap().call.payload.clone();
+    // The initial occupancy belongs to the unanswered start. Queue an
+    // independent observation to check that rebinding leaves it intact.
+    assert!(station.queue.is_empty());
+    station.enqueue_status_notification(1).unwrap();
     let queued = station.queue[0].payload.clone();
     let rebind = |id| {
       let profile = profile_with_limit(protocol, "TxProfile", id, "W", 6.0);

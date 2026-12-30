@@ -67,7 +67,7 @@ pub use types::{BootRegistrationStatus, ConfigurationOrigin, PasswordPolicy};
 // Commands and diagnostics are the in-process interface to the engine.
 #[cfg(feature = "terminal")]
 pub(crate) use types::ConnectionTarget;
-pub(crate) use types::{Command, Diagnostic, LogLevel, MeterInput};
+pub(crate) use types::{Command, Diagnostic, LogLevel, MeterInput, WorkState};
 
 pub(in crate::simulator) use redaction::{
   sanitized_trace_details, sanitized_trace_frame, sanitized_trace_frame_text,
@@ -86,7 +86,7 @@ pub(in crate::simulator) use types::{
 };
 use types::{
   EngineMessage, SecurityReconnectPlan, SimulatorConfig,
-  SimulatorConnectionConfig, TransactionIdV1_6, WorkState,
+  SimulatorConnectionConfig, TransactionIdV1_6,
 };
 
 /// Negotiated WebSocket over either plain TCP or TLS.
@@ -615,6 +615,8 @@ impl Engine {
       latest_statuses: BTreeMap::new(),
       next_status_sequence: 1,
       deferred_statuses: BTreeMap::new(),
+      unwritten_statuses: BTreeMap::new(),
+      waiting_status_triggers: VecDeque::new(),
       pending: None,
       next_message_id: 1,
       next_tx_id: 1,
@@ -1216,6 +1218,13 @@ impl Engine {
     self.security.security_profile = self.config.security_profile;
     self.security.basic_auth_password = self.config.basic_auth_password.clone();
     self.enforce_security_event_limit();
+    if protocol_changed {
+      // Replay compares wire states. A single 2.x Occupied occurrence
+      // can span several distinct 1.6 phases. Discard the old history
+      // before resizing or applying limits under the new protocol.
+      self.latest_statuses.clear();
+      self.reported_statuses.clear();
+    }
     if protocol_changed || self.config.connectors != config.connectors {
       self.update_charging_limits(
         |_| false,
@@ -1288,7 +1297,11 @@ impl Engine {
     } else if count < current {
       self.connectors.retain(|connector, _| *connector <= count);
       self.latest_statuses.retain(|id, _| *id <= count);
-      self.deferred_statuses.retain(|_, (id, _)| *id <= count);
+      self.unwritten_statuses.retain(|id, _| *id <= count);
+      self.waiting_status_triggers.retain(|(_, id)| *id <= count);
+      self
+        .deferred_statuses
+        .retain(|_, work| work.connector <= count);
       self.reported_statuses.retain(|id, _| *id <= count);
       self.default_profiles.retain(|target, _| *target <= count);
     }
@@ -1551,6 +1564,8 @@ impl Engine {
     self.pending = None;
     self.queue.clear();
     self.deferred_statuses.clear();
+    self.unwritten_statuses.clear();
+    self.waiting_status_triggers.clear();
     self.incoming_message_ids.clear();
     self.log(
       LogLevel::Info,
@@ -1596,12 +1611,14 @@ impl Engine {
   /// Unwinds queued transaction changes before interrupting their receipts.
   fn take_interrupted_calls(&mut self) -> VecDeque<QueuedCall> {
     self.deferred_statuses.clear();
+    self.unwritten_statuses.clear();
+    self.waiting_status_triggers.clear();
     let calls = std::mem::take(&mut self.queue);
     let mut queue = VecDeque::new();
     // Keep the pending call visible during rollback. A queued duplicate
     // cannot undo an earlier stop that may already have reached the CSMS.
     for call in calls.into_iter().rev() {
-      self.roll_back_stop(&call.context);
+      self.fail_stop(&call.context, types::StopState::Idle);
       match call.context {
         PendingContext::StartTxV1_6 {
           connector,
@@ -1705,14 +1722,19 @@ impl Engine {
     None
   }
 
+  /// Gives waiting calls the next slots before new input can overtake them.
+  fn admit_waiting_calls(&mut self) {
+    self.restore_remote_starts();
+    self.enqueue_deferred_status_notifications();
+  }
+
   /// Sends the first eligible CALL frame when no pending request exists.
   async fn try_send_next(
     &mut self,
     write: &mut impl WsMessageSink,
   ) -> Result<NextSend> {
     let previous_depth = self.queue.len();
-    self.restore_remote_starts();
-    self.enqueue_deferred_status_notifications();
+    self.admit_waiting_calls();
     // Authorization failure or cancellation can free space without a
     // write. Only wake capacity waiters here: a failed notification
     // must not immediately retry itself on every idle loop iteration.
@@ -1728,15 +1750,11 @@ impl Engine {
     if self.pending.is_some() {
       return Ok(NextSend::OnEvent);
     }
-    let Some(index) = self
-      .queue
-      .iter()
-      .position(|call| self.queued_call_allowed(call))
-    else {
+    let Some(mut call) = self.take_next_call() else {
       return Ok(NextSend::OnEvent);
     };
-    let mut call = self.queue.remove(index).expect("eligible queued call");
     if let Err(error) = self.prepare_transaction_write(&mut call) {
+      self.admit_waiting_calls();
       self.emit_runtime_state();
       if let Some(operation) = &call.operation {
         operation.fail(ErrorKind::Interrupted, error.to_string());
@@ -1748,8 +1766,7 @@ impl Engine {
       return Ok(NextSend::Immediate);
     }
     self.send_call_frame(write, call).await?;
-    self.restore_remote_starts();
-    self.enqueue_deferred_status_notifications();
+    self.admit_waiting_calls();
     self.enqueue_pending_security_event_notifications();
     self.emit_runtime_state();
     let pending = self.pending.as_ref().expect("recorded the sent call");
@@ -1773,7 +1790,15 @@ impl Engine {
       };
       operation.begin_write(&message_id, transaction_uid);
     }
-    if let PendingContext::StatusNotification { connector, .. } = call.context {
+    if let PendingContext::StatusNotification {
+      connector,
+      sequence,
+      ..
+    } = call.context
+    {
+      if self.unwritten_statuses.get(&connector) == Some(&sequence) {
+        self.unwritten_statuses.remove(&connector);
+      }
       // A partial write can reach the CSMS even if its response is lost.
       self.reported_statuses.remove(&connector);
     }
@@ -1837,7 +1862,6 @@ impl Engine {
       return;
     };
 
-    self.mark_stop_uncertain(&pending.call.context);
     self.observe_timeout(&pending);
     let action = &pending.call.action;
     let message_id = &pending.message_id;
@@ -1849,7 +1873,10 @@ impl Engine {
       ),
     );
     let _ = self.with_response_origin(pending.call.operation_id, |engine| {
-      engine.handle_pending_failure_context(&pending.call.context)
+      engine.handle_pending_failure_context(
+        &pending.call.context,
+        types::StopState::Uncertain,
+      )
     });
     self.emit_runtime_state();
     if let Some(operation) = pending.call.operation {
@@ -1862,6 +1889,7 @@ impl Engine {
   fn handle_pending_failure_context(
     &mut self,
     context: &PendingContext,
+    stop_outcome: types::StopState,
   ) -> Result<()> {
     let result = match context {
       PendingContext::Boot => {
@@ -1877,17 +1905,15 @@ impl Engine {
         local_tx_id,
         event_type: TxEventType::Started,
         ..
-      } => self
-        .cancel_transaction_start(*connector, *local_tx_id)
-        .and_then(|()| self.enqueue_status_notification(*connector)),
+      } => self.cancel_start_and_report(*connector, *local_tx_id),
       PendingContext::StopTxV1_6 { connector, .. }
       | PendingContext::TxEvent {
         connector,
         event_type: TxEventType::Ended,
         ..
       } => {
-        self.roll_back_stop(context);
-        self.enqueue_status_notification(*connector)
+        let changes = self.fail_stop(context, stop_outcome);
+        self.report_transaction_status(*connector, changes)
       }
       PendingContext::TxEvent { .. }
       | PendingContext::Heartbeat
@@ -1900,6 +1926,7 @@ impl Engine {
       | PendingContext::Authorize { .. }
       | PendingContext::RemoteStartAuthorizeV1_6 { .. }
       | PendingContext::StatusNotification { .. }
+      | PendingContext::TriggeredStatus { .. }
       | PendingContext::TriggeredMeterValues { .. }
       | PendingContext::MeterValues { .. } => Ok(()),
       PendingContext::SecurityEventNotification { event_id } => {

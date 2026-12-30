@@ -241,7 +241,7 @@ fn connection_url(ws_url: &str, cp_id: &str, append: bool) -> Result<url::Url> {
 
 /// Ordered diagnostics emitted at the engine's existing reporting milestones.
 // Only the terminal and the engine tests read these diagnostic payloads.
-#[cfg_attr(not(feature = "terminal"), expect(dead_code))]
+#[cfg_attr(not(any(feature = "terminal", test)), expect(dead_code))]
 #[derive(Debug, Clone)]
 pub(crate) enum Diagnostic {
   /// A sanitized diagnostic line.
@@ -254,8 +254,8 @@ pub(crate) enum Diagnostic {
   },
   /// Compact progress update for the terminal status line.
   RuntimeState(WorkState),
-  /// Full state captured for a diagnostic report.
-  Snapshot(std::sync::Arc<super::events::Snapshot>),
+  /// Full state with the same work summary used by compact updates.
+  Snapshot(std::sync::Arc<super::events::Snapshot>, WorkState),
 }
 
 impl Diagnostic {
@@ -284,14 +284,16 @@ pub(crate) enum LogLevel {
 }
 
 /// Work relevant to a status display, without cloning connector readings.
-// Headless instances use the shared engine with a closed diagnostic receiver.
-#[cfg_attr(not(feature = "terminal"), expect(dead_code))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct WorkState {
   /// Whether the WebSocket session is established.
   pub connected: bool,
   /// Number of outbound calls waiting to be sent.
   pub queue_depth: usize,
+  /// Captured reports and live status requests waiting for admission.
+  pub deferred_statuses: usize,
+  /// Distinguishes a replacement from unchanged work at the same depth.
+  pub deferred_revision: u64,
   /// Request currently awaiting a CSMS reply.
   pub pending: Option<super::events::PendingRequest>,
   /// Number of connectors with a transaction.
@@ -629,6 +631,10 @@ pub(in crate::simulator) struct TransactionState {
   pub(in crate::simulator) start_protocol: OcppVersion,
   /// Stop delivery and rollback state, independent of explicit statuses.
   pub(in crate::simulator) stop: StopState,
+  /// Provisional wire change to report when the start is resolved.
+  pub(super) start_status: Option<PendingStatus>,
+  /// Reversible change awaiting confirmation of the stop.
+  pub(super) stop_status: Option<PendingStatus>,
   /// Last in-session sample for triggers waiting behind other calls.
   pub(super) end_sample: Option<TransactionSample>,
   /// Transaction number allocated within this simulator instance.
@@ -753,12 +759,23 @@ pub(in crate::simulator) enum PendingContext {
     /// Optional limits to apply after authorization.
     charging_profile: Option<StoredChargingProfile>,
   },
-  /// Report of a connector state transition.
+  /// A live snapshot whose payload and acknowledgment must use one sample.
+  TriggeredStatus {
+    /// Physical connector or OCPP 1.6 controller to sample.
+    connector: u16,
+    /// Position of this target relative to captured reports.
+    order: u64,
+  },
+  /// Captured connector report, including a sampled trigger.
   StatusNotification {
     /// Connector whose status was reported.
     connector: u16,
-    /// State captured when the report was queued.
+    /// State captured for the wire.
     status: ConnectorStatus,
+    /// Orders independent reports even when their statuses are identical.
+    sequence: u64,
+    /// Distinguishes a replaceable baseline from a change or request.
+    source: StatusSource,
   },
   /// OCPP 1.6 start awaiting a CSMS transaction ID.
   StartTxV1_6 {
@@ -1117,15 +1134,73 @@ pub(in crate::simulator) struct ConfigurationEntry {
   pub(in crate::simulator) origin: ConfigurationOrigin,
 }
 
-/// Captures a transition independently of any reports requested later.
-#[derive(Debug)]
+/// Identifies which reports a fresh registration can replace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::simulator) enum StatusSource {
+  /// A change that must keep its occurrence time and place in history.
+  Transition,
+  /// A boot or reconnect report of the current state.
+  Refresh,
+  /// A separate observation, such as a stop with unchanged occupancy.
+  Snapshot,
+}
+
+/// Captures one status change or independent observation.
+#[derive(Debug, Clone)]
 pub(in crate::simulator) struct StatusReport {
   /// Orders events even when their wall-clock timestamps are identical.
   pub(in crate::simulator) sequence: u64,
-  /// Time of the last wire status change.
+  /// Time for which the status is reported.
   pub(in crate::simulator) timestamp: String,
   /// Local status before conversion to the active wire protocol.
   pub(in crate::simulator) status: ConnectorStatus,
+}
+
+/// Keeps the original report across transaction and admission delays.
+#[derive(Debug, Clone)]
+pub(super) struct DeferredStatus {
+  /// Physical connector or the OCPP 1.6 controller.
+  pub(super) connector: u16,
+  /// State and occurrence time captured before later changes.
+  pub(super) report: StatusReport,
+  /// Reason for sending the report.
+  pub(super) source: StatusSource,
+  /// Causal operation, independent of its receipt.
+  pub(super) origin: Option<OperationId>,
+}
+
+/// A transaction indication and the first phase to replace it. A
+/// matching wire value establishes the original occurrence. A different
+/// value ends that occurrence even if the phase later changes back.
+#[derive(Debug, Clone)]
+pub(super) struct PendingStatus {
+  /// Original report, including the operation that caused it.
+  pub(super) change: DeferredStatus,
+  /// First wire value to replace the transaction-controlled phase.
+  pub(super) replaced_by: Option<ConnectorStatus>,
+}
+
+impl PendingStatus {
+  /// Holds a change until the transaction response settles it.
+  pub(super) fn new(change: DeferredStatus) -> Self {
+    Self {
+      change,
+      replaced_by: None,
+    }
+  }
+
+  /// Keeps an independently established change, or an indication that
+  /// the transaction still imposes without an intervening replacement.
+  pub(super) fn after_failure(
+    self,
+    protocol: OcppVersion,
+    still_effective: bool,
+  ) -> Option<DeferredStatus> {
+    let established = self.replaced_by.map_or(still_effective, |wire| {
+      wire == self.change.report.status.wire_status(protocol)
+    });
+    established.then_some(self.change)
+  }
 }
 
 /// Mutable protocol state confined to one simulator task.
@@ -1179,11 +1254,14 @@ pub(in crate::simulator) struct Engine {
   pub(in crate::simulator) queue: VecDeque<QueuedCall>,
   /// Latest status per target, including offline changes for replay.
   pub(in crate::simulator) latest_statuses: BTreeMap<u16, StatusReport>,
-  /// Next local order number for a status change.
+  /// Next local order number for a status change or independent report.
   pub(in crate::simulator) next_status_sequence: u64,
-  /// Targets waiting for queue space, in order of their latest changes.
-  pub(in crate::simulator) deferred_statuses:
-    BTreeMap<u64, (u16, Option<OperationId>)>,
+  /// Reports waiting for admission, in delivery order.
+  pub(in crate::simulator) deferred_statuses: BTreeMap<u64, DeferredStatus>,
+  /// Last unwritten report per target across admission, in delivery order.
+  pub(super) unwritten_statuses: BTreeMap<u16, u64>,
+  /// Accepted live requests yielding their slots to earlier work.
+  pub(super) waiting_status_triggers: VecDeque<(u64, u16)>,
   /// Single outstanding call awaiting a response or timeout.
   pub(in crate::simulator) pending: Option<PendingCall>,
   /// Counter used to assign outgoing CALL identifiers.

@@ -507,11 +507,20 @@ An OCPP 1.6 remote start retains its queue slot while waiting for
 `Authorize` so an accepted response can queue `StartTransaction`.
 Automatic status reports and terminal `connector-status` changes use the
 next available slots.
-The Rust API rejects a submitted status change before updating local state
-if its report cannot be queued.
-While the queue is full, the simulator retains the latest unsent status per
-connector, including the OCPP 1.6 charge point.
-It sends these reports in the order of the surviving changes.
+When registered, the Rust API rejects a submitted status change before
+updating local state if its report cannot be queued.
+During registration, the operation completes locally.
+On the same connection, the simulator retains reportable changes in
+occurrence order while registration or queue capacity blocks them.
+A later change can supersede a deferred boot or reconnect refresh.
+The simulator samples triggered `StatusNotification` reports just before
+transmission, after earlier changes for the same target.
+If one request covers multiple targets, each ready target can report
+while the others wait.
+During `Pending` registration, explicit triggers can still pass while
+ordinary reports wait for acceptance.
+Deferred reports do not count toward the queue limit and can grow in
+memory while delivery is blocked.
 One extra slot allows a boot retry to unblock calls waiting for registration.
 Set the value to `0` to disable this cap for deliberate stress tests.
 

@@ -61,7 +61,7 @@ async fn local_controls_remain_usable_at_tracked_submission_capacity() {
     let mut reported_status = false;
     while let Some(event) = diagnostics.recv().await {
       match event {
-        Diagnostic::Snapshot(snapshot) => {
+        Diagnostic::Snapshot(snapshot, _) => {
           reported_status |= snapshot.connectors[&1].status
             == ConnectorStatus::Available
             && snapshot.heartbeat_interval == Some(Duration::from_secs(12));

@@ -290,8 +290,9 @@ impl Engine {
       return;
     }
     let snapshot = self.diagnostic_snapshot();
-    let _ = self.diagnostics.send(Diagnostic::Snapshot(snapshot));
-    self.emit_diagnostic_work();
+    let _ = self
+      .diagnostics
+      .send(Diagnostic::Snapshot(snapshot, self.diagnostic_work()));
   }
 
   /// Reports state changes without a full diagnostic snapshot.
@@ -302,12 +303,28 @@ impl Engine {
 
   /// Reports intermediate work counts without copying the full state.
   pub(in crate::simulator) fn emit_diagnostic_work(&self) {
-    if self.diagnostics.is_closed() {
-      return;
+    if !self.diagnostics.is_closed() {
+      let _ = self
+        .diagnostics
+        .send(Diagnostic::RuntimeState(self.diagnostic_work()));
     }
-    let state = WorkState {
+  }
+
+  /// Describes unfinished work without counting deferred reports as
+  /// occupied queue slots or scanning the backlog.
+  fn diagnostic_work(&self) -> WorkState {
+    let deferred_statuses =
+      self.deferred_statuses.len() + self.waiting_status_triggers.len();
+    WorkState {
       connected: self.connected,
       queue_depth: self.queue.len(),
+      deferred_statuses,
+      // A new transition can replace a deferred refresh in place.
+      deferred_revision: if deferred_statuses == 0 {
+        0
+      } else {
+        self.next_status_sequence
+      },
       pending: self
         .pending
         .as_ref()
@@ -318,8 +335,7 @@ impl Engine {
         .filter(|connector| connector.transaction.is_some())
         .count(),
       pending_reconnect: self.security.pending_reconnect.is_some(),
-    };
-    let _ = self.diagnostics.send(Diagnostic::RuntimeState(state));
+    }
   }
 
   /// Emits a trace whose fields were redacted before JSON serialization.

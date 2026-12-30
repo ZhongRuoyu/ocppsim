@@ -116,23 +116,85 @@ fn start_rollback_preserves_explicit_connector_status() {
     station.stop_transaction(1, None, false, true).unwrap();
     station.reject_response("start");
     assert!(station.connectors[&1].transaction.is_none());
-    assert_status_preserved(&station, ConnectorStatus::Faulted);
+    assert_status_history(&station, &[ConnectorStatus::Faulted; 2]);
     assert!(station.validate_start_connector(1).is_err());
   }
 }
 
 #[test]
-fn stop_rollback_preserves_explicit_connector_status() {
+fn canceling_a_start_preserves_both_established_indications() {
+  use ConnectorStatus::{Charging, Faulted, Finishing};
+
+  let mut station = super::boot::registered_station();
+  station
+    .start_transaction(1, "driver".into(), false, None, true)
+    .unwrap();
+  station.begin_call_write("start".into());
+  // The independent phases preserve Charging and Finishing on the wire
+  // even though cancellation withdraws both transaction calls.
+  station.set_connector_status(1, "Occupied", true).unwrap();
+  station.stop_transaction(1, None, false, true).unwrap();
+  station.set_connector_status(1, "Finishing", true).unwrap();
+  let tx = station.transaction_mut(1, 1).unwrap();
+  let start = "2024-01-01T00:00:00Z";
+  let stop = "2024-01-01T00:00:01Z";
+  tx.start_status.as_mut().unwrap().change.report.timestamp = start.into();
+  tx.stop_status.as_mut().unwrap().change.report.timestamp = stop.into();
+  station.set_connector_status(1, "Faulted", true).unwrap();
+  station.reject_response("start");
+  assert!(station.connectors[&1].transaction.is_none());
+  assert_status_history(
+    &station,
+    &[Charging, Charging, Finishing, Finishing, Faulted],
+  );
+  assert_eq!(station.queue[0].payload["timestamp"], start);
+  assert_eq!(station.queue[2].payload["timestamp"], stop);
+}
+
+#[test]
+fn a_later_return_to_the_same_phase_cannot_validate_a_failed_call() {
+  use ConnectorStatus::{Available, Charging, Finishing, SuspendedEvse};
+
+  let mut station = super::boot::registered_station();
+  station
+    .start_transaction(1, "driver".into(), false, None, true)
+    .unwrap();
+  station.begin_call_write("start".into());
+  apply_test_limit(&mut station, Some(0.0));
+  station.set_connector_status(1, "Charging", true).unwrap();
+  station.reject_response("start");
+  assert_status_history(&station, &[SuspendedEvse, Charging, Charging]);
+
+  let mut station = pending_stop(OcppVersion::V1_6, None);
+  station.set_connector_status(1, "Available", true).unwrap();
+  station.set_connector_status(1, "Finishing", true).unwrap();
+  station
+    .handle_call_error("stop", "GenericError", "")
+    .unwrap();
+  assert_status_history(&station, &[Available, Finishing, Finishing]);
+}
+
+#[test]
+fn an_uncertain_stop_preserves_history_under_a_fault() {
+  use ConnectorStatus::{Faulted, Finishing};
+
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
-    for prior_status in [Some(ConnectorStatus::Faulted), None] {
+    for prior_status in
+      [Some(Faulted), Some(ConnectorStatus::SuspendedEvse), None]
+    {
       let mut station = pending_stop(protocol, prior_status);
-      if prior_status.is_none() {
+      if prior_status != Some(Faulted) {
         station.set_connector_status(1, "Faulted", true).unwrap();
       }
       station.reject_response("stop");
 
       assert!(station.connectors[&1].transaction.is_some());
-      assert_status_preserved(&station, ConnectorStatus::Faulted);
+      let expected: &[_] = match prior_status {
+        Some(Faulted) => &[Faulted],
+        None if protocol == OcppVersion::V1_6 => &[Finishing, Faulted],
+        _ => &[Faulted, Faulted],
+      };
+      assert_status_history(&station, expected);
     }
   }
 }
@@ -143,7 +205,7 @@ fn out_of_service_status_survives_stops_and_denied_starts() {
     for status in [ConnectorStatus::Faulted, ConnectorStatus::Unavailable] {
       let mut station = pending_stop(protocol, Some(status));
       station.handle_call_result("stop", &json!({})).unwrap();
-      assert_status_preserved(&station, status);
+      assert_status_history(&station, &[status]);
       assert!(station.connectors[&1].transaction.is_none());
 
       for queued in [false, true] {
@@ -156,6 +218,9 @@ fn out_of_service_status_survives_stops_and_denied_starts() {
           sent_at: Instant::now(),
           call: station.queue.pop_front().unwrap(),
         });
+        let then = "2024-01-01T00:00:00Z";
+        let tx = station.transaction_mut(1, 1).unwrap();
+        tx.start_status.as_mut().unwrap().change.report.timestamp = then.into();
         if queued {
           station.stop_transaction(1, None, false, true).unwrap();
         }
@@ -169,19 +234,27 @@ fn out_of_service_status_survives_stops_and_denied_starts() {
         };
         station.handle_call_result("start", &denied).unwrap();
         assert_eq!(station.connectors[&1].status(), status);
+        let legacy = protocol == OcppVersion::V1_6;
+        let field = if legacy { "status" } else { "connectorStatus" };
+        let mut reports = Vec::new();
         while let Some(call) = station.queue.pop_front() {
           if call.action == "StatusNotification" {
-            let field = if protocol == OcppVersion::V1_6 {
-              "status"
-            } else {
-              "connectorStatus"
-            };
-            assert_eq!(call.payload[field], status.as_str());
+            if reports.is_empty() && !legacy {
+              assert_eq!(call.payload["timestamp"], then);
+            }
+            reports.push(call.payload[field].clone());
           }
           station
             .apply_call_result_context(&call.context, &json!({}))
             .unwrap();
         }
+        let current = status.as_str();
+        let first = match (legacy, queued) {
+          (true, true) => "Finishing",
+          (true, false) => current,
+          (false, _) => "Occupied",
+        };
+        assert_eq!(reports, [first, current, current]);
         assert_eq!(station.connectors[&1].status(), status);
         assert!(station.connectors[&1].transaction.is_none());
       }
@@ -203,7 +276,16 @@ fn denial_supersedes_charging_overrides_even_with_a_queued_stop() {
         call: station.queue.pop_front().unwrap(),
       });
       station.stop_transaction(1, None, false, true).unwrap();
-      let (status, denied) = if protocol == OcppVersion::V1_6 {
+      let legacy = protocol == OcppVersion::V1_6;
+      let tx = station.transaction_mut(1, 1).unwrap();
+      let change = if legacy {
+        tx.stop_status.as_mut()
+      } else {
+        tx.start_status.as_mut()
+      };
+      let then = "2025-12-31T23:59:59Z";
+      change.unwrap().change.report.timestamp = then.into();
+      let (status, denied) = if legacy {
         (
           "Charging",
           json!({"transactionId":42,"idTagInfo":{"status":"Invalid"}}),
@@ -250,6 +332,14 @@ fn denial_supersedes_charging_overrides_even_with_a_queued_stop() {
         assert_deauthorized_transaction(&station);
       }
       if failure == "error" {
+        // The change observed at denial preceded the assignment.
+        let first = station.queue.pop_front().unwrap();
+        assert_eq!(first.payload["timestamp"], then);
+        if legacy {
+          assert_eq!(first.payload["status"], "Finishing");
+        } else {
+          assert_eq!(first.payload["connectorStatus"], "Occupied");
+        }
         assert_eq!(station.queue.front().unwrap().payload, original);
         assert_triggered_state(&mut station, "SuspendedEVSE");
       }
@@ -470,7 +560,9 @@ fn a_duplicate_stop_preserves_an_explicit_release() {
 
 #[tokio::test(start_paused = true)]
 async fn obsolete_stops_allow_input_and_resume_without_a_tick() {
+  use crate::simulator::events::Publisher;
   use crate::simulator::handle_connected_loop_step as step;
+  use crate::{ErrorKind, SimulatorHandle};
   use tokio::net::TcpListener;
   use tokio::time::interval_at;
 
@@ -493,11 +585,20 @@ async fn obsolete_stops_allow_input_and_resume_without_a_tick() {
   let period = Duration::from_secs(1);
   let mut tick = interval_at(now + period, period);
 
-  // Service a ready command before draining the retries.
-  commands.send(Command::Status.into()).unwrap();
+  // Service a ready command between discards. A new operation must not
+  // use the first freed slot to overtake the stop's waiting status.
+  let (publisher, observations, _) = Publisher::new(OcppVersion::V1_6);
+  station.initialize_observations(publisher);
+  let (interrupt, _) = tokio::sync::watch::channel(None);
+  let handle = SimulatorHandle::new(commands, interrupt, observations);
+  let mut fault = handle
+    .set_connector_status(1, ConnectorStatus::Faulted)
+    .unwrap();
   assert!(step(&mut station, &mut rx, &mut tick, &mut io).await);
   assert!(rx.is_empty());
   assert_eq!(station.queue.front().unwrap().action, "StopTransaction");
+  assert_eq!(station.queue.back().unwrap().payload["status"], "Finishing");
+  assert_eq!(fault.wait().await.unwrap_err().kind(), ErrorKind::QueueFull);
   assert!(station.pending.is_none());
 
   // With no more input, the last discard must wake the writer itself.
@@ -537,7 +638,12 @@ fn stop_acknowledgment_preserves_newer_connector_status() {
       station.handle_call_result("stop", &json!({})).unwrap();
 
       assert!(station.connectors[&1].transaction.is_none());
-      assert_status_preserved(&station, status);
+      let first = if protocol == OcppVersion::V1_6 {
+        ConnectorStatus::Finishing
+      } else {
+        status
+      };
+      assert_status_history(&station, &[first, status]);
     }
   }
 }
@@ -551,34 +657,35 @@ fn pending_stop(
   station
     .start_transaction(1, "driver".into(), false, None, true)
     .unwrap();
-  station.queue.clear();
-  if protocol == OcppVersion::V1_6 {
-    station.set_v1_6_transaction_id(1, 1, 42).unwrap();
-  }
+  station.begin_call_write("start".into());
+  let accepted = if protocol == OcppVersion::V1_6 {
+    json!({"transactionId":42, "idTagInfo":{"status":"Accepted"}})
+  } else {
+    json!({"idTokenInfo":{"status":"Accepted"}})
+  };
+  station.handle_call_result("start", &accepted).unwrap();
+  station.begin_call_write("initial".into());
+  station.handle_call_result("initial", &json!({})).unwrap();
   if let Some(status) = prior_status {
     station
       .set_connector_status(1, status.as_str(), false)
       .unwrap();
   }
   station.stop_transaction(1, None, false, true).unwrap();
-  station.pending = Some(PendingCall {
-    message_id: "stop".into(),
-    sent_at: Instant::now(),
-    call: station.queue.pop_front().unwrap(),
-  });
+  station.begin_call_write("stop".into());
   station
 }
 
-/// Checks the local status and every queued status report.
-fn assert_status_preserved(station: &Engine, status: ConnectorStatus) {
-  assert_eq!(station.connectors[&1].status(), status);
+/// Checks local state separately from the history leading up to it.
+fn assert_status_history(station: &Engine, expected: &[ConnectorStatus]) {
+  assert_eq!(station.connectors[&1].status(), *expected.last().unwrap());
   let field = if station.config.protocol == OcppVersion::V1_6 {
     "status"
   } else {
     "connectorStatus"
   };
-  assert!(!station.queue.is_empty());
-  for call in &station.queue {
+  assert_eq!(station.queue.len(), expected.len());
+  for (call, status) in station.queue.iter().zip(expected) {
     assert_eq!(call.payload[field], status.as_str());
   }
 }
@@ -645,6 +752,52 @@ fn disconnect_restores_only_unsent_stops() {
     simulator.set_connector_status(2, "Faulted", false).unwrap();
     simulator.handle_disconnect("connection lost");
     assert_eq!(simulator.connectors[&2].status(), ConnectorStatus::Faulted);
+  }
+}
+
+#[test]
+fn an_uncertain_stop_keeps_only_a_still_effective_occurrence() {
+  for invalid in [false, true] {
+    for suspended in [false, true] {
+      let prior = suspended.then_some(ConnectorStatus::SuspendedEvse);
+      let mut station = pending_stop(OcppVersion::V1_6, prior);
+      let then = "2024-01-01T00:00:00Z";
+      let tx = station.transaction_mut(1, 1).unwrap();
+      tx.stop_status.as_mut().unwrap().change.report.timestamp = then.into();
+      if invalid {
+        station.reject_response("stop");
+      } else {
+        station.config.request_timeout = Duration::ZERO;
+        station.check_pending_timeout();
+      }
+      let report = station.queue.pop_front().unwrap();
+      if suspended {
+        // Uncertainty reveals the underlying charging restriction.
+        assert_eq!(report.payload["status"], "SuspendedEVSE");
+        assert_ne!(report.payload["timestamp"], then);
+      } else {
+        assert_eq!(report.payload["status"], "Finishing");
+        assert_eq!(report.payload["timestamp"], then);
+      }
+      assert!(station.queue.is_empty());
+      station.stop_transaction(1, None, false, true).unwrap();
+      let retry = station.queue.pop_front().unwrap();
+      station
+        .apply_call_result_context(&retry.context, &json!({}))
+        .unwrap();
+      assert_eq!(station.queue.len(), 1);
+      // A successful retry changes SuspendedEVSE to Finishing. If the
+      // connector was already Finishing, boot still owes a fresh report.
+      station.enqueue_all_status_notifications().unwrap();
+      let fresh = station.queue.pop_front().unwrap();
+      assert_eq!(fresh.payload["status"], "Finishing");
+      assert_ne!(fresh.payload["timestamp"], then);
+      let refresh = station
+        .queue
+        .iter()
+        .any(|call| call.payload["connectorId"] == 1);
+      assert_eq!(refresh, !suspended);
+    }
   }
 }
 
@@ -885,18 +1038,16 @@ fn stop_ack_enqueues_scheduled_v1_6_status() {
       .any(|call| { call.action == "StatusNotification" })
   );
 
-  let context = simulator
-    .queue
-    .iter()
-    .find(|call| call.action == "StopTransaction")
-    .map(|call| call.context.clone())
-    .expect("queued stop");
+  let stop = simulator.queue.pop_front().unwrap();
+  assert_eq!(stop.action, "StopTransaction");
   simulator
-    .apply_call_result_context(&context, &json!({}))
+    .apply_call_result_context(&stop.context, &json!({}))
     .expect("stop acknowledgement should apply");
 
-  let status_payload = queued_payload(&simulator, "StatusNotification");
-  assert_eq!(status_payload["status"], json!("Unavailable"));
+  assert_status_history(
+    &simulator,
+    &[ConnectorStatus::Finishing, ConnectorStatus::Unavailable],
+  );
 }
 
 #[test]
@@ -1576,6 +1727,52 @@ fn v1_6_denied_start_updates_every_queued_stop() {
 }
 
 #[test]
+fn v1_6_denial_distinguishes_initial_and_new_suspensions() {
+  for suspended_at_start in [true, false] {
+    let mut station = super::boot::registered_station();
+    station.config.outbound_queue_limit = 1;
+    if suspended_at_start {
+      apply_test_limit(&mut station, Some(0.0));
+    }
+    station
+      .start_transaction(1, "driver".into(), false, None, true)
+      .unwrap();
+    let then = "2024-01-01T00:00:00Z";
+    let tx = station.transaction_mut(1, 1).unwrap();
+    tx.start_status.as_mut().unwrap().change.report.timestamp = then.into();
+    station.begin_call_write("start".into());
+
+    // Block the automatic stop and change another connector before denial.
+    station.enqueue_heartbeat();
+    station
+      .set_connector_status(2, "Unavailable", true)
+      .unwrap();
+    station
+      .handle_call_result(
+        "start",
+        &json!({"transactionId":42, "idTagInfo":{"status":"Blocked"}}),
+      )
+      .unwrap();
+    assert_eq!(station.queue.pop_front().unwrap().action, "Heartbeat");
+
+    let mut expected = [(1, "SuspendedEVSE"), (2, "Unavailable")];
+    if !suspended_at_start {
+      expected.reverse();
+    }
+    for (id, status) in expected {
+      station.admit_waiting_calls();
+      let call = station.take_next_call().unwrap();
+      assert_eq!(call.payload["connectorId"], id);
+      assert_eq!(call.payload["status"], status);
+      if id == 1 {
+        assert_eq!(call.payload["timestamp"] == then, suspended_at_start);
+      }
+    }
+    assert!(station.deferred_statuses.is_empty());
+  }
+}
+
+#[test]
 fn v1_6_denied_start_stays_suspended_after_stop_failure() {
   for full_queue in [false, true] {
     for failure in ["timeout", "error"] {
@@ -1761,11 +1958,16 @@ async fn v2_x_deauthorization_keeps_connection_when_queue_full() {
     simulator.config.strict = true;
     simulator.config.outbound_queue_limit = 1;
     simulator.enqueue_heartbeat();
-    let seq_no = simulator.connectors[&1]
-      .transaction
-      .as_ref()
+    let transaction = simulator.transaction_mut(1, 1).unwrap();
+    let seq_no = transaction.seq_no;
+    let then = "2024-01-01T00:00:00Z";
+    transaction
+      .start_status
+      .as_mut()
       .unwrap()
-      .seq_no;
+      .change
+      .report
+      .timestamp = then.into();
     let (mut write, _read, _server_write, mut server_read) =
       in_memory_ws_pair().await;
     let response = crate::ocpp::build_call_result(
@@ -1806,6 +2008,22 @@ async fn v2_x_deauthorization_keeps_connection_when_queue_full() {
       )
       .await
       .expect("connection still handles responses");
+    simulator.try_send_next(&mut write).await.unwrap();
+    let crate::ocpp::OcppFrame::Call {
+      message_id,
+      action,
+      payload,
+      ..
+    } = read_ocpp_frame(&mut server_read).await
+    else {
+      panic!("expected retained occupancy");
+    };
+    assert_eq!(action, "StatusNotification");
+    assert_eq!(payload["connectorStatus"], "Occupied");
+    assert_eq!(payload["timestamp"], then);
+    simulator
+      .handle_call_result(&message_id, &json!({}))
+      .unwrap();
     simulator
       .stop_transaction(1, None, false, true)
       .expect("retry after queue drains");

@@ -4,7 +4,10 @@ use super::super::connector::ConnectorChange;
 use super::super::payloads::{
   StartTransactionV1_6Request, StopTransactionV1_6Request, to_value,
 };
-use super::super::types::{Authorization, StopState, TransactionIdV1_6};
+use super::super::types::{
+  Authorization, PendingStatus, StopState, StoredChargingProfile,
+  TransactionIdV1_6,
+};
 use super::super::{
   ConnectorStatus, Engine, IdTokenType, LogLevel, OcppVersion, OutgoingAction,
   PendingContext, QueuedCall, REDACTED_SENSITIVE_VALUE, Result, StopReason,
@@ -23,25 +26,46 @@ impl Engine {
     remote_start_id: Option<i64>,
     is_connected: bool,
   ) -> Result<()> {
-    self.start_transaction_with_token_type(
+    self.begin_transaction(
       connector,
-      id_token,
-      IdTokenType::Central.as_str().to_string(),
+      (id_token, IdTokenType::Central.as_str().to_string()),
       remote_start,
       remote_start_id,
       is_connected,
+      None,
     )
   }
 
-  /// Starts a transaction while preserving the supplied token namespace.
-  pub(in crate::simulator) fn start_transaction_with_token_type(
+  /// Starts a remote session with its validated profile already in effect.
+  pub(in crate::simulator) fn start_remote_transaction(
     &mut self,
     connector: u16,
     id_token: String,
-    id_token_type: String,
+    id_token_type: Option<String>,
+    remote_start_id: Option<i64>,
+    profile: Option<StoredChargingProfile>,
+  ) -> Result<()> {
+    let kind =
+      id_token_type.unwrap_or_else(|| IdTokenType::Central.as_str().into());
+    self.begin_transaction(
+      connector,
+      (id_token, kind),
+      true,
+      remote_start_id,
+      true,
+      profile,
+    )
+  }
+
+  /// Creates the local session before publishing or reporting its status.
+  fn begin_transaction(
+    &mut self,
+    connector: u16,
+    (id_token, id_token_type): (String, String),
     remote_start: bool,
     remote_start_id: Option<i64>,
     is_connected: bool,
+    profile: Option<StoredChargingProfile>,
   ) -> Result<()> {
     self.validate_start_connector(connector)?;
     self.validate_transaction_id_token(&id_token)?;
@@ -58,17 +82,21 @@ impl Engine {
     }
 
     let phase = self.charging_phase(connector);
+    let has_override = profile.is_some();
 
     let local_tx_id = self.next_tx_id;
     self.next_tx_id = self.next_tx_id.saturating_add(1);
 
     let connector_state = self.connector_mut(connector)?;
+    let previous = connector_state.status();
     connector_state.start(
       TransactionState {
-        charging_profile: None,
+        charging_profile: profile,
         started_online: is_connected,
         start_protocol,
         stop: StopState::Idle,
+        start_status: None,
+        stop_status: None,
         end_sample: None,
         local_id: local_tx_id,
         transaction_uid: uuid::Uuid::new_v4().to_string(),
@@ -90,9 +118,20 @@ impl Engine {
       },
       phase,
     );
-    let status = connector_state.status();
-    // Preserve the change even for an offline start or a lost start reply.
-    self.remember_status(connector, status);
+    // The transaction's override becomes visible to the existing schedule
+    // calculation only after the session owns it. Capture just the result.
+    if has_override {
+      let phase = self.charging_phase(connector);
+      self.connector_mut(connector)?.apply_limit(phase);
+    }
+    let status = self.connector_ref(connector)?.status();
+    if is_connected {
+      let change = self.transaction_status(connector, previous, status);
+      self.transaction_mut(connector, local_tx_id)?.start_status =
+        change.map(PendingStatus::new);
+    } else {
+      self.remember_status(connector, status);
+    }
 
     self.log(
       LogLevel::Info,
@@ -113,7 +152,23 @@ impl Engine {
       return Ok(());
     }
 
-    let result = match start_protocol {
+    let result =
+      self.enqueue_start(connector, local_tx_id, id_token, remote_start);
+    if result.is_err() {
+      self.cancel_transaction_start(connector, local_tx_id)?;
+    }
+    result
+  }
+
+  /// Queues the version-specific start for the initialized session.
+  fn enqueue_start(
+    &mut self,
+    connector: u16,
+    local_tx_id: u64,
+    id_token: String,
+    remote_start: bool,
+  ) -> Result<()> {
+    match self.config.protocol {
       OcppVersion::V1_6 => {
         let meter_start =
           self.connector_ref(connector)?.meter_values.energy_wh();
@@ -148,11 +203,7 @@ impl Engine {
           stopped_reason: None,
         })
       }
-    };
-    if result.is_err() {
-      self.cancel_transaction_start(connector, local_tx_id)?;
     }
-    result
   }
 
   /// Restores an accepted remote start before later events can pass it.
@@ -284,7 +335,9 @@ impl Engine {
     state.begin_stop();
     let status = state.status();
     if previous != status {
-      self.remember_status(connector, status);
+      let change = self.transaction_status(connector, previous, status);
+      self.transaction_mut(connector, local_tx_id)?.stop_status =
+        change.map(PendingStatus::new);
     }
     self.log_transaction_stopped(connector);
     self.emit_runtime_state();
@@ -408,7 +461,7 @@ impl Engine {
     &mut self,
     call: &mut QueuedCall,
   ) -> Result<()> {
-    self.sample_triggered_readings(call)?;
+    self.sample_triggered_report(call)?;
     match call.context {
       PendingContext::StopTxV1_6 {
         connector,
@@ -536,12 +589,13 @@ impl Engine {
     change: ConnectorChange,
     is_connected: bool,
   ) -> Result<()> {
-    let notify = is_connected && self.post_boot_ocpp_requests_allowed();
-    if notify {
+    let registered = is_connected && self.post_boot_ocpp_requests_allowed();
+    if registered {
       self.ensure_operation_capacity(
         OutgoingAction::StatusNotification.as_str(),
       )?;
     }
+    let previous = self.status_for_report(connector)?;
     let status = if connector == 0 && self.config.protocol == OcppVersion::V1_6
     {
       match change {
@@ -571,13 +625,26 @@ impl Engine {
       LogLevel::Info,
       format!("Connector {} status set to {}", connector, status.as_str()),
     );
-    if notify {
-      self.enqueue_status_notification(connector)?;
+    // A registered operation owns a report even for a repeated assignment.
+    // During registration its receipt is local, but visible changes still
+    // need reporting once ordinary traffic is allowed.
+    let protocol = self.config.protocol;
+    if registered {
+      self.report_operator_status(connector, status);
+    } else if is_connected
+      && previous.wire_status(protocol) != status.wire_status(protocol)
+    {
+      self.defer_status_notification(connector, status);
     } else {
       self.remember_status(connector, status);
     }
     if connector == 0 {
-      self.reconcile_reservations(notify);
+      self.reconcile_reservations(is_connected);
+    }
+    // Admission normally publishes work. A local command can instead
+    // leave reports waiting for registration or queue capacity.
+    if is_connected && !self.deferred_statuses.is_empty() {
+      self.emit_diagnostic_work();
     }
     Ok(())
   }

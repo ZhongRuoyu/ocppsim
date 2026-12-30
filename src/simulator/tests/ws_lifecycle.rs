@@ -1520,12 +1520,16 @@ async fn remote_start_v1_6_applies_charging_profile_after_authorize() {
       .map(|item| item.status().as_str()),
     Some("SuspendedEVSE")
   );
-  assert!(
-    simulator
-      .queue
-      .iter()
-      .any(|call| call.action == "StartTransaction")
-  );
+  let start = simulator.queue.pop_front().unwrap();
+  assert_eq!(start.action, "StartTransaction");
+  assert!(simulator.queue.is_empty());
+  simulator
+    .apply_call_result_context(
+      &start.context,
+      &json!({"transactionId":42,"idTagInfo":{"status":"Accepted"}}),
+    )
+    .unwrap();
+  assert_eq!(simulator.queue.len(), 1);
   let status_payload = queued_payload(&simulator, "StatusNotification");
   assert_eq!(status_payload["status"], json!("SuspendedEVSE"));
 }
@@ -1673,7 +1677,7 @@ async fn request_start_v2_x_applies_charging_profile() {
         }
       ]
     });
-    let (frame, simulator) = capture_inbound_call_response(
+    let (frame, mut simulator) = capture_inbound_call_response(
       protocol,
       "RequestStartTransaction",
       json!({
@@ -1703,12 +1707,16 @@ async fn request_start_v2_x_applies_charging_profile() {
         .map(|item| item.status().as_str()),
       Some("SuspendedEVSE")
     );
-    assert!(
-      simulator
-        .queue
-        .iter()
-        .any(|call| call.action == "TransactionEvent")
-    );
+    let start = simulator.queue.pop_front().unwrap();
+    assert_eq!(start.action, "TransactionEvent");
+    assert!(simulator.queue.is_empty());
+    simulator
+      .apply_call_result_context(
+        &start.context,
+        &json!({"idTokenInfo":{"status":"Accepted"}}),
+      )
+      .unwrap();
+    assert_eq!(simulator.queue.len(), 1);
     let status_payload = queued_payload(&simulator, "StatusNotification");
     assert_eq!(status_payload["connectorStatus"], json!("Occupied"));
   }
@@ -2805,7 +2813,7 @@ async fn integral_payload_numbers_work_in_both_validation_modes() {
           let event = &station.queue[0].payload;
           assert_eq!(event["transactionInfo"]["remoteStartId"], 12);
         } else {
-          assert_eq!(station.queue[0].payload["evseId"], 1);
+          assert_eq!(sampled_payload(&station, &station.queue[0])["evseId"], 1);
         }
       }
     }

@@ -281,7 +281,13 @@ impl SimulatorSettingsBuilder {
   /// reply is counted separately. Zero disables this queue limit.
   /// A registration awaiting a retry has one extra slot for that boot request.
   /// OCPP 1.6 remote authorization holds a slot for the following start.
-  /// Automatic status reports can wait for space, one per connector.
+  ///
+  /// On the same connection, the simulator retains reportable status
+  /// changes in occurrence order while registration or queue capacity
+  /// blocks delivery. This includes multiple changes per connector.
+  /// A later change can supersede a deferred boot or reconnect refresh.
+  /// Deferred reports do not count toward this limit and can grow in
+  /// memory while delivery is blocked.
   pub fn outbound_queue_limit(mut self, limit: usize) -> Self {
     self.outbound_queue_limit = Some(limit);
     self

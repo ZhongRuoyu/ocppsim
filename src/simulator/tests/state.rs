@@ -79,6 +79,66 @@ fn offline_threshold_follows_the_active_protocol_in_snapshots() {
 }
 
 #[test]
+fn a_protocol_switch_starts_new_status_history_before_registration() {
+  for protocol in v2_x_protocols() {
+    for stop in [false, true] {
+      let mut station = simulator_for_tests_with_protocol(protocol);
+      // The earlier 2.x occurrence covers both phases as Occupied.
+      let (first, second) = if stop {
+        ("Finishing", "Preparing")
+      } else {
+        ("Preparing", "Finishing")
+      };
+      station.set_connector_status(1, first, false).unwrap();
+      let old = "2024-01-01T00:00:00Z";
+      station.latest_statuses.get_mut(&1).unwrap().timestamp = old.into();
+      station.set_connector_status(1, second, false).unwrap();
+      if stop {
+        station
+          .start_transaction(1, "driver".into(), false, None, false)
+          .unwrap();
+      }
+      let mut target = connection_config_for_state_tests(OcppVersion::V1_6);
+      target.connectors = 1;
+      station.apply_connection_config(target);
+      station.connected = true;
+      station.boot_registration_status =
+        BootRegistrationStatus::AwaitingResponse;
+      station.set_connector_status(0, "Faulted", true).unwrap();
+      if stop {
+        station.stop_transaction(1, None, false, false).unwrap();
+      } else {
+        station.set_connector_status(1, first, true).unwrap();
+      }
+      station.boot_registration_status = BootRegistrationStatus::Accepted;
+      station.enqueue_all_status_notifications().unwrap();
+      // Both changes cover boot exactly once in their new occurrence order.
+      assert_eq!(queued_status_connector_ids(&station), [0, 1]);
+      assert_eq!(station.queue[0].payload["status"], "Faulted");
+      assert_eq!(station.queue[1].payload["status"], first);
+      assert_ne!(station.queue[1].payload["timestamp"], old);
+    }
+  }
+}
+
+#[test]
+fn reapplying_the_same_protocol_preserves_offline_replay() {
+  let mut station = super::boot::registered_station();
+  station.handle_disconnect("offline");
+  station.set_connector_status(1, "Preparing", false).unwrap();
+  let old = "2024-01-01T00:00:00Z";
+  station.latest_statuses.get_mut(&1).unwrap().timestamp = old.into();
+  station.apply_connection_config(connection_config_for_state_tests(
+    OcppVersion::V1_6,
+  ));
+  station.connected = true;
+  station.boot_registration_status = BootRegistrationStatus::Accepted;
+  station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
+  assert_eq!(queued_status_connector_ids(&station), [1]);
+  assert_eq!(station.queue[0].payload["timestamp"], old);
+}
+
+#[test]
 fn offline_transaction_stops_locally_after_switching_protocols() {
   for v2_x in v2_x_protocols() {
     for (start, target) in
@@ -144,11 +204,16 @@ fn local_stops_report_only_visible_changes_after_registration() {
       station.stop_transaction(1, None, false, false).unwrap();
       assert_eq!(station.connectors[&1].status().as_str(), expected);
       station.enqueue_deferred_status_notifications();
-      if registered && expected != status {
+      if !registered {
+        assert!(station.queue.is_empty());
+        station.boot_registration_status = BootRegistrationStatus::Accepted;
+        station.enqueue_deferred_status_notifications();
+      }
+      if expected == status {
+        assert!(station.queue.is_empty());
+      } else {
         assert_eq!(queued_status_connector_ids(&station), [1]);
         assert_eq!(station.queue[0].payload["status"], expected);
-      } else {
-        assert!(station.queue.is_empty());
       }
     }
   }
@@ -698,7 +763,7 @@ fn emit_snapshot_redacts_connection_url_secrets() {
 
   let snapshot = loop {
     match ui_rx.try_recv().expect("snapshot event should be emitted") {
-      Diagnostic::Snapshot(snapshot) => break snapshot,
+      Diagnostic::Snapshot(snapshot, _) => break snapshot,
       Diagnostic::RuntimeState(_) | Diagnostic::Log { .. } => {}
     }
   };

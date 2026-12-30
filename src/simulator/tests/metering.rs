@@ -2,6 +2,7 @@ use super::*;
 use crate::ocpp::{
   MeterValueLocation, TriggerMessage_V1_6, TriggerMessage_V2_X,
 };
+use crate::simulator::types::StopState;
 
 const PROTOCOLS: [OcppVersion; 3] =
   [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1];
@@ -719,7 +720,7 @@ fn soc_seed_survives_rejected_start_but_expires_after_cancelled_start() {
       .unwrap();
     let start = simulator.queue.pop_front().unwrap();
     simulator
-      .handle_pending_failure_context(&start.context)
+      .handle_pending_failure_context(&start.context, StopState::Idle)
       .unwrap();
     assert!(simulator.connectors[&1].transaction.is_none());
     assert!(
@@ -769,7 +770,7 @@ fn continuing_transaction_keeps_soc_through_pause_disconnect_and_failed_stop() {
     simulator.stop_transaction(1, None, false, true).unwrap();
     let stop = simulator.queue.pop_front().unwrap();
     simulator
-      .handle_pending_failure_context(&stop.context)
+      .handle_pending_failure_context(&stop.context, StopState::Idle)
       .unwrap();
     assert_eq!(
       simulator.connectors[&1]

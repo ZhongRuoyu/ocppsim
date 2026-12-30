@@ -7,7 +7,9 @@ use tokio::time::Instant;
 use crate::ocpp::validate_heartbeat_interval;
 
 use super::super::support::{boot_interval_seconds, payload_integer};
-use super::super::types::{Authorization, StoredChargingProfile};
+use super::super::types::{
+  Authorization, DeferredStatus, StoredChargingProfile,
+};
 use super::super::{
   BootRegistrationStatus, ConfigurationKey, ConfigurationOrigin,
   DEFAULT_BOOT_RETRY_INTERVAL, Engine, LogLevel, MAX_BOOT_RETRY_INTERVAL,
@@ -63,7 +65,9 @@ impl Engine {
           payload,
         );
       }
-      PendingContext::StatusNotification { connector, status } => {
+      PendingContext::StatusNotification {
+        connector, status, ..
+      } => {
         if self.config.protocol != OcppVersion::V2_1 {
           self
             .reported_statuses
@@ -87,6 +91,9 @@ impl Engine {
         ..
       } => {
         self.apply_stop_transaction_call_result(*connector, *local_tx_id)?;
+      }
+      PendingContext::TriggeredStatus { .. } => {
+        unreachable!("the writer samples the status before transmission");
       }
       PendingContext::TriggeredMeterValues { connector }
       | PendingContext::MeterValues { connector, .. } => {
@@ -239,12 +246,12 @@ impl Engine {
     if status == ResponseStatus::Accepted {
       // Cap changes were checked against the pending profile. A clear or
       // replacement may have removed it without canceling authorization.
-      if let Err(error) = self.start_transaction(
+      if let Err(error) = self.start_remote_transaction(
         connector,
         id_token.to_string(),
-        true,
         None,
-        true,
+        None,
+        charging_profile.cloned(),
       ) {
         self.log(
           LogLevel::Warn,
@@ -253,8 +260,6 @@ impl Engine {
              on connector {connector}: {error}"
           ),
         );
-      } else if let Some(profile) = charging_profile {
-        self.install_profile(profile.clone());
       }
     } else {
       self.log(
@@ -292,9 +297,7 @@ impl Engine {
         LogLevel::Warn,
         "StartTransaction response has no signed 64-bit transactionId.",
       );
-      self.cancel_transaction_start(connector, local_tx_id)?;
-      self.enqueue_status_notification(connector)?;
-      return Ok(());
+      return self.cancel_start_and_report(connector, local_tx_id);
     };
     self.set_v1_6_transaction_id(connector, local_tx_id, transaction_id)?;
     self.log(
@@ -305,13 +308,13 @@ impl Engine {
         status.as_str()
       ),
     );
-    if status == ResponseStatus::Accepted {
-      self.mark_transaction_authorized(connector, local_tx_id, None);
-    } else {
-      self.stop_denied_transaction(connector, local_tx_id)?;
+    let denied = status != ResponseStatus::Accepted;
+    if denied {
+      let suspension = self.stop_denied_transaction(connector, local_tx_id)?;
+      return self.report_legacy_denial(connector, local_tx_id, suspension);
     }
-    self.enqueue_status_notification(connector)?;
-    Ok(())
+    self.mark_transaction_authorized(connector, local_tx_id, None);
+    self.report_start_outcome(connector, local_tx_id, false)
   }
 
   /// Suspends a denied transaction and reuses any queued stop attempts.
@@ -319,7 +322,7 @@ impl Engine {
     &mut self,
     connector: u16,
     local_tx_id: u64,
-  ) -> Result<()> {
+  ) -> Result<Option<DeferredStatus>> {
     let state = self.connector_mut(connector)?;
     let previous = state.status();
     let Some(tx) = state
@@ -327,14 +330,9 @@ impl Engine {
       .as_mut()
       .filter(|tx| tx.local_id == local_tx_id)
     else {
-      return Ok(());
+      return Ok(None);
     };
     tx.authorization = Authorization::Denied;
-    // A full queue can leave the denial as the last change before disconnect.
-    let status = state.status();
-    if status != previous {
-      self.remember_status(connector, status);
-    }
 
     // Every queued 1.6 attempt can reach the wire. Preserve the samples,
     // timestamps and sequence numbers already assigned to these stops.
@@ -353,7 +351,7 @@ impl Engine {
       stop_queued = true;
     }
     if stop_queued {
-      return Ok(());
+      return Ok(None);
     }
     if let Err(error) = self.stop_transaction(connector, None, false, true) {
       self.log(
@@ -364,8 +362,12 @@ impl Engine {
         ),
       );
       self.emit_snapshot();
+      // A 1.6 denial exposes a new suspension only if the automatic
+      // stop could not start. Otherwise the response observes the stop.
+      let status = self.connector_ref(connector)?.status();
+      return Ok(self.transaction_status(connector, previous, status));
     }
-    Ok(())
+    Ok(None)
   }
 
   /// Finalizes a 1.6 stop and queues the resulting connector status.
@@ -374,8 +376,7 @@ impl Engine {
     connector: u16,
     local_tx_id: u64,
   ) -> Result<()> {
-    self.complete_transaction_stop(connector, local_tx_id)?;
-    self.enqueue_status_notification(connector)?;
+    self.confirm_stop_and_report(connector, local_tx_id)?;
     self.log(
       LogLevel::Info,
       format!(
@@ -403,24 +404,25 @@ impl Engine {
     credential_generation: Option<u64>,
     payload: &Value,
   ) -> Result<()> {
-    if self.apply_transaction_event_authorization_status(
+    let denied = self.apply_transaction_event_authorization_status(
       connector,
       local_tx_id,
       event_type,
       credential_generation,
       payload,
-    )? {
-      return Ok(());
-    }
+    )?;
     match event_type {
       TxEventType::Started => {
-        self.enqueue_status_notification(connector)?;
+        self.report_start_outcome(connector, local_tx_id, denied)?;
       }
       TxEventType::Ended => {
-        self.complete_transaction_stop(connector, local_tx_id)?;
-        self.enqueue_status_notification(connector)?;
+        self.confirm_stop_and_report(connector, local_tx_id)?;
       }
       TxEventType::Updated => {}
+    }
+    if denied {
+      self.emit_runtime_state();
+      return Ok(());
     }
     self.log(
       LogLevel::Info,
@@ -465,7 +467,6 @@ impl Engine {
       ),
     );
     self.stop_denied_transaction(connector, local_tx_id)?;
-    self.emit_runtime_state();
     Ok(true)
   }
 
