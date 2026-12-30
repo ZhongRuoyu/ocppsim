@@ -772,6 +772,8 @@ pub(in crate::simulator) enum PendingContext {
     connector: u16,
     /// State captured for the wire.
     status: ConnectorStatus,
+    /// Transition that supplied a provisional occupancy at sampling time.
+    sampled_start: Option<u64>,
     /// Orders independent reports even when their statuses are identical.
     sequence: u64,
     /// Distinguishes a replaceable baseline from a change or request.
@@ -1154,6 +1156,8 @@ pub(in crate::simulator) struct StatusReport {
   pub(in crate::simulator) timestamp: String,
   /// Local status before conversion to the active wire protocol.
   pub(in crate::simulator) status: ConnectorStatus,
+  /// Sequence of the start this particular sample depends on, if any.
+  pub(super) sampled_start: Option<u64>,
 }
 
 /// Keeps the original report across transaction and admission delays.
@@ -1178,6 +1182,10 @@ pub(super) struct PendingStatus {
   pub(super) change: DeferredStatus,
   /// First wire value to replace the transaction-controlled phase.
   pub(super) replaced_by: Option<ConnectorStatus>,
+  /// A possible write sampled this start and has not been superseded.
+  pub(super) exposed: bool,
+  /// Establishing this start would settle an older correction.
+  pub(super) matched_correction: bool,
 }
 
 impl PendingStatus {
@@ -1186,6 +1194,8 @@ impl PendingStatus {
     Self {
       change,
       replaced_by: None,
+      exposed: false,
+      matched_correction: false,
     }
   }
 
@@ -1201,6 +1211,15 @@ impl PendingStatus {
     });
     established.then_some(self.change)
   }
+}
+
+/// Delivery evidence for one target, independent of its local history.
+#[derive(Debug, Default)]
+pub(super) struct StatusDelivery {
+  /// Wire value the CSMS is still known to have confirmed.
+  pub(super) confirmed: Option<ConnectorStatus>,
+  /// An outdated write needs confirmation of the actual status.
+  pub(super) needs_correction: bool,
 }
 
 /// Mutable protocol state confined to one simulator task.
@@ -1235,8 +1254,8 @@ pub(in crate::simulator) struct Engine {
   pub(in crate::simulator) station_max_profile: Option<StoredChargingProfile>,
   /// Independent main controller status reported as connector zero in 1.6.
   pub(in crate::simulator) controller: Service,
-  /// Last acknowledged wire status for each target eligible for replay.
-  pub(in crate::simulator) reported_statuses: BTreeMap<u16, ConnectorStatus>,
+  /// Status evidence retained across connections to the same station target.
+  pub(super) status_delivery: BTreeMap<u16, StatusDelivery>,
   /// Station-wide request inherited by newly added EVSEs.
   pub(super) station_availability: OperationalStatus,
   /// Physical connector state indexed by one-based ID.

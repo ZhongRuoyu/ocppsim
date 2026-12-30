@@ -575,12 +575,13 @@ impl Engine {
     Ok(())
   }
 
-  /// Returns the rollback transition so only a failed exchange reports it.
+  /// Resolves provisional reports even on disconnect, when only delivery
+  /// evidence survives. A failed exchange also reports the changes online.
   pub(in crate::simulator) fn cancel_transaction_start(
     &mut self,
     connector: u16,
     local_tx_id: u64,
-  ) -> Result<Option<DeferredStatus>> {
+  ) -> Result<[Option<DeferredStatus>; 3]> {
     // Keep dependent receipts until callers can see the rollback.
     let mut canceled = Vec::new();
     self.queue.retain_mut(|call| {
@@ -604,7 +605,9 @@ impl Engine {
       }
       !dependent
     });
-    let change = self.clear_transaction(
+    let [start, stop] =
+      self.withdraw_transaction_status(connector, local_tx_id);
+    let rollback = self.clear_transaction(
       connector,
       local_tx_id,
       TransactionEnd::CanceledStart,
@@ -618,7 +621,7 @@ impl Engine {
         );
       }
     }
-    Ok(change)
+    Ok([start, stop, rollback])
   }
 
   /// Clears a stopped transaction while preserving newer connector changes.
@@ -648,9 +651,12 @@ impl Engine {
     } = *context
       && let Ok(tx) = self.transaction_mut(connector, local_tx_id)
     {
-      tx.start_status = None;
+      let start = tx.start_status.take();
       if matches!(context, PendingContext::StartTxV1_6 { .. }) {
         tx.v1_6_transaction_id = TransactionIdV1_6::Unavailable;
+      }
+      if let Some(pending) = start {
+        self.resolve_start_status(pending, true);
       }
     } else {
       self.fail_stop(context, StopState::Uncertain);

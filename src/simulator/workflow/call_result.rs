@@ -66,13 +66,12 @@ impl Engine {
         );
       }
       PendingContext::StatusNotification {
-        connector, status, ..
+        connector,
+        status,
+        sampled_start,
+        ..
       } => {
-        if self.config.protocol != OcppVersion::V2_1 {
-          self
-            .reported_statuses
-            .insert(*connector, status.wire_status(self.config.protocol));
-        }
+        self.confirm_status(*connector, *status, *sampled_start);
         self.log_status_notification_call_result(*connector);
       }
       PendingContext::StartTxV1_6 {

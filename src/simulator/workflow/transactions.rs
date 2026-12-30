@@ -126,9 +126,7 @@ impl Engine {
     }
     let status = self.connector_ref(connector)?.status();
     if is_connected {
-      let change = self.transaction_status(connector, previous, status);
-      self.transaction_mut(connector, local_tx_id)?.start_status =
-        change.map(PendingStatus::new);
+      self.record_start_status(connector, local_tx_id, previous, status)?;
     } else {
       self.remember_status(connector, status);
     }

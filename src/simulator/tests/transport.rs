@@ -466,9 +466,9 @@ async fn a_trigger_shares_its_slot_with_an_earlier_deferred_change() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_an_attempted_status_invalidates_the_last_acknowledgment() {
-  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1] {
-    for mut sink in [NotReady, StalledFlush] {
+async fn only_a_possible_write_can_expose_an_outdated_status() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for mut sink in [NotReady, FullOnSend, StalledFlush] {
       let mut station = super::boot::registered_station_for(protocol);
       station.set_connector_status(1, "Faulted", true).unwrap();
       station.set_connector_status(1, "Available", true).unwrap();

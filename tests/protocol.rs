@@ -1590,6 +1590,504 @@ async fn reconnect(peer: &mut Csms) {
   wait_operation(&mut connect).await.unwrap();
 }
 
+/// Checks for exactly one correction before the next ordinary request.
+async fn expect_correction(peer: &mut Csms, status: &str) {
+  let mut beat = peer.handle.heartbeat().unwrap();
+  peer.expect_status_report(status).await;
+  let next = peer.frame().await;
+  assert_eq!(next[2], "Heartbeat");
+  peer.reply_background(&next).await;
+  wait_operation(&mut beat).await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_corrections_follow_only_the_affected_connector() {
+  use ocppsim::ConnectorStatus::{Available, Faulted, Unavailable};
+
+  for confirm_history in [false, true] {
+    let settings = SimulatorSettings::builder()
+      .protocol(OcppVersion::V2_1)
+      .connectors(2);
+    let mut peer = Csms::connect_with(settings, 2).await;
+    let second = peer.frame().await;
+    assert_eq!(second[3]["evseId"], 2);
+    peer.acknowledge_status(&second).await;
+
+    // Both changes precede the first write. Interrupt either that write's
+    // response or the confirmation of the subsequent correction.
+    let mut hold = peer.handle.heartbeat().unwrap();
+    let beat = peer.frame().await;
+    for status in [Faulted, Available] {
+      let change = peer.handle.set_connector_status(1, status).unwrap();
+      peer.wait_queued(change.id()).await;
+    }
+    peer.reply_background(&beat).await;
+    wait_operation(&mut hold).await.unwrap();
+    let history = peer.frame().await;
+    assert_eq!(history[3]["connectorStatus"], "Faulted");
+    if confirm_history {
+      peer.acknowledge_status(&history).await;
+      assert_eq!(peer.frame().await[3]["connectorStatus"], "Available");
+    }
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    for (id, status) in [(1, Unavailable), (2, Faulted)] {
+      let mut change = peer.handle.set_connector_status(id, status).unwrap();
+      wait_operation(&mut change).await.unwrap();
+    }
+    reconnect(&mut peer).await;
+    expect_correction(&mut peer, "Unavailable").await;
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    reconnect(&mut peer).await;
+    peer.expect_heartbeat_next().await;
+    peer.finish().await;
+  }
+}
+
+#[tokio::test]
+async fn only_the_status_at_reconnect_can_settle_an_offline_correction() {
+  use ocppsim::ConnectorStatus::{Available, Unavailable};
+
+  for slots in [2, 3] {
+    for changes in [&[Unavailable][..], &[Unavailable, Available]] {
+      let mut peer = Csms::connect(OcppVersion::V2_1, slots).await;
+      let mut hold = peer.handle.heartbeat().unwrap();
+      let first = peer.frame().await;
+      let target = AvailabilityTarget::Connector;
+      peer
+        .change_availability(target, "Inoperative", "Accepted")
+        .await;
+      let gate = peer.handle.heartbeat().unwrap();
+      peer.wait_queued(gate.id()).await;
+      peer
+        .change_availability(target, "Operative", "Accepted")
+        .await;
+      peer.reply_background(&first).await;
+      wait_operation(&mut hold).await.unwrap();
+      peer.expect_status_report("Unavailable").await;
+      // The correction is still queued or deferred behind the heartbeat.
+      assert_eq!(peer.frame().await[2], "Heartbeat");
+      peer.handle.disconnect().unwrap().wait().await.unwrap();
+      for &status in changes {
+        let mut change = peer.handle.set_connector_status(1, status).unwrap();
+        wait_operation(&mut change).await.unwrap();
+      }
+      reconnect(&mut peer).await;
+      if changes.last() == Some(&Available) {
+        expect_correction(&mut peer, "Available").await;
+      } else {
+        peer.expect_heartbeat_next().await;
+      }
+      // Neither kind of settlement can revive on a later offline change.
+      peer.handle.disconnect().unwrap().wait().await.unwrap();
+      let mut fault = peer
+        .handle
+        .set_connector_status(1, ocppsim::ConnectorStatus::Faulted)
+        .unwrap();
+      wait_operation(&mut fault).await.unwrap();
+      reconnect(&mut peer).await;
+      peer.expect_heartbeat_next().await;
+      peer.finish().await;
+    }
+  }
+}
+
+#[tokio::test]
+async fn a_fresh_boot_checks_corrections_before_registration() {
+  use ocppsim::ConnectorStatus::{Available, Faulted, Unavailable};
+
+  for on_connect in [Available, Unavailable] {
+    let settings = SimulatorSettings::builder()
+      .protocol(OcppVersion::V2_1)
+      .connectors(2);
+    let mut peer = Csms::connect_with(settings.clone(), 4).await;
+    let second = peer.frame().await;
+    assert_eq!(second[3]["evseId"], 2);
+    peer.acknowledge_status(&second).await;
+    let hold = queue_status_reports(&mut peer, &[Unavailable, Available]).await;
+    peer.reply_background(&hold).await;
+    peer.expect_status_report("Unavailable").await;
+    assert_eq!(peer.frame().await[2], "Heartbeat");
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    let mut change = peer.handle.set_connector_status(1, on_connect).unwrap();
+    wait_operation(&mut change).await.unwrap();
+
+    let address = peer.listener.local_addr().unwrap();
+    let settings = settings
+      .connection(format!("ws://{address}/ocpp"), "CP-TEST")
+      .identity("Vendor", "Model", "new-firmware")
+      .build()
+      .unwrap();
+    let mut connect = peer.handle.connect_with(settings).unwrap();
+    peer.socket = Csms::accept(&peer.listener, OcppVersion::V2_1).await;
+    wait_operation(&mut connect).await.unwrap();
+    let boot = peer.frame().await;
+    assert_eq!(boot[2], "BootNotification");
+    // Change the target during registration and interrupt its baseline
+    // behind a different EVSE's earlier report.
+    for id in [2, 1] {
+      let mut fault = peer.handle.set_connector_status(id, Faulted).unwrap();
+      assert_eq!(
+        wait_operation(&mut fault).await.unwrap(),
+        OperationOutcome::Local
+      );
+    }
+    peer.reply(&boot, boot_response()).await;
+    let first = peer.frame().await;
+    assert_eq!(first[2], "StatusNotification");
+    assert_eq!(first[3]["evseId"], 2);
+    peer.handle.stop_heartbeat().unwrap().wait().await.unwrap();
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    let mut release = peer.handle.set_connector_status(1, Available).unwrap();
+    wait_operation(&mut release).await.unwrap();
+    reconnect(&mut peer).await;
+    if on_connect == Unavailable {
+      peer.expect_heartbeat_next().await;
+    } else {
+      expect_correction(&mut peer, "Available").await;
+    }
+    peer.finish().await;
+  }
+}
+
+/// Holds the first report behind a heartbeat and pauses after each write.
+async fn queue_status_reports(
+  peer: &mut Csms,
+  statuses: &[ocppsim::ConnectorStatus],
+) -> Value {
+  let _hold = peer.handle.heartbeat().unwrap();
+  let first = peer.frame().await;
+  assert_eq!(first[2], "Heartbeat");
+  for &status in statuses {
+    let change = peer.handle.set_connector_status(1, status).unwrap();
+    peer.wait_queued(change.id()).await;
+    let gate = peer.handle.heartbeat().unwrap();
+    peer.wait_queued(gate.id()).await;
+  }
+  first
+}
+
+/// Holds a failed start's snapshot and its rollback behind a heartbeat.
+async fn queue_rollback_correction(peer: &mut Csms) -> (Value, Operation) {
+  use ocppsim::ConnectorPhase::Occupied;
+
+  let mut start = peer.handle.start_transaction(1, "driver").unwrap();
+  let request = peer.frame().await;
+  assert_eq!(request[3]["eventType"], "Started");
+  let hold = peer.handle.heartbeat().unwrap();
+  peer.wait_queued(hold.id()).await;
+  // Repeating the phase leaves the start reversible but owns a report.
+  let snapshot = peer.handle.set_connector_phase(1, Occupied).unwrap();
+  peer.wait_queued(snapshot.id()).await;
+  let gate = peer.handle.heartbeat().unwrap();
+  peer.wait_queued(gate.id()).await;
+  peer
+    .send(json!([4, request[1], "GenericError", "", {}]))
+    .await;
+  let error = start.wait_for(DEADLINE).await.unwrap().unwrap_err();
+  assert_eq!(error.delivery(), Delivery::Responded);
+  let first = peer.frame().await;
+  assert_eq!(first[2], "Heartbeat");
+  (first, snapshot)
+}
+
+/// Queues a start while a different request holds the writer.
+async fn queue_retry(peer: &mut Csms) -> StartTransactionOperation {
+  let op = peer.handle.start_transaction(1, "retry").unwrap();
+  peer.wait_queued(op.id()).await;
+  op
+}
+
+#[tokio::test]
+async fn a_provisional_match_cannot_change_when_a_correction_settles() {
+  use ocppsim::ConnectorStatus::{Available, Faulted, Occupied, Unavailable};
+
+  enum Retry {
+    Absent,
+    BeforeTransitionWrite,
+    BeforeSnapshotWrite,
+    AfterWrite,
+  }
+  for retry in [
+    Retry::Absent,
+    Retry::BeforeTransitionWrite,
+    Retry::BeforeSnapshotWrite,
+    Retry::AfterWrite,
+  ] {
+    for release_first in [false, true] {
+      for fault_first in [false, true] {
+        let mut peer = Csms::connect(OcppVersion::V2_1, 6).await;
+        let hold = if matches!(retry, Retry::BeforeSnapshotWrite) {
+          let (hold, _) = queue_rollback_correction(&mut peer).await;
+          let barrier = peer.handle.heartbeat().unwrap();
+          peer.wait_queued(barrier.id()).await;
+          hold
+        } else {
+          queue_status_reports(&mut peer, &[Occupied, Available]).await
+        };
+        let mut start = None;
+        if matches!(
+          retry,
+          Retry::BeforeTransitionWrite | Retry::BeforeSnapshotWrite
+        ) {
+          start = Some(queue_retry(&mut peer).await);
+        }
+        peer.reply_background(&hold).await;
+        let history = peer.frame().await;
+        assert_eq!(history[3]["connectorStatus"], "Occupied");
+        if matches!(retry, Retry::AfterWrite) {
+          start = Some(queue_retry(&mut peer).await);
+        }
+        // Only a queued retry can make the historical report look current.
+        for release in [release_first, !release_first] {
+          if release {
+            let op = peer.handle.set_connector_status(1, Available).unwrap();
+            peer.wait_queued(op.id()).await;
+          } else {
+            peer.acknowledge_status(&history).await;
+          }
+        }
+        let gate = peer.frame().await;
+        assert_eq!(gate[2], "Heartbeat");
+        peer.reply_background(&gate).await;
+        let correction = peer.frame().await;
+        assert_eq!(correction[3]["connectorStatus"], "Available");
+        for fault in [fault_first, !fault_first] {
+          if fault {
+            let op = peer.handle.set_connector_status(1, Faulted).unwrap();
+            peer.wait_queued(op.id()).await;
+          } else {
+            peer.acknowledge_status(&correction).await;
+          }
+        }
+        assert_eq!(peer.frame().await[2], "Heartbeat");
+        peer.handle.disconnect().unwrap().wait().await.unwrap();
+        if let Some(mut start) = start {
+          let error = start.wait_for(DEADLINE).await.unwrap().unwrap_err();
+          assert_eq!(error.delivery(), Delivery::NotSent);
+        }
+        let mut change =
+          peer.handle.set_connector_status(1, Unavailable).unwrap();
+        wait_operation(&mut change).await.unwrap();
+        reconnect(&mut peer).await;
+        if fault_first {
+          expect_correction(&mut peer, "Unavailable").await;
+        } else {
+          peer.expect_heartbeat_next().await;
+        }
+        peer.finish().await;
+      }
+    }
+  }
+}
+
+#[tokio::test]
+async fn only_a_new_historical_write_replaces_a_provisional_match() {
+  use ocppsim::ConnectorPhase::SuspendedEv;
+  use ocppsim::ConnectorStatus::{Available, Faulted, Occupied, Unavailable};
+
+  enum SecondWrite {
+    Queued,
+    BeforeFault,
+    InFlight,
+    Acknowledged,
+    CallError,
+  }
+  for fault_first in [false, true] {
+    for (status, write) in [
+      (Occupied, SecondWrite::Queued),
+      (Occupied, SecondWrite::BeforeFault),
+      (Occupied, SecondWrite::InFlight),
+      (Occupied, SecondWrite::Acknowledged),
+      (Occupied, SecondWrite::CallError),
+      (Faulted, SecondWrite::InFlight),
+      (Faulted, SecondWrite::Acknowledged),
+      (Faulted, SecondWrite::CallError),
+    ] {
+      let mut peer = Csms::connect(OcppVersion::V2_1, 7).await;
+      let hold =
+        queue_status_reports(&mut peer, &[Occupied, status, Available]).await;
+      let mut start = queue_retry(&mut peer).await;
+      peer.reply_background(&hold).await;
+      peer.expect_status_report("Occupied").await;
+      let gate = peer.frame().await;
+      assert_eq!(gate[2], "Heartbeat");
+
+      // A repeat written now can still make its own provisional match
+      // against the first confirmation, even if its reply is lost.
+      if matches!(write, SecondWrite::BeforeFault) {
+        peer.reply_background(&gate).await;
+        assert_eq!(peer.frame().await[3]["connectorStatus"], "Occupied");
+      }
+      // Suspension establishes the start's occupancy even if the fault
+      // already hides it. Only Occupied is stale after the fault.
+      for fault in [fault_first, !fault_first] {
+        let change = if fault {
+          peer.handle.set_connector_status(1, Faulted)
+        } else {
+          peer.handle.set_connector_phase(1, SuspendedEv)
+        }
+        .unwrap();
+        peer.wait_queued(change.id()).await;
+      }
+      let after_fault =
+        !matches!(write, SecondWrite::Queued | SecondWrite::BeforeFault);
+      if after_fault {
+        peer.reply_background(&gate).await;
+        let report = peer.frame().await;
+        assert_eq!(report[2], "StatusNotification");
+        assert_eq!(report[3]["connectorStatus"], status.as_str());
+        if matches!(write, SecondWrite::Acknowledged) {
+          peer.acknowledge_status(&report).await;
+        } else if matches!(write, SecondWrite::CallError) {
+          peer
+            .send(json!([4, report[1], "GenericError", "", {}]))
+            .await;
+        }
+      }
+      if matches!(write, SecondWrite::Acknowledged | SecondWrite::CallError) {
+        assert_eq!(peer.frame().await[2], "Heartbeat");
+      }
+      peer.handle.disconnect().unwrap().wait().await.unwrap();
+      let error = start.wait_for(DEADLINE).await.unwrap().unwrap_err();
+      assert_eq!(error.delivery(), Delivery::NotSent);
+      assert_eq!(
+        peer.handle.observations().snapshot().connectors[&1].status,
+        Faulted
+      );
+      // A current write must not revive the old correction and cause
+      // an unrelated offline change to be reported on reconnect.
+      if status == Faulted {
+        let mut change =
+          peer.handle.set_connector_status(1, Unavailable).unwrap();
+        wait_operation(&mut change).await.unwrap();
+      }
+      reconnect(&mut peer).await;
+      if after_fault && status == Occupied {
+        expect_correction(&mut peer, "Faulted").await;
+      } else {
+        peer.expect_heartbeat_next().await;
+      }
+      peer.finish().await;
+    }
+  }
+}
+
+#[tokio::test]
+async fn a_repeated_status_preserves_only_confirmed_2_1_wire_values() {
+  use ocppsim::ConnectorStatus::{Available, Faulted, Unavailable};
+
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for status in [Available, Unavailable] {
+      let mut peer = Csms::connect(protocol, 4).await;
+      let mut hold = peer.handle.heartbeat().unwrap();
+      let first = peer.frame().await;
+      let change = peer.handle.set_connector_status(1, status).unwrap();
+      peer.wait_queued(change.id()).await;
+      if status != Available {
+        let restore = peer.handle.set_connector_status(1, Available).unwrap();
+        peer.wait_queued(restore.id()).await;
+      }
+      let mut retry = queue_retry(&mut peer).await;
+      peer.reply_background(&first).await;
+      wait_operation(&mut hold).await.unwrap();
+      let report = peer.frame().await;
+      assert_eq!(report[2], "StatusNotification");
+      let field = if protocol == OcppVersion::V1_6 {
+        "status"
+      } else {
+        "connectorStatus"
+      };
+      assert_eq!(report[3][field], status.as_str());
+      peer.handle.disconnect().unwrap().wait().await.unwrap();
+      let error = retry.wait_for(DEADLINE).await.unwrap().unwrap_err();
+      assert_eq!(error.delivery(), Delivery::NotSent);
+      assert_eq!(
+        peer.handle.observations().snapshot().connectors[&1].status,
+        Available
+      );
+      // Rollback restored the confirmed value unless the peer could
+      // have received a different value in the meantime.
+      if protocol == OcppVersion::V2_1 {
+        let mut fault = peer.handle.set_connector_status(1, Faulted).unwrap();
+        wait_operation(&mut fault).await.unwrap();
+      }
+      reconnect(&mut peer).await;
+      if protocol != OcppVersion::V2_1 {
+        expect_correction(&mut peer, "Available").await;
+      } else if status == Available {
+        peer.expect_heartbeat_next().await;
+      } else {
+        expect_correction(&mut peer, "Faulted").await;
+      }
+      peer.finish().await;
+    }
+  }
+}
+
+#[tokio::test]
+async fn a_queued_retry_cannot_settle_or_revive_a_rollback_correction() {
+  use ocppsim::ConnectorStatus::{Available, Faulted, Preparing};
+
+  for retry_first in [false, true] {
+    for (changes, corrected, expected) in [
+      (&[][..], false, Some("Available")),
+      (&[Faulted], false, Some("Faulted")),
+      (&[Available, Preparing, Faulted], false, None),
+      (&[], true, None),
+    ] {
+      let mut peer = Csms::connect(OcppVersion::V2_1, 5).await;
+      let (hold, mut snapshot) = queue_rollback_correction(&mut peer).await;
+      peer.reply_background(&hold).await;
+      let history = peer.frame().await;
+      assert_eq!(history[3]["connectorStatus"], "Occupied");
+
+      // Hold the retry behind another heartbeat if the correction should
+      // reach the CSMS before the disconnect.
+      if corrected {
+        let barrier = peer.handle.heartbeat().unwrap();
+        peer.wait_queued(barrier.id()).await;
+      }
+      // A retry can make the history look current on either side of its
+      // acknowledgment. The retry itself never reaches the wire.
+      for acknowledge in [!retry_first, retry_first] {
+        if acknowledge {
+          peer.acknowledge_status(&history).await;
+          wait_operation(&mut snapshot).await.unwrap();
+        } else {
+          let _retry = queue_retry(&mut peer).await;
+        }
+      }
+      let heartbeat = peer.frame().await;
+      assert_eq!(heartbeat[2], "Heartbeat");
+      if corrected {
+        peer.reply_background(&heartbeat).await;
+        peer.expect_status_report("Available").await;
+        assert_eq!(peer.frame().await[2], "Heartbeat");
+      }
+      // A fault alone hides the speculative start. A physical replug
+      // first establishes an independent match for the confirmed value.
+      for &status in changes {
+        let change = peer.handle.set_connector_status(1, status).unwrap();
+        peer.wait_queued(change.id()).await;
+      }
+      peer.handle.disconnect().unwrap().wait().await.unwrap();
+      if corrected {
+        // Discarding the unsent retry restored the confirmed value before
+        // offline operation began. A later fault is unrelated.
+        let mut change = peer.handle.set_connector_status(1, Faulted).unwrap();
+        wait_operation(&mut change).await.unwrap();
+      }
+      reconnect(&mut peer).await;
+      if let Some(status) = expected {
+        expect_correction(&mut peer, status).await;
+      } else {
+        peer.expect_heartbeat_next().await;
+      }
+      peer.finish().await;
+    }
+  }
+}
+
 #[tokio::test]
 async fn short_outages_report_only_changed_2_0_1_wire_statuses() {
   use ocppsim::ConnectorStatus::{Available, Faulted, Finishing, Preparing};

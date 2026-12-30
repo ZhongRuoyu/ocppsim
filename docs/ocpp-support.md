@@ -203,6 +203,12 @@ each connector whose status changed offline or remains unacknowledged.
 A change counts even if the connector returns to its previous status.
 Local transitions that map to the same OCPP status do not count.
 OCPP 2.1 does not implement offline status replay via `NotifyEvent`.
+It does finish interrupted corrections on reconnect to the same CSMS.
+If a `StatusNotification` may have exposed an outdated status, including
+a provisional occupancy that rolled back, the simulator checks the
+affected connector's status on reconnect.
+It reports that status unless the CSMS has already confirmed it.
+An intermediate match while offline does not settle the correction.
 
 OCPP 2.0.1 `TriggerMessage` accepts `BootNotification`,
 `FirmwareStatusNotification`, `Heartbeat`, `LogStatusNotification`,

@@ -139,6 +139,42 @@ fn reapplying_the_same_protocol_preserves_offline_replay() {
 }
 
 #[test]
+fn a_correction_belongs_to_one_station_endpoint_and_connector() {
+  for target in ["same", "station", "endpoint", "connector", "protocol"] {
+    let protocol = OcppVersion::V2_1;
+    let mut station = super::boot::registered_station_for(protocol);
+    station.set_connector_status(2, "Faulted", true).unwrap();
+    station.set_connector_status(2, "Available", true).unwrap();
+    station.begin_call_write("history".into());
+    station.handle_disconnect("lost acknowledgment");
+
+    let mut config = connection_config_for_state_tests(protocol);
+    config.heartbeat_seconds = None;
+    match target {
+      "same" => {}
+      "station" => config.cp_id = "CP-OTHER".into(),
+      "endpoint" => config.ws_url = "ws://localhost:9001/ocpp".into(),
+      "connector" => config.connectors = 1,
+      "protocol" => config.protocol = OcppVersion::V2_0_1,
+      _ => unreachable!(),
+    }
+    station.apply_connection_config(config);
+    // Reusing the original IDs must not resurrect the previous evidence.
+    let mut original = connection_config_for_state_tests(protocol);
+    original.heartbeat_seconds = None;
+    station.apply_connection_config(original);
+    station.connected = true;
+    station.boot_registration_status = BootRegistrationStatus::Accepted;
+    station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
+    assert_eq!(
+      station.queue.len(),
+      usize::from(target == "same"),
+      "{target}"
+    );
+  }
+}
+
+#[test]
 fn offline_transaction_stops_locally_after_switching_protocols() {
   for v2_x in v2_x_protocols() {
     for (start, target) in

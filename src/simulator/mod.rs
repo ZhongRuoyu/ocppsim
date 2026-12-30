@@ -603,7 +603,7 @@ impl Engine {
       station_max_profile: None,
       controller: Service::default(),
       station_availability: OperationalStatus::Operative,
-      reported_statuses: BTreeMap::new(),
+      status_delivery: BTreeMap::new(),
       connectors,
       configuration,
       security,
@@ -1195,6 +1195,7 @@ impl Engine {
     let keep_registration = self.same_boot_registration_scope(&config);
     if !config.matches_target(&self.config, None) {
       self.security.signing_requests.clear();
+      self.status_delivery.clear();
     }
     self.config.ocpp_configs = config.ocpp_configs;
     self.config.config_warnings = config.config_warnings;
@@ -1223,7 +1224,6 @@ impl Engine {
       // can span several distinct 1.6 phases. Discard the old history
       // before resizing or applying limits under the new protocol.
       self.latest_statuses.clear();
-      self.reported_statuses.clear();
     }
     if protocol_changed || self.config.connectors != config.connectors {
       self.update_charging_limits(
@@ -1302,7 +1302,7 @@ impl Engine {
       self
         .deferred_statuses
         .retain(|_, work| work.connector <= count);
-      self.reported_statuses.retain(|id, _| *id <= count);
+      self.status_delivery.retain(|id, _| *id <= count);
       self.default_profiles.retain(|target, _| *target <= count);
     }
   }
@@ -1572,6 +1572,7 @@ impl Engine {
       format!("Connected. Negotiated WebSocket subprotocol: {subprotocol}"),
     );
 
+    self.reconcile_reconnected_statuses();
     if self.should_enqueue_boot_on_connect()? {
       self.enqueue_boot_with_registration_state()?;
     } else if let Some(remaining) = self.boot_retry_remaining() {
@@ -1793,14 +1794,15 @@ impl Engine {
     if let PendingContext::StatusNotification {
       connector,
       sequence,
+      status,
+      sampled_start,
       ..
     } = call.context
     {
       if self.unwritten_statuses.get(&connector) == Some(&sequence) {
         self.unwritten_statuses.remove(&connector);
       }
-      // A partial write can reach the CSMS even if its response is lost.
-      self.reported_statuses.remove(&connector);
+      self.record_status_write(connector, status, sampled_start);
     }
     self.pending = Some(PendingCall {
       message_id,

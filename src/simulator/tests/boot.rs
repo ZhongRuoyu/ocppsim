@@ -1437,6 +1437,225 @@ fn offline_threshold_is_exceeded_only_after_the_configured_duration() {
   }
 }
 
+/// Samples a status during registration and leaves its reply outstanding.
+async fn sample_pending_status(station: &mut Engine, expected: &str) -> String {
+  let payload = json!({"requestedMessage":"StatusNotification",
+                       "evse":{"id":1,"connectorId":1}});
+  let id = uuid::Uuid::new_v4().to_string();
+  let reply = send_trigger(station, "TriggerMessage", &id, payload).await;
+  assert_eq!(reply["status"], "Accepted");
+  let (mut write, _rx, _tx, mut peer) = in_memory_ws_pair().await;
+  station.try_send_next(&mut write).await.unwrap();
+  let OcppFrame::Call {
+    message_id,
+    payload,
+    ..
+  } = read_ocpp_frame(&mut peer).await
+  else {
+    panic!("expected triggered status");
+  };
+  assert_eq!(payload["connectorStatus"], expected);
+  message_id
+}
+
+/// Accepts registration but loses the connection before sending the start.
+fn interrupt_registered_start(station: &mut Engine) {
+  station
+    .apply_call_result_context(
+      &PendingContext::Boot,
+      &json!({"status":"Accepted"}),
+    )
+    .unwrap();
+  station.handle_disconnect("lost before start");
+  station.connected = true;
+  station.disconnected_at = None;
+  station.reconcile_reconnected_statuses();
+  station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
+  assert!(station.deferred_statuses.is_empty());
+}
+
+#[tokio::test]
+async fn a_live_fault_preserves_an_earlier_match_until_start_resolution() {
+  use crate::ConnectorPhase::SuspendedEv;
+  use crate::simulator::connector::ConnectorChange;
+
+  for established in [false, true] {
+    let mut station = registered_station_for(OcppVersion::V2_1);
+    station.set_connector_status(1, "Occupied", true).unwrap();
+    station.set_connector_status(1, "Available", true).unwrap();
+    station
+      .start_transaction(1, "driver".into(), false, None, true)
+      .unwrap();
+    station.begin_call_write("history".into());
+    station.handle_call_result("history", &json!({})).unwrap();
+
+    station.boot_registration_status = BootRegistrationStatus::Pending;
+    station.set_connector_status(1, "Faulted", true).unwrap();
+    let fault = sample_pending_status(&mut station, "Faulted").await;
+    station
+      .handle_call_error(&fault, "GenericError", "")
+      .unwrap();
+    // Only a later physical input can establish the earlier occupancy.
+    if established {
+      station
+        .change_connector(1, ConnectorChange::Phase(SuspendedEv), true)
+        .unwrap();
+    }
+    interrupt_registered_start(&mut station);
+    if !established {
+      let report = station.queue.pop_front().unwrap();
+      assert_eq!(report.payload["connectorStatus"], "Faulted");
+    }
+    assert!(station.queue.is_empty());
+  }
+}
+
+#[tokio::test]
+async fn a_newer_confirmation_supersedes_a_provisional_sample() {
+  for confirm_first in [false, true] {
+    let mut station = registered_station_for(OcppVersion::V2_1);
+    station
+      .start_transaction(1, "driver".into(), false, None, true)
+      .unwrap();
+    station.boot_registration_status = BootRegistrationStatus::Pending;
+    let occupied = sample_pending_status(&mut station, "Occupied").await;
+    station.handle_call_result(&occupied, &json!({})).unwrap();
+    station.set_connector_status(1, "Faulted", true).unwrap();
+    let fault = sample_pending_status(&mut station, "Faulted").await;
+    for confirm in [confirm_first, !confirm_first] {
+      if confirm {
+        station.handle_call_result(&fault, &json!({})).unwrap();
+      } else {
+        station.set_connector_status(1, "Occupied", true).unwrap();
+      }
+    }
+    interrupt_registered_start(&mut station);
+    assert!(station.queue.is_empty());
+  }
+}
+
+#[tokio::test]
+async fn a_new_sample_can_confirm_an_independent_occupancy() {
+  for confirm_replacement in [false, true] {
+    let mut station = registered_station_for(OcppVersion::V2_1);
+    station
+      .start_transaction(1, "driver".into(), false, None, true)
+      .unwrap();
+    station.boot_registration_status = BootRegistrationStatus::Pending;
+    let first = sample_pending_status(&mut station, "Occupied").await;
+    station
+      .handle_call_error(&first, "GenericError", "")
+      .unwrap();
+    for phase in ["Available", "Preparing"] {
+      station.set_connector_status(1, phase, true).unwrap();
+    }
+    // Both samples said Occupied, but only the first depended on the start.
+    let second = sample_pending_status(&mut station, "Occupied").await;
+    station.set_connector_status(1, "Faulted", true).unwrap();
+    if confirm_replacement {
+      station.handle_call_result(&second, &json!({})).unwrap();
+    } else {
+      station
+        .handle_call_error(&second, "GenericError", "")
+        .unwrap();
+    }
+    interrupt_registered_start(&mut station);
+    if !confirm_replacement {
+      let report = station.queue.pop_front().unwrap();
+      assert_eq!(report.payload["connectorStatus"], "Faulted");
+    }
+    assert!(station.queue.is_empty());
+  }
+}
+
+#[tokio::test]
+async fn a_pending_trigger_can_expose_a_start_before_its_rollback() {
+  let replug = &["Available", "Preparing"][..];
+  for (before, after, correction) in [
+    (&[][..], &[][..], Some("Available")),
+    (&[], &["Faulted"], Some("Faulted")),
+    (&[], &["SuspendedEV", "Faulted"], None),
+    (&[], &["Available", "Preparing", "Faulted"], None),
+    (replug, &["Faulted"], None),
+  ] {
+    let mut station = registered_station_for(OcppVersion::V2_1);
+    station
+      .start_transaction(1, "driver".into(), false, None, true)
+      .unwrap();
+    station.boot_registration_status = BootRegistrationStatus::Pending;
+    for status in before {
+      station.set_connector_status(1, status, true).unwrap();
+    }
+    let message_id = sample_pending_status(&mut station, "Occupied").await;
+    station.handle_call_result(&message_id, &json!({})).unwrap();
+    for status in after {
+      station.set_connector_status(1, status, true).unwrap();
+    }
+    interrupt_registered_start(&mut station);
+    if let Some(expected) = correction {
+      let report = station.queue.pop_front().unwrap();
+      assert_eq!(report.payload["connectorStatus"], expected);
+    }
+    assert!(station.queue.is_empty(), "{before:?} then {after:?}");
+  }
+}
+
+#[test]
+fn a_repeat_of_the_same_wire_value_keeps_the_confirmation() {
+  let mut station = registered_station_for(OcppVersion::V2_1);
+  station.set_connector_status(1, "Preparing", true).unwrap();
+  station.begin_call_write("occupied".into());
+  station.handle_call_result("occupied", &json!({})).unwrap();
+
+  // Finishing and Preparing are both Occupied on the wire. The second
+  // report is already historical when sent, then the EV reconnects.
+  station.set_connector_status(1, "Finishing", true).unwrap();
+  station.set_connector_status(1, "Available", true).unwrap();
+  station.begin_call_write("repeat".into());
+  station.set_connector_status(1, "Preparing", true).unwrap();
+  station.handle_disconnect("lost repeated report");
+  station.set_connector_status(1, "Faulted", false).unwrap();
+  station.connected = true;
+  station.disconnected_at = None;
+  station.reconcile_reconnected_statuses();
+  station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
+  assert!(station.queue.is_empty());
+}
+
+#[test]
+fn a_settled_correction_cannot_replay_unrelated_offline_changes() {
+  for acknowledge_first in [false, true] {
+    let mut station = registered_station_for(OcppVersion::V2_1);
+    station.set_connector_status(1, "Occupied", true).unwrap();
+    station.set_connector_status(1, "Available", true).unwrap();
+    station.begin_call_write("history".into());
+    // Physical occupancy and confirmation can arrive in either order.
+    for acknowledge in [acknowledge_first, !acknowledge_first] {
+      if acknowledge {
+        station.handle_call_result("history", &json!({})).unwrap();
+      } else {
+        station.set_connector_status(1, "Preparing", true).unwrap();
+      }
+    }
+    station.handle_disconnect("discard queued changes");
+    station.set_connector_status(1, "Available", false).unwrap();
+    station.connected = true;
+    station.disconnected_at = None;
+    station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
+    assert!(station.queue.is_empty());
+
+    // Rolling back a later start cannot revive the old exposure either.
+    station
+      .start_transaction(1, "retry".into(), false, None, true)
+      .unwrap();
+    station.handle_disconnect("discard unsent start");
+    station.connected = true;
+    station.disconnected_at = None;
+    station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
+    assert!(station.queue.is_empty());
+  }
+}
+
 #[tokio::test]
 async fn offline_changes_start_from_the_status_at_disconnect() {
   for sent in [false, true] {
