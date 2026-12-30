@@ -4,7 +4,7 @@ use super::super::connector::ConnectorChange;
 use super::super::payloads::{
   StartTransactionV1_6Request, StopTransactionV1_6Request, to_value,
 };
-use super::super::types::{Authorization, StopState};
+use super::super::types::{Authorization, StopState, TransactionIdV1_6};
 use super::super::{
   ConnectorStatus, Engine, IdTokenType, LogLevel, OcppVersion, OutgoingAction,
   PendingContext, QueuedCall, REDACTED_SENSITIVE_VALUE, Result, StopReason,
@@ -76,7 +76,13 @@ impl Engine {
         credential_generation: 0,
         attempted_credential_generation: None,
         authorization: Authorization::Pending,
-        v1_6_transaction_id: None,
+        v1_6_transaction_id: if is_connected
+          && start_protocol == OcppVersion::V1_6
+        {
+          TransactionIdV1_6::Pending
+        } else {
+          TransactionIdV1_6::Unavailable
+        },
         remote_start_id,
         seq_no: 0,
         highest_attempted_seq_no: 0,
@@ -299,7 +305,7 @@ impl Engine {
     &mut self,
     connector: u16,
     local_tx_id: u64,
-    v1_6_tx_id: Option<i64>,
+    v1_6_tx_id: TransactionIdV1_6,
     token: &str,
     reason: Option<&str>,
     remote_stop: bool,
@@ -308,9 +314,7 @@ impl Engine {
       OutgoingAction::StopTransaction.as_str(),
     )?;
     let connector_state = self.connector_ref(connector)?;
-    if v1_6_tx_id.is_none()
-      && !self.has_pending_v1_6_start(connector, local_tx_id)
-    {
+    if v1_6_tx_id == TransactionIdV1_6::Unavailable {
       return Err(anyhow!(
         "Transaction on connector {connector} has no CSMS transaction ID \
         or pending StartTransaction request."
@@ -318,7 +322,7 @@ impl Engine {
     }
     // The queued snapshot preserves the stop time and meter reading. Its
     // temporary unknown ID is replaced before transmission after start ACK.
-    let tx_id = v1_6_tx_id.unwrap_or(-1);
+    let tx_id = v1_6_tx_id.assigned().unwrap_or(-1);
     let timestamp = now_timestamp();
     let stop_reason =
       if connector_state
@@ -384,23 +388,6 @@ impl Engine {
     })
   }
 
-  /// Checks for a matching 1.6 start whose reply can supply a transaction ID.
-  pub(in crate::simulator) fn has_pending_v1_6_start(
-    &self,
-    connector: u16,
-    local_tx_id: u64,
-  ) -> bool {
-    self.outstanding_calls().any(|call| {
-      matches!(
-        call.context,
-        PendingContext::StartTxV1_6 {
-          connector: target,
-          local_tx_id: transaction,
-        } if target == connector && transaction == local_tx_id
-      )
-    })
-  }
-
   /// Includes both a queued end and one already awaiting its response.
   pub(in crate::simulator) fn transaction_end_pending(
     &self,
@@ -412,12 +399,15 @@ impl Engine {
       .any(|call| call.context.stop_target() == Some((connector, local_tx_id)))
   }
 
-  /// Binds a stop's CSMS ID or records an attempted transaction event.
+  /// Resolves transaction-dependent payloads and records attempted events.
   pub(in crate::simulator) fn prepare_transaction_write(
     &mut self,
     call: &mut QueuedCall,
   ) -> Result<()> {
     match call.context {
+      PendingContext::TriggeredMeterValues { connector } => {
+        call.payload = self.triggered_meter_values_payload(connector)?;
+      }
       PendingContext::StopTxV1_6 {
         connector,
         local_tx_id,
@@ -426,6 +416,7 @@ impl Engine {
         let tx = self.transaction_mut(connector, local_tx_id)?;
         call.payload["transactionId"] = tx
           .v1_6_transaction_id
+          .assigned()
           .ok_or_else(|| anyhow!("The transaction has no CSMS ID."))?
           .into();
       }

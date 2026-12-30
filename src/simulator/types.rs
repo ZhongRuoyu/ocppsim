@@ -574,6 +574,27 @@ pub(super) enum StopState {
   Uncertain,
 }
 
+/// Tracks whether an OCPP 1.6 start can still supply a transaction ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TransactionIdV1_6 {
+  /// No start was submitted or the connection was lost before the reply.
+  Unavailable,
+  /// The start is queued or awaiting a response.
+  Pending,
+  /// The CSMS supplied the ID in its start response.
+  Assigned(i64),
+}
+
+impl TransactionIdV1_6 {
+  /// Returns the ID only after the CSMS has assigned it.
+  pub(super) fn assigned(self) -> Option<i64> {
+    match self {
+      Self::Assigned(id) => Some(id),
+      Self::Unavailable | Self::Pending => None,
+    }
+  }
+}
+
 /// Describes the decision on the current transaction credential.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Authorization {
@@ -612,8 +633,8 @@ pub(in crate::simulator) struct TransactionState {
   pub(in crate::simulator) attempted_credential_generation: Option<u64>,
   /// Authorization of the current credential.
   pub(super) authorization: Authorization,
-  /// Numeric ID returned by the CSMS in an OCPP 1.6 start response.
-  pub(in crate::simulator) v1_6_transaction_id: Option<i64>,
+  /// Availability of the numeric ID assigned by the OCPP 1.6 CSMS.
+  pub(super) v1_6_transaction_id: TransactionIdV1_6,
   /// CSMS identifier linking an OCPP 2.x remote start to this session.
   pub(in crate::simulator) remote_start_id: Option<i64>,
   /// Last transaction event sequence reserved at enqueue time.
@@ -640,7 +661,7 @@ pub(in crate::simulator) struct QueuedCall {
   pub(in crate::simulator) operation: Option<PendingOperation>,
   /// OCPP action name used in the CALL envelope.
   pub(in crate::simulator) action: String,
-  /// Serialized request body before framing.
+  /// Serialized request body, or null for a reading sampled at write time.
   pub(in crate::simulator) payload: Value,
   /// State needed to process the response or unwind the call.
   pub(in crate::simulator) context: PendingContext,
@@ -740,7 +761,12 @@ pub(in crate::simulator) enum PendingContext {
     /// Session to finish if it is still current.
     local_tx_id: u64,
   },
-  /// Meter samples that may depend on an earlier transaction start.
+  /// OCPP 1.6 connector report sampled independently of any start.
+  TriggeredMeterValues {
+    /// Connector supplying the current readings.
+    connector: u16,
+  },
+  /// Captured meter samples that may depend on an earlier transaction start.
   MeterValues {
     /// Connector supplying the samples.
     connector: u16,

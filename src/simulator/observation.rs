@@ -49,7 +49,7 @@ impl TransactionState {
       local_id: self.local_id,
       transaction_uid: (self.start_protocol != OcppVersion::V1_6)
         .then(|| self.transaction_uid.clone()),
-      csms_id: self.v1_6_transaction_id,
+      csms_id: self.v1_6_transaction_id.assigned(),
       remote_start_id: self.remote_start_id,
       authorization_accepted: self.authorization == Authorization::Accepted,
       deauthorized: self.authorization == Authorization::Denied,

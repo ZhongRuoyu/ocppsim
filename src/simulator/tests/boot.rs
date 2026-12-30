@@ -452,7 +452,7 @@ async fn triggered_connector_reports_require_room_for_the_whole_batch() {
       if protocol == OcppVersion::V1_6 {
         let first = u16::from(!controller);
         for (id, call) in (first..=2).zip(&station.queue) {
-          assert_eq!(call.payload["connectorId"], id);
+          assert_eq!(sampled_payload(&station, call)["connectorId"], id);
         }
       }
     }
@@ -574,6 +574,45 @@ async fn pending_registration_sends_only_explicitly_triggered_reports() {
     assert_eq!(simulator.queue[0].action, "Heartbeat");
     assert!(!simulator.queue[0].triggered_by_csms);
   }
+}
+
+#[tokio::test]
+async fn a_meter_trigger_waits_only_for_its_own_pending_start() {
+  let (mut write, _read, _server_write, _peer) = in_memory_ws_pair().await;
+  let mut station = registered_station();
+  let response =
+    trigger(&mut station, "TriggerMessage", "all", "MeterValues").await;
+  assert_eq!(response["status"], "Accepted");
+  // The start arrived after the trigger but before its first sample.
+  station
+    .start_transaction(1, "driver".into(), false, None, true)
+    .unwrap();
+  station.boot_registration_status = BootRegistrationStatus::Pending;
+  station.try_send_next(&mut write).await.unwrap();
+  let report = station.pending.as_ref().unwrap();
+  assert_eq!(report.call.action, "MeterValues");
+  assert_eq!(report.call.payload["connectorId"], 2);
+  let id = report.message_id.clone();
+  station.handle_call_result(&id, &json!({})).unwrap();
+  station.try_send_next(&mut write).await.unwrap();
+  assert!(station.pending.is_none());
+
+  station.boot_registration_status = BootRegistrationStatus::Accepted;
+  station.try_send_next(&mut write).await.unwrap();
+  let start = station.pending.as_ref().unwrap();
+  assert_eq!(start.call.action, "StartTransaction");
+  let id = start.message_id.clone();
+  station
+    .handle_call_result(
+      &id,
+      &json!({"transactionId":42, "idTagInfo":{"status":"Accepted"}}),
+    )
+    .unwrap();
+  station.try_send_next(&mut write).await.unwrap();
+  let report = &station.pending.as_ref().unwrap().call;
+  assert_eq!(report.action, "MeterValues");
+  assert_eq!(report.payload["connectorId"], 1);
+  assert_eq!(report.payload["transactionId"], 42);
 }
 
 #[tokio::test]

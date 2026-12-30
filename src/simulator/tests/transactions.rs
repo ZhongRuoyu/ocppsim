@@ -676,13 +676,17 @@ fn stop_timeouts_keep_the_session_for_retry_without_resuming_charging() {
 #[test]
 fn v1_6_meter_samples_resume_using_the_id_after_stop_rollback() {
   let mut station = pending_stop(OcppVersion::V1_6, None);
+  station
+    .send_meter_value(1, Measurand::EnergyActiveImportRegister, true)
+    .unwrap();
   station.enqueue_triggered_meter_values(1).unwrap();
   station
     .handle_call_error("stop", "GenericError", "")
     .unwrap();
-  station.enqueue_triggered_meter_values(1).unwrap();
+  // Only the local sample was captured while the stop was outstanding.
   assert!(station.queue[0].payload.get("transactionId").is_none());
-  assert_eq!(station.queue.back().unwrap().payload["transactionId"], 42);
+  let triggered = sampled_payload(&station, &station.queue[1]);
+  assert_eq!(triggered["transactionId"], 42);
 }
 
 #[test]
@@ -705,7 +709,7 @@ fn v1_6_samples_wait_for_the_last_stop_to_fail_before_reusing_the_id() {
       .handle_call_error("stop", "GenericError", "")
       .unwrap();
     station.enqueue_triggered_meter_values(1).unwrap();
-    let sample = &station.queue.back().unwrap().payload;
+    let sample = queued_payload(&station, "MeterValues");
     assert!(sample.get("transactionId").is_none());
 
     station.pending = Some(PendingCall {
@@ -717,8 +721,8 @@ fn v1_6_samples_wait_for_the_last_stop_to_fail_before_reusing_the_id() {
       .handle_call_error("retry", "GenericError", "")
       .unwrap();
     assert_eq!(station.connectors[&1].status(), expected);
-    station.enqueue_triggered_meter_values(1).unwrap();
-    assert_eq!(station.queue.back().unwrap().payload["transactionId"], 42);
+    let sample = queued_payload(&station, "MeterValues");
+    assert_eq!(sample["transactionId"], 42);
   }
 }
 
@@ -1119,7 +1123,7 @@ fn start_transaction_v1_6_ack_stores_remote_transaction_id() {
       .connectors
       .get(&1)
       .and_then(|state| state.transaction.as_ref())
-      .and_then(|tx| tx.v1_6_transaction_id),
+      .and_then(|tx| tx.v1_6_transaction_id.assigned()),
     Some(1234)
   );
   let status_payload = queued_payload(&simulator, "StatusNotification");
@@ -1933,10 +1937,17 @@ fn queued_samples_follow_their_start_and_unsent_starts_roll_back() {
   station
     .start_transaction(1, "driver".into(), false, None, true)
     .unwrap();
+  station
+    .send_meter_value(1, Measurand::EnergyActiveImportRegister, true)
+    .unwrap();
   station.enqueue_triggered_meter_values(1).unwrap();
   assert!(!station.queued_call_allowed(&station.queue[1]));
+  assert!(!station.queued_call_allowed(&station.queue[2]));
   station.set_v1_6_transaction_id(1, 1, 42).unwrap();
   assert_eq!(station.queue[1].payload["transactionId"], 42);
+  assert!(station.queued_call_allowed(&station.queue[2]));
+  let triggered = sampled_payload(&station, &station.queue[2]);
+  assert_eq!(triggered["transactionId"], 42);
 
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     let mut station = simulator_for_tests_with_protocol(protocol);

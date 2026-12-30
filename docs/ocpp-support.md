@@ -171,6 +171,11 @@ An explicit zero requests only the controller, despite the positive ID
 constraint in section 6.51.
 The simulator accepts the batch only if all reports fit in the queue.
 Meter reports cover physical connectors only.
+Both OCPP 1.6 trigger actions sample `MeterValues` just before sending.
+Each report waits for an outstanding start if it can supply the reading's
+transaction ID.
+If the start rolls back, the station still reports the connector's latest
+readings without the canceled transaction's ID or expired readings.
 
 The controller has its own `Available`, `Unavailable`, or `Faulted` status.
 Setting connector zero locally changes the controller independently.

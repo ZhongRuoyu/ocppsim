@@ -259,6 +259,32 @@ impl Sink<Message> for StalledSink {
 }
 
 #[tokio::test(start_paused = true)]
+async fn interrupted_starts_leave_no_meter_dependency_on_reconnect() {
+  for stalled in [false, true] {
+    let (mut write, _read, _tx, _rx) = in_memory_ws_pair().await;
+    let mut station = super::boot::registered_station();
+    station
+      .start_transaction(1, "driver".into(), false, None, true)
+      .unwrap();
+    if stalled {
+      let next = station.send_next_or_disconnect(&mut StalledSink).await;
+      assert!(next.is_none());
+    } else {
+      station.try_send_next(&mut write).await.unwrap();
+      station.handle_disconnect("Lost the start reply.");
+    }
+    station.connected = true;
+    assert!(station.connectors[&1].transaction.is_some());
+    assert!(station.stop_transaction(1, None, false, true).is_err());
+    station.enqueue_triggered_meter_values(1).unwrap();
+    station.try_send_next(&mut write).await.unwrap();
+    let report = &station.pending.as_ref().unwrap().call;
+    assert_eq!(report.action, "MeterValues");
+    assert!(report.payload.get("transactionId").is_none());
+  }
+}
+
+#[tokio::test(start_paused = true)]
 async fn interrupted_stop_writes_cannot_be_rolled_back_by_a_retry() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     let mut station = simulator_for_tests_with_protocol(protocol);

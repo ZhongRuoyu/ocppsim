@@ -2871,7 +2871,10 @@ async fn start_response_preserves_exact_transaction_id() {
     );
     station.handle_ws_text(frame, &mut write).await.unwrap();
     let transaction = station.connectors[&1].transaction.as_ref();
-    assert_eq!(transaction.and_then(|tx| tx.v1_6_transaction_id), expected);
+    assert_eq!(
+      transaction.and_then(|tx| tx.v1_6_transaction_id.assigned()),
+      expected
+    );
     assert_eq!(transaction.is_some(), expected.is_some());
   }
 }
@@ -3599,7 +3602,7 @@ async fn v1_6_denied_start_ends_the_assigned_transaction_once() {
         simulator.connectors[&1]
           .transaction
           .as_ref()
-          .and_then(|transaction| transaction.v1_6_transaction_id),
+          .and_then(|tx| tx.v1_6_transaction_id.assigned()),
         Some(123)
       );
       assert_eq!(

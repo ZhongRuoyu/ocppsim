@@ -87,7 +87,7 @@ pub(in crate::simulator) use types::{
 };
 use types::{
   EngineMessage, SecurityReconnectPlan, SimulatorConfig,
-  SimulatorConnectionConfig, WorkState,
+  SimulatorConnectionConfig, TransactionIdV1_6, WorkState,
 };
 
 /// Negotiated WebSocket over either plain TCP or TLS.
@@ -1655,7 +1655,7 @@ impl Engine {
       queue.push_front(call);
     }
     if let Some(pending) = self.pending.take() {
-      self.mark_stop_uncertain(&pending.call.context);
+      self.interrupt_transaction_call(&pending.call.context);
       queue.push_front(pending.call);
     }
     if self.boot_registration_status == BootRegistrationStatus::AwaitingResponse
@@ -1774,7 +1774,7 @@ impl Engine {
       )
       .await
     {
-      self.mark_stop_uncertain(&call.context);
+      self.interrupt_transaction_call(&call.context);
       if let Some(operation) = &call.operation {
         self.publish_state();
         let kind = error
@@ -1802,8 +1802,8 @@ impl Engine {
 
   /// Allows CSMS-triggered reports during Pending without releasing local work.
   fn queued_call_allowed(&self, call: &QueuedCall) -> bool {
-    // A CSMS trigger can bypass the registration gate, but its meter report
-    // must still wait for the transaction ID assigned to the sample.
+    // A captured sample belongs to its original transaction. A connector
+    // trigger can also depend on a start queued after the trigger itself.
     if matches!(
       call.context,
       PendingContext::MeterValues {
@@ -1811,6 +1811,13 @@ impl Engine {
         ..
       }
     ) {
+      return false;
+    }
+    if let PendingContext::TriggeredMeterValues { connector } = call.context
+      && self
+        .v1_6_meter_transaction(connector)
+        .is_some_and(|tx| tx.v1_6_transaction_id == TransactionIdV1_6::Pending)
+    {
       return false;
     }
     // During Pending a trigger may pass ordinary updates, but the
@@ -1909,6 +1916,7 @@ impl Engine {
       | PendingContext::Authorize { .. }
       | PendingContext::RemoteStartAuthorizeV1_6 { .. }
       | PendingContext::StatusNotification { .. }
+      | PendingContext::TriggeredMeterValues { .. }
       | PendingContext::MeterValues { .. } => Ok(()),
       PendingContext::SecurityEventNotification { event_id } => {
         self.retry_security_event_notification(*event_id);

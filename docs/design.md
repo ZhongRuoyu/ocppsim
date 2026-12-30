@@ -124,8 +124,9 @@ semantics documented in [`ocpp-support.md`](ocpp-support.md).
 ## State And Workflows
 
 The simulator keeps protocol-neutral state where possible.
-Outbound workflow methods translate that state into version-specific OCPP
-payloads at enqueue time.
+Outbound workflow methods usually build OCPP payloads at enqueue time.
+An OCPP 1.6 meter trigger reserves a queue slot for the connector and samples
+its readings and applicable transaction ID just before transmission.
 OCPP 1.6 uses `StartTransaction` and `StopTransaction`; OCPP 2.0.1 and OCPP
 2.1 use `TransactionEvent`.
 Transaction workflows keep enough pending context to roll back, finish, or
@@ -134,9 +135,10 @@ advance local state after the corresponding CSMS response, error, or timeout.
 An OCPP 1.6 stop queued before `StartTransaction.conf` retains the meter reading
 and timestamp from the local stop.
 Its transaction ID is resolved from the start response before transmission.
-A meter report sampled during the start also retains its original reading and
+A local sample taken during the start also retains its original reading and
 timestamp, and receives the CSMS transaction ID when the start is acknowledged.
-If the start rolls back, dependent queued stops and meter reports are discarded.
+If the start rolls back, dependent stops and local samples are discarded.
+Accepted meter triggers can still report the connector's current readings.
 Disconnecting rolls back starts that were still in the outbound queue.
 An online stop requires an assigned CSMS transaction ID or an outstanding
 `StartTransaction` request.

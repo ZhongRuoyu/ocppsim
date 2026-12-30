@@ -145,8 +145,18 @@ fn queued_payload(simulator: &Engine, action: &str) -> Value {
     .queue
     .iter()
     .find(|call| call.action == action)
-    .map(|call| call.payload.clone())
+    .map(|call| sampled_payload(simulator, call))
     .expect("queued action")
+}
+
+/// Resolves a connector reading at the point the test examines the report.
+fn sampled_payload(simulator: &Engine, call: &super::QueuedCall) -> Value {
+  match call.context {
+    PendingContext::TriggeredMeterValues { connector } => {
+      simulator.triggered_meter_values_payload(connector).unwrap()
+    }
+    _ => call.payload.clone(),
+  }
 }
 
 fn schema_path(schema_dir: &str, file_name: &str) -> String {

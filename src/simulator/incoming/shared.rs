@@ -232,6 +232,7 @@ impl Engine {
         let matches = match self.config.protocol {
           OcppVersion::V1_6 => transaction_id.is_none_or(|id| {
             tx.v1_6_transaction_id
+              .assigned()
               .is_some_and(|current| payload_integer(id) == Some(current))
           }),
           OcppVersion::V2_0_1 | OcppVersion::V2_1 => transaction_id

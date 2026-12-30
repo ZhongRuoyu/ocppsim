@@ -14,7 +14,7 @@ use super::super::payloads::{
   StatusPayload, TransactionEvent_V2_X_Request, TransactionInfoPayload,
   to_value,
 };
-use super::super::types::{StatusReport, StopState};
+use super::super::types::{StatusReport, StopState, TransactionIdV1_6};
 use super::super::{
   BootReason, ConfigurationKey, ConnectorStatus, Engine, IdTokenType, LogLevel,
   OcppVersion, OutgoingAction, PendingContext, QueuedCall, ReadingContext,
@@ -544,36 +544,68 @@ impl Engine {
     );
   }
 
-  /// Queues all known readings for a connector in response to a CSMS trigger.
+  /// Reserves a connector report in response to a CSMS trigger.
   pub(in crate::simulator) fn enqueue_triggered_meter_values(
     &mut self,
     connector: u16,
   ) -> Result<()> {
+    let state = self.connector_ref(connector)?;
+    if self.config.protocol == OcppVersion::V1_6 {
+      // A trigger requests the connector's latest readings (1.6 section
+      // 5.17). A provisional transaction can disappear before the write.
+      return self.try_enqueue_call(
+        OutgoingAction::MeterValues.as_str(),
+        Value::Null,
+        PendingContext::TriggeredMeterValues { connector },
+      );
+    }
+    let readings = state.meter_values.for_protocol(self.config.protocol);
+    self.enqueue_meter_values(connector, &readings, ReadingContext::Trigger)
+  }
+
+  /// Selects the OCPP 1.6 session active at the time of a reading.
+  /// A local stop closes the interval even before the start is acknowledged.
+  pub(in crate::simulator) fn v1_6_meter_transaction(
+    &self,
+    connector: u16,
+  ) -> Option<&TransactionState> {
+    if self.config.protocol != OcppVersion::V1_6 {
+      return None;
+    }
+    let tx = self.connectors.get(&connector)?.transaction.as_ref()?;
+    (tx.stop == StopState::Idle).then_some(tx)
+  }
+
+  /// Samples the connector and its applicable transaction ID together.
+  pub(in crate::simulator) fn triggered_meter_values_payload(
+    &self,
+    connector: u16,
+  ) -> Result<Value> {
     let readings = self
       .connector_ref(connector)?
       .meter_values
       .for_protocol(self.config.protocol);
-    self.enqueue_meter_values(connector, &readings, ReadingContext::Trigger)
+    Ok(self.meter_values_payload(
+      connector,
+      self.v1_6_meter_transaction(connector),
+      &readings,
+      ReadingContext::Trigger,
+    ))
   }
 
-  /// Enqueues selected readings in a protocol-specific `MeterValues` request.
-  pub(in crate::simulator) fn enqueue_meter_values(
-    &mut self,
+  /// Formats the readings and transaction ID at the time of sampling.
+  fn meter_values_payload(
+    &self,
     connector: u16,
+    transaction: Option<&TransactionState>,
     readings: &[MeterReading],
     context: ReadingContext,
-  ) -> Result<()> {
-    let state = self.connector_ref(connector)?;
+  ) -> Value {
     let timestamp = now_timestamp();
-    // The stop captures the end of the transaction even if the start has
-    // yet to supply its ID. Decide which samples belong to it at capture.
-    let transaction = state.transaction.as_ref().filter(|tx| {
-      self.config.protocol == OcppVersion::V1_6 && tx.stop == StopState::Idle
-    });
-    let payload = match self.config.protocol {
+    match self.config.protocol {
       OcppVersion::V1_6 => Self::meter_values_v1_6_payload(
         connector,
-        transaction.and_then(|tx| tx.v1_6_transaction_id),
+        transaction.and_then(|tx| tx.v1_6_transaction_id.assigned()),
         readings,
         &timestamp,
         context,
@@ -583,11 +615,22 @@ impl Engine {
           connector, readings, &timestamp, context,
         )
       }
-    };
+    }
+  }
+
+  /// Captures a sample and its dependency on any outstanding start.
+  pub(super) fn enqueue_meter_values(
+    &mut self,
+    connector: u16,
+    readings: &[MeterReading],
+    context: ReadingContext,
+  ) -> Result<()> {
+    let transaction = self.v1_6_meter_transaction(connector);
+    let payload =
+      self.meter_values_payload(connector, transaction, readings, context);
     let pending_start = transaction.and_then(|tx| {
-      (tx.v1_6_transaction_id.is_none()
-        && self.has_pending_v1_6_start(connector, tx.local_id))
-      .then_some(tx.local_id)
+      (tx.v1_6_transaction_id == TransactionIdV1_6::Pending)
+        .then_some(tx.local_id)
     });
     self.try_enqueue_call(
       OutgoingAction::MeterValues.as_str(),

@@ -4,7 +4,7 @@ use super::super::connector::{ConnectorPhase, TransactionEnd};
 use super::super::security::validate_configured_connection;
 use super::super::types::{
   Authorization, SecurityProfileFallback, SecurityReconnectPlan,
-  SimulatorConfig, StopState,
+  SimulatorConfig, StopState, TransactionIdV1_6,
 };
 use super::super::{
   ConfigurationKey, ConfigurationOrigin, ConnectorState, ConnectorStatus,
@@ -550,7 +550,7 @@ impl Engine {
     transaction_id: i64,
   ) -> Result<()> {
     let tx = self.transaction_mut(connector, local_tx_id)?;
-    tx.v1_6_transaction_id = Some(transaction_id);
+    tx.v1_6_transaction_id = TransactionIdV1_6::Assigned(transaction_id);
     // Only samples taken before a local stop depend on this start.
     for call in &mut self.queue {
       if let PendingContext::MeterValues {
@@ -633,6 +633,24 @@ impl Engine {
     self.clear_transaction(connector, TransactionEnd::Stopped)
   }
 
+  /// Retains an attempted start across disconnects without waiting for an
+  /// ID that can no longer arrive. A stop may already have taken effect.
+  pub(in crate::simulator) fn interrupt_transaction_call(
+    &mut self,
+    context: &PendingContext,
+  ) {
+    if let PendingContext::StartTxV1_6 {
+      connector,
+      local_tx_id,
+    } = *context
+      && let Ok(tx) = self.transaction_mut(connector, local_tx_id)
+    {
+      tx.v1_6_transaction_id = TransactionIdV1_6::Unavailable;
+    } else {
+      self.mark_stop_uncertain(context);
+    }
+  }
+
   /// Preserves uncertainty across retries that cannot resolve the first stop.
   pub(in crate::simulator) fn mark_stop_uncertain(
     &mut self,
@@ -682,7 +700,7 @@ impl Engine {
   ) -> Option<u16> {
     self.connectors.iter().find_map(|(connector, state)| {
       state.transaction.as_ref().and_then(|tx| {
-        if tx.v1_6_transaction_id == Some(transaction_id) {
+        if tx.v1_6_transaction_id.assigned() == Some(transaction_id) {
           Some(*connector)
         } else {
           None

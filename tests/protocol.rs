@@ -4985,12 +4985,62 @@ async fn denied_start_preserves_earlier_reports_and_corrects_the_phase() {
 }
 
 #[tokio::test]
+async fn v1_6_meter_triggers_survive_a_failed_start() {
+  let mut peer = Csms::connect(OcppVersion::V1_6, 3).await;
+  let mut start = peer.handle.start_transaction(1, "driver").unwrap();
+  let request = peer.call("StartTransaction").await;
+  let soc = MeterUpdate::Set(MeterReading::soc(75.5).unwrap());
+  let mut local = peer.handle.send_meter_with_update(1, soc).unwrap();
+  peer.wait_queued(local.id()).await;
+  for action in ["TriggerMessage", "ExtendedTriggerMessage"] {
+    peer
+      .send(json!([2, action, action, {"requestedMessage":"MeterValues"}]))
+      .await;
+    assert_eq!(peer.response(action).await["status"], "Accepted");
+  }
+  peer.update_energy().await;
+  peer
+    .send(json!([4, request[1], "GenericError", "", {}]))
+    .await;
+  let error = start.wait_for(DEADLINE).await.unwrap().unwrap_err();
+  assert_eq!(error.kind(), ErrorKind::Protocol);
+  let error = wait_operation(&mut local).await.unwrap_err();
+  assert_eq!(error.kind(), ErrorKind::Interrupted);
+  assert_eq!(error.delivery(), Delivery::NotSent);
+
+  // The connector register survives rollback. The session's SoC expires.
+  for _ in 0..2 {
+    let report = peer.frame().await;
+    assert_eq!(report[2], "MeterValues");
+    assert_eq!(report[3]["connectorId"], 1);
+    assert!(report[3].get("transactionId").is_none());
+    let samples = report[3]["meterValue"][0]["sampledValue"]
+      .as_array()
+      .unwrap();
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0]["context"], "Trigger");
+    assert_eq!(samples[0]["measurand"], "Energy.Active.Import.Register");
+    assert_eq!(samples[0]["value"], "12000");
+    peer.reply(&report, json!({})).await;
+  }
+  peer.expect_status_report("Available").await;
+  peer.finish().await;
+}
+
+#[tokio::test]
 async fn v1_6_only_samples_before_a_queued_stop_receive_the_start_id() {
   let mut peer = Csms::connect(OcppVersion::V1_6, 100).await;
   let mut start = peer.handle.start_transaction(1, "driver").unwrap();
   let request = peer.call("StartTransaction").await;
   let sample = |wh| MeterUpdate::Set(MeterReading::energy(wh));
   let first = peer.handle.send_meter_with_update(1, sample(10)).unwrap();
+  peer.wait_queued(first.id()).await;
+  peer
+    .send(json!([2, "trigger", "TriggerMessage", {
+      "requestedMessage":"MeterValues", "connectorId":1
+    }]))
+    .await;
+  assert_eq!(peer.response("trigger").await["status"], "Accepted");
   let stop = peer.handle.stop_transaction(1, None).unwrap();
   let last = peer.handle.send_meter_with_update(1, sample(20)).unwrap();
   peer.wait_queued(last.id()).await;
@@ -4999,6 +5049,13 @@ async fn v1_6_only_samples_before_a_queued_stop_receive_the_start_id() {
     .await;
   start.wait_for(DEADLINE).await.unwrap().unwrap();
   let (_, first) = peer.exchange(first, "MeterValues", json!({})).await;
+  // The trigger preceded the stop, but its reading was taken afterwards.
+  let triggered = peer.call("MeterValues").await;
+  assert!(triggered[3].get("transactionId").is_none());
+  let reading = &triggered[3]["meterValue"][0]["sampledValue"][0];
+  assert_eq!(reading["value"], "20");
+  assert_eq!(reading["context"], "Trigger");
+  peer.reply(&triggered, json!({})).await;
   let (_, stop) = peer.exchange(stop, "StopTransaction", json!({})).await;
   let (_, last) = peer.exchange(last, "MeterValues", json!({})).await;
   assert_eq!(first[3]["transactionId"], 42);
