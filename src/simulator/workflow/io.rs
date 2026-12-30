@@ -2,9 +2,10 @@
 
 use super::super::{
   Diagnostic, DisconnectRequested, Duration, Engine, EngineMessage,
-  HeartbeatTask, LogLevel, Message, MissedTickBehavior, OcppErrorCode, Result,
-  SinkExt, Value, WorkState, WsError, WsMessageSink, build_call_error,
-  build_call_result, build_call_result_error, json, sanitized_trace_frame_text,
+  HeartbeatTask, Instant, LogLevel, Message, MissedTickBehavior, OcppErrorCode,
+  QueuedCall, Result, SinkExt, Value, WorkState, WsError, WsMessageSink,
+  build_call, build_call_error, build_call_result, build_call_result_error,
+  json, sanitized_trace_frame_text,
 };
 use crate::ocpp::{checked_error_description, validate_heartbeat_interval};
 
@@ -154,7 +155,7 @@ impl Engine {
       .await
   }
 
-  /// Sends raw text over WebSocket and logs either summary or full frame.
+  /// Sends a reply and publishes the resulting state before its observation.
   pub(in crate::simulator) async fn send_text(
     &mut self,
     write: &mut impl WsMessageSink,
@@ -165,21 +166,69 @@ impl Engine {
     self
       .send_ws_message(write, Message::Text(text.clone().into()))
       .await?;
-    // Outgoing calls carry their operation context at the queue boundary.
     if self.observations.is_some()
       && let Ok(frame) = crate::ocpp::parse_frame(&text)
-      && !matches!(frame, crate::ocpp::OcppFrame::Call { .. })
     {
       // An outgoing reply can acknowledge a change made by its handler.
       self.publish_state();
       self.observe_frame(crate::simulator::events::Direction::Outgoing, &frame);
     }
+    self.log_sent_text(level, &text, summary);
+    Ok(())
+  }
+
+  /// Submits the selected CALL and flushes it under one write deadline.
+  pub(in crate::simulator) async fn send_call_frame(
+    &mut self,
+    write: &mut impl WsMessageSink,
+    call: QueuedCall,
+  ) -> Result<()> {
+    use tokio_tungstenite::tungstenite::Utf8Bytes;
+    use tokio_tungstenite::tungstenite::error::ProtocolError;
+
+    let message_id = self.next_message_id();
+    let text =
+      Utf8Bytes::from(build_call(&message_id, &call.action, &call.payload));
+    // Keep the CALL in engine state across both waits. Disconnect and
+    // task cancellation unwind queued and attempted calls differently.
+    self.queue.push_front(call);
+    self
+      .finish_ws_write(async |engine| {
+        std::future::poll_fn(|cx| write.poll_ready_unpin(cx)).await?;
+        let result = write.start_send_unpin(Message::Text(text.clone()));
+        // Tungstenite refuses these frames before buffering them. An I/O
+        // error during submission can already have exposed part of a CALL.
+        if matches!(
+          result,
+          Err(
+            WsError::WriteBufferFull(_)
+              | WsError::AlreadyClosed
+              | WsError::Protocol(ProtocolError::SendAfterClosing)
+          )
+        ) {
+          return result;
+        }
+        engine.begin_call_write(message_id);
+        result?;
+        write.flush().await
+      })
+      .await?;
+    let pending = self.pending.as_mut().expect("submitted CALL");
+    // The response deadline starts only once the frame has flushed.
+    pending.sent_at = Instant::now();
+    let summary =
+      format!("CALL {} {}", pending.message_id, pending.call.action);
+    self.log_sent_text(LogLevel::Tx, &text, summary);
+    Ok(())
+  }
+
+  /// Logs a flushed frame at the configured level of detail.
+  fn log_sent_text(&self, level: LogLevel, text: &str, summary: String) {
     if self.config.trace_frames {
-      self.log_trace(level, sanitized_trace_frame_text(&text));
+      self.log_trace(level, sanitized_trace_frame_text(text));
     } else {
       self.log(level, summary);
     }
-    Ok(())
   }
 
   /// Flushes one WebSocket message within the configured request deadline.
@@ -187,20 +236,24 @@ impl Engine {
   /// A timeout can interrupt a partial write, so callers must discard the
   /// connection instead of retrying this message on the same transport.
   pub(in crate::simulator) async fn send_ws_message(
-    &self,
+    &mut self,
     write: &mut impl WsMessageSink,
     message: Message,
   ) -> Result<()> {
-    self.finish_ws_write(write.send(message)).await
+    self
+      .finish_ws_write(async |_| write.send(message).await)
+      .await
   }
 
   /// Bounds a frame write or a flush of Tungstenite's queued close reply.
   pub(in crate::simulator) async fn finish_ws_write(
-    &self,
-    write: impl Future<Output = Result<(), WsError>>,
+    &mut self,
+    write: impl AsyncFnOnce(&mut Self) -> Result<(), WsError>,
   ) -> Result<()> {
-    let write = tokio::time::timeout(self.config.request_timeout, write);
-    let result = if let Some(mut interrupt) = self.interrupt_write.clone() {
+    let timeout = self.config.request_timeout;
+    let interrupt = self.interrupt_write.clone();
+    let write = tokio::time::timeout(timeout, write(self));
+    let result = if let Some(mut interrupt) = interrupt {
       // Prefer a ready write so a healthy connection sends its close frame.
       // A stalled write may be partial and the connection must be discarded.
       tokio::select! {
@@ -216,7 +269,7 @@ impl Engine {
         crate::ErrorKind::Timeout,
         format!(
           "WebSocket write timed out after {}s.",
-          self.config.request_timeout.as_secs_f64()
+          timeout.as_secs_f64()
         ),
       )
     })??;
@@ -224,7 +277,7 @@ impl Engine {
   }
 
   /// Allocates the next monotonic local OCPP message ID.
-  pub(in crate::simulator) fn next_message_id(&mut self) -> String {
+  fn next_message_id(&mut self) -> String {
     let message_id = format!("m{}", self.next_message_id);
     self.next_message_id = self.next_message_id.saturating_add(1);
     message_id

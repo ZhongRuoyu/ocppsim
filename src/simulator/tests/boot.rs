@@ -730,7 +730,7 @@ async fn replaying_a_remote_start_cannot_reuse_a_triggered_sequence() {
   }
 }
 
-async fn start_online_transaction(
+pub(super) async fn start_online_transaction(
   simulator: &mut Engine,
   write: &mut impl crate::simulator::WsMessageSink,
 ) {
@@ -990,7 +990,7 @@ pub(super) fn registered_station() -> Engine {
 }
 
 /// Acknowledges every initial status for the selected version.
-fn registered_station_for(protocol: OcppVersion) -> Engine {
+pub(super) fn registered_station_for(protocol: OcppVersion) -> Engine {
   let mut station = simulator_for_tests_with_protocol(protocol);
   station.connected = true;
   station.enqueue_all_status_notifications().unwrap();

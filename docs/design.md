@@ -62,7 +62,12 @@ An explicit CSMS refusal enters `Rejected` and follows the interval in the
 response.
 All WebSocket writes, including pong and close frames, use the same configured
 request deadline.
-A write timeout discards the connection because the frame may be partly sent.
+A CALL stays queued while the WebSocket waits for readiness.
+If that wait fails or the WebSocket refuses the frame before buffering it,
+disconnect recovery treats the request as unsent.
+Once submission may have exposed bytes to the peer, an interrupted write
+leaves delivery uncertain.
+The response deadline starts after the frame has flushed.
 Application shutdown allows one second for graceful closure, then cancels and
 joins the simulator task; dropping its heartbeat task cancels the ticker.
 Start and stop transaction requests keep enough pending context to roll back or

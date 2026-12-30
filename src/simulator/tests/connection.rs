@@ -8,7 +8,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
-use tokio_tungstenite::tungstenite::protocol::Role;
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, accept_hdr_async};
 
 use super::*;
@@ -214,17 +214,55 @@ async fn handshake_deadline_is_not_reset_by_incoming_commands() {
 pub(super) async fn initial_connection(
   listener: &TcpListener,
 ) -> (Connection, TcpStream) {
+  connection_with_config(listener, WebSocketConfig::default()).await
+}
+
+async fn connection_with_config(
+  listener: &TcpListener,
+  config: WebSocketConfig,
+) -> (Connection, TcpStream) {
   let address = listener.local_addr().unwrap();
   let client = TcpStream::connect(address).await.unwrap();
   let (server, _) = listener.accept().await.unwrap();
   let stream = WebSocketStream::from_raw_socket(
     MaybeTlsStream::Plain(client),
     Role::Client,
-    None,
+    Some(config),
   )
   .await;
-  let (write, read) = stream.split();
-  (Connection { write, read }, server)
+  (Box::new(stream), server)
+}
+
+#[tokio::test]
+async fn a_refused_websocket_frame_leaves_the_start_unsent() {
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  // Force Tungstenite to refuse the CALL before writing any bytes.
+  let config = WebSocketConfig::default()
+    .write_buffer_size(0)
+    .max_write_buffer_size(1);
+  let (connection, mut server) =
+    connection_with_config(&listener, config).await;
+  let mut connection = Some(connection);
+  let mut station = super::boot::registered_station();
+  station
+    .start_transaction(1, "driver".into(), false, None, true)
+    .unwrap();
+  let (_commands, mut queue) = mpsc::unbounded_channel();
+  let mut tick = tokio::time::interval(Duration::from_secs(1));
+  crate::simulator::handle_connected_loop_step(
+    &mut station,
+    &mut queue,
+    &mut tick,
+    &mut connection,
+  )
+  .await;
+  assert!(connection.is_none());
+  let received = timeout(TEST_DEADLINE, server.read(&mut [0]))
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(received, 0);
+  assert!(station.connectors[&1].transaction.is_none());
 }
 
 #[tokio::test]

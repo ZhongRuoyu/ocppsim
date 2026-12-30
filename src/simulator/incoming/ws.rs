@@ -58,7 +58,7 @@ impl Engine {
           format!("Connection closed by CSMS: {reason}"),
         );
         // Tungstenite queues the close reply when it reads the peer's frame.
-        self.finish_ws_write(write.flush()).await?;
+        self.finish_ws_write(async |_| write.flush().await).await?;
         return Ok(true);
       }
       Message::Ping(payload) => {

@@ -4,10 +4,12 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use futures_util::Sink;
 use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::{Error, Message};
 
 use super::ws_lifecycle::in_memory_ws_pair;
 use super::*;
+use crate::simulator::EngineTask;
 use crate::simulator::events::Publisher;
 use crate::{EventKind, Observations, SimulatorHandle, Snapshot};
 #[cfg(feature = "terminal")]
@@ -227,27 +229,76 @@ async fn profile_switch_publishes_the_complete_target_at_the_first_event() {
   }
 }
 
-struct StalledSink;
+use BlockedSink::{
+  ClosedOnReady, ClosedOnSend, FullOnFlush, FullOnSend, NotReady,
+  SendAfterClosing, StalledFlush, WriteError,
+};
 
-impl Sink<Message> for StalledSink {
+#[derive(Debug)]
+enum BlockedSink {
+  NotReady,
+  ClosedOnReady,
+  ClosedOnSend,
+  SendAfterClosing,
+  FullOnSend,
+  WriteError,
+  FullOnFlush(Option<Message>),
+  StalledFlush,
+  Delayed {
+    wait: Pin<Box<tokio::time::Sleep>>,
+    flush: Duration,
+  },
+}
+
+impl Sink<Message> for BlockedSink {
   type Error = Error;
 
   fn poll_ready(
     self: Pin<&mut Self>,
-    _cx: &mut Context<'_>,
+    cx: &mut Context<'_>,
   ) -> Poll<Result<(), Self::Error>> {
-    Poll::Ready(Ok(()))
+    match self.get_mut() {
+      Self::NotReady => Poll::Pending,
+      Self::ClosedOnReady => Poll::Ready(Err(Error::AlreadyClosed)),
+      Self::Delayed { wait, .. } => wait.as_mut().poll(cx).map(Ok),
+      _ => Poll::Ready(Ok(())),
+    }
   }
 
-  fn start_send(self: Pin<&mut Self>, _item: Message) -> Result<(), Error> {
-    Ok(())
+  fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Error> {
+    match self.get_mut() {
+      Self::ClosedOnSend => Err(Error::AlreadyClosed),
+      Self::SendAfterClosing => {
+        Err(Error::Protocol(ProtocolError::SendAfterClosing))
+      }
+      Self::FullOnSend => Err(Error::WriteBufferFull(Box::new(item))),
+      Self::WriteError => Err(Error::Io(std::io::ErrorKind::BrokenPipe.into())),
+      Self::FullOnFlush(buffer) => {
+        *buffer = Some(item);
+        Ok(())
+      }
+      Self::Delayed { wait, flush } => {
+        *wait = Box::pin(tokio::time::sleep(*flush));
+        Ok(())
+      }
+      Self::StalledFlush => Ok(()),
+      _ => panic!("sink was never ready"),
+    }
   }
 
   fn poll_flush(
     self: Pin<&mut Self>,
-    _cx: &mut Context<'_>,
+    cx: &mut Context<'_>,
   ) -> Poll<Result<(), Self::Error>> {
-    Poll::Pending
+    match self.get_mut() {
+      Self::FullOnFlush(buffer) => {
+        let item = buffer.take().expect("flush follows submission");
+        Poll::Ready(Err(Error::WriteBufferFull(Box::new(item))))
+      }
+      Self::StalledFlush => Poll::Pending,
+      Self::Delayed { wait, .. } => wait.as_mut().poll(cx).map(Ok),
+      _ => panic!("sink never accepted a frame"),
+    }
   }
 
   fn poll_close(
@@ -255,6 +306,191 @@ impl Sink<Message> for StalledSink {
     _cx: &mut Context<'_>,
   ) -> Poll<Result<(), Self::Error>> {
     Poll::Pending
+  }
+}
+
+/// Dispatches a start through the public API and holds it before the write.
+async fn queued_start(
+  protocol: OcppVersion,
+  sink: &mut BlockedSink,
+) -> (EngineTask, Observations, crate::StartTransactionOperation) {
+  let mut station = super::boot::registered_station_for(protocol);
+  let (publisher, observations, _) = Publisher::new(protocol);
+  station.initialize_observations(publisher);
+  let (commands, mut queue) = mpsc::unbounded_channel();
+  let (interrupt, _) = tokio::sync::watch::channel(None);
+  let handle = SimulatorHandle::new(commands, interrupt, observations.clone());
+  let start = handle.start_transaction(1, "driver").unwrap();
+  station
+    .handle_connected_command(queue.try_recv().unwrap(), sink)
+    .await
+    .unwrap();
+  let owner = EngineTask {
+    commands: queue,
+    simulator: station,
+  };
+  (owner, observations, start)
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_receipts_distinguish_unsent_and_uncertain_writes() {
+  use crate::{Delivery, ErrorKind};
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for (mut sink, kind, delivery) in [
+      (NotReady, ErrorKind::Timeout, Delivery::NotSent),
+      (ClosedOnReady, ErrorKind::Interrupted, Delivery::NotSent),
+      (ClosedOnSend, ErrorKind::Interrupted, Delivery::NotSent),
+      (SendAfterClosing, ErrorKind::Interrupted, Delivery::NotSent),
+      (FullOnSend, ErrorKind::Interrupted, Delivery::NotSent),
+      (WriteError, ErrorKind::Interrupted, Delivery::Uncertain),
+      (
+        FullOnFlush(None),
+        ErrorKind::Interrupted,
+        Delivery::Uncertain,
+      ),
+      (StalledFlush, ErrorKind::Timeout, Delivery::Uncertain),
+    ] {
+      let (mut owner, observations, mut start) =
+        queued_start(protocol, &mut sink).await;
+      let station = &mut owner.simulator;
+      let before = observations.snapshot();
+      let tx = before.connectors[&1].transaction.as_ref().unwrap();
+      // Observe the state at completion, before the engine can do more work.
+      let capture = Arc::new(CaptureSnapshot(observations, OnceLock::new()));
+      let waker = Waker::from(capture.clone());
+      let mut receipt = std::pin::pin!(start.wait());
+      assert!(
+        receipt
+          .as_mut()
+          .poll(&mut Context::from_waker(&waker))
+          .is_pending()
+      );
+      assert!(station.send_next_or_disconnect(&mut sink).await.is_none());
+      let error = receipt.await.unwrap_err();
+      assert_eq!(error.kind(), kind);
+      assert_eq!(error.delivery(), delivery, "{protocol:?} {sink:?}");
+      let attempted = delivery == Delivery::Uncertain;
+      assert_eq!(error.message_id(), attempted.then_some("m1"));
+      let uid = tx.transaction_uid.as_deref().filter(|_| attempted);
+      assert_eq!(error.transaction_uid(), uid);
+      let snapshot = capture.1.get().unwrap();
+      assert_eq!(snapshot.connection, crate::ConnectionState::Disconnected);
+      assert_eq!(snapshot.connectors[&1].transaction.is_some(), attempted);
+      assert!(snapshot.pending.is_none());
+      assert_eq!(snapshot.queue_depth, 0);
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn readiness_and_flush_share_a_deadline_before_the_response_timer() {
+  for (ready, flush, written) in [(20, 20, false), (10, 15, true)] {
+    let mut sink = BlockedSink::Delayed {
+      wait: Box::pin(tokio::time::sleep(Duration::from_secs(ready))),
+      flush: Duration::from_secs(flush),
+    };
+    let (mut owner, _, mut start) =
+      queued_start(OcppVersion::V2_1, &mut sink).await;
+    let station = &mut owner.simulator;
+    station.config.request_timeout = Duration::from_secs(30);
+    let next = station.send_next_or_disconnect(&mut sink).await;
+    assert_eq!(next.is_some(), written);
+    if written {
+      // A slow successful write still leaves the full response interval.
+      tokio::time::advance(Duration::from_secs(29)).await;
+      station.check_pending_timeout();
+      assert!(station.pending.is_some());
+      tokio::time::advance(Duration::from_secs(1)).await;
+      station.check_pending_timeout();
+      assert!(station.pending.is_none());
+    }
+    let error = start.wait().await.unwrap_err();
+    assert_eq!(error.kind(), crate::ErrorKind::Timeout);
+    assert_eq!(error.delivery(), crate::Delivery::Uncertain);
+  }
+}
+
+#[tokio::test]
+async fn task_cancellation_rolls_back_only_unsubmitted_starts() {
+  for mut sink in [NotReady, StalledFlush] {
+    let (mut owner, observations, mut start) =
+      queued_start(OcppVersion::V2_1, &mut sink).await;
+    {
+      let send = owner.simulator.send_next_or_disconnect(&mut sink);
+      tokio::pin!(send);
+      assert!(futures_util::poll!(&mut send).is_pending());
+    }
+    drop(owner);
+    let error = start.wait().await.unwrap_err();
+    let snapshot = observations.snapshot();
+    if matches!(sink, NotReady) {
+      assert_eq!(error.delivery(), crate::Delivery::NotSent);
+      assert!(snapshot.connectors[&1].transaction.is_none());
+    } else {
+      assert_eq!(error.delivery(), crate::Delivery::Uncertain);
+      assert!(snapshot.connectors[&1].transaction.is_some());
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_an_attempted_status_invalidates_the_last_acknowledgment() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1] {
+    for mut sink in [NotReady, StalledFlush] {
+      let mut station = super::boot::registered_station_for(protocol);
+      station.set_connector_status(1, "Faulted", true).unwrap();
+      station.set_connector_status(1, "Available", true).unwrap();
+      assert!(station.send_next_or_disconnect(&mut sink).await.is_none());
+      station.connected = true;
+      station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
+      // Replay the reversal only if the peer may have seen the fault.
+      if matches!(sink, StalledFlush) {
+        let report = station.queue.pop_front().unwrap();
+        assert!(matches!(
+          report.context,
+          PendingContext::StatusNotification {
+            connector: 1,
+            status: ConnectorStatus::Available,
+          }
+        ));
+      }
+      assert!(station.queue.is_empty());
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_an_unsent_remote_start_update_is_retained_for_reconnect() {
+  for protocol in v2_x_protocols() {
+    for mut sink in [FullOnSend, StalledFlush] {
+      let (mut write, _read, _tx, _peer) = in_memory_ws_pair().await;
+      let mut station = super::boot::registered_station_for(protocol);
+      super::boot::start_online_transaction(&mut station, &mut write).await;
+      station
+        .handle_incoming_call(
+          &mut write,
+          "bind",
+          "RequestStartTransaction",
+          json!({"evseId":1, "remoteStartId":42,
+          "idToken":{"idToken":"remote", "type":"Central"}}),
+        )
+        .await
+        .unwrap();
+      let update = station.queue[0].payload.clone();
+      assert_eq!(update["transactionInfo"]["remoteStartId"], 42);
+      assert!(station.send_next_or_disconnect(&mut sink).await.is_none());
+      let tx = station.connectors[&1].transaction.as_ref().unwrap();
+      assert_eq!(tx.remote_start_queued(), matches!(sink, FullOnSend));
+      station.connected = true;
+      station.try_send_next(&mut write).await.unwrap();
+      if matches!(sink, FullOnSend) {
+        assert_eq!(station.pending.as_ref().unwrap().call.payload, update);
+      } else {
+        assert!(station.pending.is_none());
+      }
+      station.stop_transaction(1, None, false, true).unwrap();
+      assert_eq!(station.queue[0].payload["seqNo"], 3);
+    }
   }
 }
 
@@ -267,7 +503,7 @@ async fn interrupted_starts_leave_no_meter_dependency_on_reconnect() {
       .start_transaction(1, "driver".into(), false, None, true)
       .unwrap();
     if stalled {
-      let next = station.send_next_or_disconnect(&mut StalledSink).await;
+      let next = station.send_next_or_disconnect(&mut StalledFlush).await;
       assert!(next.is_none());
     } else {
       station.try_send_next(&mut write).await.unwrap();
@@ -285,24 +521,47 @@ async fn interrupted_starts_leave_no_meter_dependency_on_reconnect() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn interrupted_stop_writes_cannot_be_rolled_back_by_a_retry() {
+async fn stop_retries_preserve_only_attempted_writes() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
-    let mut station = simulator_for_tests_with_protocol(protocol);
-    station.connected = true;
-    station
-      .start_transaction(1, "driver".into(), false, None, true)
-      .unwrap();
-    station.queue.clear();
-    if protocol == OcppVersion::V1_6 {
-      station.set_v1_6_transaction_id(1, 1, 42).unwrap();
+    for mut sink in [NotReady, StalledFlush] {
+      let (mut write, _read, _tx, _peer) = in_memory_ws_pair().await;
+      let mut station = super::boot::registered_station_for(protocol);
+      station
+        .start_transaction(1, "driver".into(), false, None, true)
+        .unwrap();
+      station.try_send_next(&mut write).await.unwrap();
+      let id = station.pending.as_ref().unwrap().message_id.clone();
+      let response = if protocol == OcppVersion::V1_6 {
+        json!({"transactionId":42,"idTagInfo":{"status":"Accepted"}})
+      } else {
+        json!({"idTokenInfo":{"status":"Accepted"}})
+      };
+      station.handle_call_result(&id, &response).unwrap();
+      station.try_send_next(&mut write).await.unwrap();
+      let id = station.pending.as_ref().unwrap().message_id.clone();
+      station.handle_call_result(&id, &json!({})).unwrap();
+      let before = station.connectors[&1].status();
+      station.stop_transaction(1, None, false, true).unwrap();
+      assert!(station.send_next_or_disconnect(&mut sink).await.is_none());
+      let attempted = matches!(sink, StalledFlush);
+      let expected = if attempted {
+        ConnectorStatus::Finishing
+      } else {
+        before
+      };
+      assert_eq!(station.connectors[&1].status(), expected);
+
+      station.connected = true;
+      station.stop_transaction(1, None, false, true).unwrap();
+      let retry = &station.queue[0].payload;
+      if protocol == OcppVersion::V1_6 {
+        assert_eq!(retry["transactionId"], 42);
+      } else {
+        assert_eq!(retry["seqNo"], if attempted { 3 } else { 2 });
+      }
+      station.handle_disconnect("retry never sent");
+      assert_eq!(station.connectors[&1].status(), expected);
     }
-    station.stop_transaction(1, None, false, true).unwrap();
-    let next = station.send_next_or_disconnect(&mut StalledSink).await;
-    assert!(next.is_none());
-    station.connected = true;
-    station.stop_transaction(1, None, false, true).unwrap();
-    station.handle_disconnect("retry never sent");
-    assert_eq!(station.connectors[&1].status(), ConnectorStatus::Finishing);
   }
 }
 
@@ -310,7 +569,7 @@ async fn interrupted_stop_writes_cannot_be_rolled_back_by_a_retry() {
 async fn stalled_text_and_pong_writes_disconnect_on_timeout() {
   let mut simulator = simulator_for_tests();
   simulator.config.request_timeout = Duration::from_millis(10);
-  let mut write = StalledSink;
+  let mut write = StalledFlush;
   let error = tokio::time::timeout(
     Duration::from_secs(1),
     simulator.send_text(
@@ -424,7 +683,7 @@ async fn stalled_close_write_respects_deadline() {
   simulator.config.request_timeout = Duration::from_millis(10);
   tokio::time::timeout(
     Duration::from_secs(1),
-    simulator.close_connection(&mut StalledSink),
+    simulator.close_connection(&mut StalledFlush),
   )
   .await
   .expect("close write must respect its deadline");
@@ -444,7 +703,7 @@ async fn failed_correction_write_still_rolls_back_a_remote_start() {
   let id = &engine.pending.as_ref().unwrap().message_id;
   let response = json!([3, id, {}]).to_string();
   let error = engine
-    .handle_ws_text(response, &mut StalledSink)
+    .handle_ws_text(response, &mut StalledFlush)
     .await
     .unwrap_err();
   assert!(error.to_string().contains("WebSocket write timed out"));
@@ -492,12 +751,12 @@ async fn terminal_disconnect_interrupts_a_stalled_write_and_allows_reconnect() {
   engine.interrupt_write = Some(interrupted);
   let mut heartbeat = handle.heartbeat().unwrap();
   engine
-    .handle_connected_command(cmd_rx.try_recv().unwrap(), &mut StalledSink)
+    .handle_connected_command(cmd_rx.try_recv().unwrap(), &mut StalledFlush)
     .await
     .unwrap();
 
   {
-    let mut sink = StalledSink;
+    let mut sink = StalledFlush;
     let write = engine.send_next_or_disconnect(&mut sink);
     tokio::pin!(write);
     assert!(futures_util::poll!(&mut write).is_pending());
@@ -549,7 +808,7 @@ async fn terminal_disconnect_interrupts_a_stalled_write_and_allows_reconnect() {
       .has_changed()
       .unwrap()
   );
-  let write = &mut connection.as_mut().unwrap().write;
+  let write = connection.as_deref_mut().unwrap();
   assert!(
     timeout(DEADLINE, engine.send_next_or_disconnect(write))
       .await
@@ -630,7 +889,7 @@ async fn queued_disconnects_acknowledge_only_their_own_writes() {
     queue.try_recv().unwrap(),
     EngineMessage::Command(Command::Connect(_), Some(_))
   ));
-  let mut sink = StalledSink;
+  let mut sink = StalledFlush;
   let error = timeout(
     DEADLINE,
     engine.send_ws_message(&mut sink, Message::Ping(Vec::new().into())),
@@ -688,7 +947,8 @@ async fn a_queued_disconnect_interrupts_a_stalled_write() {
   let mut disconnect = handle.disconnect().unwrap();
   let error = timeout(
     Duration::from_secs(1),
-    station.send_ws_message(&mut StalledSink, Message::Pong(Vec::new().into())),
+    station
+      .send_ws_message(&mut StalledFlush, Message::Pong(Vec::new().into())),
   )
   .await
   .unwrap()
@@ -704,7 +964,7 @@ async fn a_queued_disconnect_interrupts_a_stalled_write() {
     timeout(
       Duration::from_millis(10),
       station
-        .send_ws_message(&mut StalledSink, Message::Pong(Vec::new().into()))
+        .send_ws_message(&mut StalledFlush, Message::Pong(Vec::new().into()))
     )
     .await
     .is_err()
@@ -721,7 +981,7 @@ async fn a_failed_status_write_leaves_the_original_change_for_replay() {
     .set_connector_status(1, "Unavailable", true)
     .unwrap();
   station.enqueue_status_notification(0).unwrap();
-  let next = station.send_next_or_disconnect(&mut StalledSink).await;
+  let next = station.send_next_or_disconnect(&mut StalledFlush).await;
   assert!(next.is_none());
   station.connected = true;
   station.enqueue_unreported_statuses(Duration::ZERO).unwrap();

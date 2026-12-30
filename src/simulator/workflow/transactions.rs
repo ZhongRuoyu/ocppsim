@@ -403,7 +403,7 @@ impl Engine {
       .any(|call| call.context.stop_target() == Some((connector, local_tx_id)))
   }
 
-  /// Resolves transaction-dependent payloads and records attempted events.
+  /// Resolves transaction-dependent payloads and checks session identity.
   pub(in crate::simulator) fn prepare_transaction_write(
     &mut self,
     call: &mut QueuedCall,
@@ -425,23 +425,37 @@ impl Engine {
       PendingContext::TxEvent {
         connector,
         local_tx_id,
-        seq_no,
-        credential_generation,
         ..
       } => {
-        // A CSMS trigger can pass older events during pending registration.
-        // A partial write also reserves its number across disconnects.
-        let tx = self.transaction_mut(connector, local_tx_id)?;
-        tx.highest_attempted_seq_no = tx.highest_attempted_seq_no.max(seq_no);
-        // The CSMS may replace the credential before replying, or the
-        // reply may be lost. Record the generation on the outgoing event.
-        if let Some(generation) = credential_generation {
-          tx.attempted_credential_generation = Some(generation);
-        }
+        self.transaction_mut(connector, local_tx_id)?;
       }
       _ => {}
     }
     Ok(())
+  }
+
+  /// Retains sequence and credential evidence even if the flush fails.
+  pub(in crate::simulator) fn record_transaction_write(
+    &mut self,
+    context: &PendingContext,
+  ) {
+    if let PendingContext::TxEvent {
+      connector,
+      local_tx_id,
+      seq_no,
+      credential_generation,
+      ..
+    } = *context
+    {
+      let tx = self
+        .transaction_mut(connector, local_tx_id)
+        .expect("session checked before submission");
+      // A trigger can pass older events during pending registration.
+      tx.highest_attempted_seq_no = tx.highest_attempted_seq_no.max(seq_no);
+      if let Some(generation) = credential_generation {
+        tx.attempted_credential_generation = Some(generation);
+      }
+    }
   }
 
   /// Queues the final event with the effective trigger and stop reason.

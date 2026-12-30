@@ -92,9 +92,10 @@ pub enum ErrorKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Delivery {
-  /// The simulator did not begin writing the operation's OCPP request.
+  /// The simulator did not submit the request or the WebSocket refused
+  /// the frame before it could reach the peer.
   NotSent,
-  /// Transmission began and the request's remote effect is unknown.
+  /// Transmission may have begun and the request's remote effect is unknown.
   Uncertain,
   /// A matching response arrived from the peer.
   Responded,
@@ -705,7 +706,7 @@ impl PendingOperation {
     });
   }
 
-  /// Saves correlation IDs and marks delivery uncertain before writing.
+  /// Saves correlation IDs once the request could have reached the peer.
   pub(super) fn begin_write(
     &self,
     message_id: &str,

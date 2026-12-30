@@ -690,7 +690,7 @@ impl QueuedCall {
   }
 }
 
-/// The single transmitted CALL awaiting a reply.
+/// The single submitted CALL being flushed or awaiting a reply.
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct PendingCall {
   /// Wire identifier used to match incoming responses.

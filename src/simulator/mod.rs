@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{Sink, SinkExt, StreamExt};
 use http::HeaderValue;
 use http::header::{AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL};
@@ -92,10 +91,9 @@ use types::{
 
 /// Negotiated WebSocket over either plain TCP or TLS.
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
-/// Write half used to send OCPP and WebSocket control frames.
-type WsWrite = SplitSink<WsStream, Message>;
-/// Read half polled alongside commands and deadlines.
-type WsRead = SplitStream<WsStream>;
+/// The engine reads and writes in turn. A split sink would accept the
+/// frame locally and hide a WebSocket refusal until flush.
+type Connection = Box<WsStream>;
 
 /// Maximum size of a reassembled incoming WebSocket message.
 const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 1024 * 1024;
@@ -215,8 +213,7 @@ async fn handle_connected_loop_step(
   let Some(mut io) = connection.take() else {
     return true;
   };
-  let Some(next) = simulator.send_next_or_disconnect(&mut io.write).await
-  else {
+  let Some(next) = simulator.send_next_or_disconnect(io.as_mut()).await else {
     return true;
   };
 
@@ -234,15 +231,15 @@ async fn handle_connected_loop_step(
       handle_connected_command_result(
         simulator,
         maybe_command,
-        &mut io.write,
+        io.as_mut(),
         &mut outcome,
       ).await;
     }
-    message = io.read.next() => {
+    message = io.next() => {
       disconnected = handle_connected_ws_message(
         simulator,
         message,
-        &mut io.write,
+        io.as_mut(),
         &mut outcome,
       ).await;
     }
@@ -410,15 +407,6 @@ async fn handle_offline_loop_step(
   }
 }
 
-/// Paired halves of the current WebSocket session.
-#[derive(Debug)]
-struct Connection {
-  /// Sink for requests, replies, and control frames.
-  write: WsWrite,
-  /// Stream of incoming messages from the CSMS.
-  read: WsRead,
-}
-
 /// Determines when the connected loop should try another queued call.
 #[derive(Debug, PartialEq, Eq)]
 enum NextSend {
@@ -537,7 +525,7 @@ async fn reconnect_after_security_change(
     return OfflineOutcome::Continue;
   };
   simulator.emit_runtime_state();
-  if simulator.close_connection(&mut connection.write).await {
+  if simulator.close_connection(connection.as_mut()).await {
     simulator.record_disconnect_interrupt();
     simulator.handle_disconnect("Disconnected.");
     return OfflineOutcome::Continue;
@@ -1583,8 +1571,7 @@ impl Engine {
     }
     self.emit_snapshot();
 
-    let (write, read) = stream.split();
-    Ok(Connection { write, read })
+    Ok(Box::new(stream))
   }
 
   /// Checks retry timing, prior acceptance, and changes to the boot payload.
@@ -1694,6 +1681,13 @@ impl Engine {
       Ok(next) => return Some(next),
       Err(error) => error,
     };
+    // Preserve the write error for this receipt. Disconnect recovery
+    // publishes the final state before waking any interrupted callers.
+    let failed = match &mut self.pending {
+      Some(pending) => &mut pending.call,
+      None => self.queue.front_mut().expect("unsent CALL"),
+    };
+    let operation = failed.operation.take();
     if error.is::<DisconnectRequested>() {
       self.record_disconnect_interrupt();
       self.handle_disconnect("Disconnected.");
@@ -1701,6 +1695,12 @@ impl Engine {
       self.observe_fault(events::RuntimeFault::WriteFailed);
       self.log(LogLevel::Error, format!("Send failed: {error}"));
       self.handle_disconnect("Connection lost while sending.");
+    }
+    if let Some(operation) = operation {
+      let kind = error
+        .downcast_ref::<OperationError>()
+        .map_or(ErrorKind::Interrupted, OperationError::kind);
+      operation.fail(kind, "Could not finish writing the OCPP request.");
     }
     None
   }
@@ -1747,12 +1747,24 @@ impl Engine {
       );
       return Ok(NextSend::Immediate);
     }
-    // Fill the freed slot before accepting another CSMS command.
+    self.send_call_frame(write, call).await?;
     self.restore_remote_starts();
-    let message_id = self.next_message_id();
-    let payload = build_call(&message_id, &call.action, &call.payload);
+    self.enqueue_deferred_status_notifications();
+    self.enqueue_pending_security_event_notifications();
+    self.emit_runtime_state();
+    let pending = self.pending.as_ref().expect("recorded the sent call");
+    self.observe_outgoing_call(&pending.message_id, &pending.call);
+    if let Some(operation) = &pending.call.operation {
+      operation.sent(&pending.call.action, &pending.message_id);
+    }
+    Ok(NextSend::OnEvent)
+  }
+
+  /// Records a possible transmission before the next suspension point.
+  fn begin_call_write(&mut self, message_id: String) {
+    let call = self.queue.pop_front().expect("selected CALL");
+    self.record_transaction_write(&call.context);
     if let Some(operation) = &call.operation {
-      // A partial write can reach the peer even if the transaction rolls back.
       let transaction_uid = match call.context {
         PendingContext::TxEvent { connector, .. } => {
           self.active_transaction_uid(connector)
@@ -1765,39 +1777,11 @@ impl Engine {
       // A partial write can reach the CSMS even if its response is lost.
       self.reported_statuses.remove(&connector);
     }
-    if let Err(error) = self
-      .send_text(
-        write,
-        payload,
-        LogLevel::Tx,
-        format!("CALL {} {}", message_id, call.action),
-      )
-      .await
-    {
-      self.interrupt_transaction_call(&call.context);
-      if let Some(operation) = &call.operation {
-        self.publish_state();
-        let kind = error
-          .downcast_ref::<crate::OperationError>()
-          .map_or(ErrorKind::Interrupted, crate::OperationError::kind);
-        operation.fail(kind, "Could not finish writing the OCPP request.");
-      }
-      return Err(error);
-    }
     self.pending = Some(PendingCall {
       message_id,
       sent_at: Instant::now(),
       call,
     });
-    self.enqueue_deferred_status_notifications();
-    self.enqueue_pending_security_event_notifications();
-    self.emit_runtime_state();
-    let pending = self.pending.as_ref().expect("recorded the sent call");
-    self.observe_outgoing_call(&pending.message_id, &pending.call);
-    if let Some(operation) = &pending.call.operation {
-      operation.sent(&pending.call.action, &pending.message_id);
-    }
-    Ok(NextSend::OnEvent)
   }
 
   /// Allows CSMS-triggered reports during Pending without releasing local work.
