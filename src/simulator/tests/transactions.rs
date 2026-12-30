@@ -281,7 +281,8 @@ fn assert_triggered_state(station: &mut Engine, expected: &str) {
   assert_eq!(response.unwrap(), ResponseStatus::Accepted);
   let report = station.queue.back().unwrap();
   assert!(report.triggered_by_csms);
-  assert_eq!(report.payload.pointer(field).unwrap(), expected);
+  let payload = sampled_payload(station, report);
+  assert_eq!(payload.pointer(field).unwrap(), expected);
 }
 
 #[test]

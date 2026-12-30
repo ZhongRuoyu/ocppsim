@@ -514,7 +514,7 @@ async fn rejected_transaction_triggers_preserve_sequence_numbers() {
     assert_eq!(response["status"], "Accepted");
     assert_eq!(station.queue.len(), 2);
     for call in &station.queue {
-      assert_eq!(call.payload["seqNo"], 2);
+      assert_eq!(sampled_payload(&station, call)["seqNo"], 2);
       assert!(call.triggered_by_csms);
     }
   }

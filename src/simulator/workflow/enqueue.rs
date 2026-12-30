@@ -14,7 +14,9 @@ use super::super::payloads::{
   StatusPayload, TransactionEvent_V2_X_Request, TransactionInfoPayload,
   to_value,
 };
-use super::super::types::{StatusReport, StopState, TransactionIdV1_6};
+use super::super::types::{
+  StatusReport, StopState, TransactionIdV1_6, TransactionSample,
+};
 use super::super::{
   BootReason, ConfigurationKey, ConnectorStatus, Engine, IdTokenType, LogLevel,
   OcppVersion, OutgoingAction, PendingContext, QueuedCall, ReadingContext,
@@ -549,18 +551,13 @@ impl Engine {
     &mut self,
     connector: u16,
   ) -> Result<()> {
-    let state = self.connector_ref(connector)?;
-    if self.config.protocol == OcppVersion::V1_6 {
-      // A trigger requests the connector's latest readings (1.6 section
-      // 5.17). A provisional transaction can disappear before the write.
-      return self.try_enqueue_call(
-        OutgoingAction::MeterValues.as_str(),
-        Value::Null,
-        PendingContext::TriggeredMeterValues { connector },
-      );
-    }
-    let readings = state.meter_values.for_protocol(self.config.protocol);
-    self.enqueue_meter_values(connector, &readings, ReadingContext::Trigger)
+    self.connector_ref(connector)?;
+    // OCPP 1.6 section 5.17 and 2.x F06.FR.06 require current readings.
+    self.try_enqueue_call(
+      OutgoingAction::MeterValues.as_str(),
+      Value::Null,
+      PendingContext::TriggeredMeterValues { connector },
+    )
   }
 
   /// Selects the OCPP 1.6 session active at the time of a reading.
@@ -576,11 +573,31 @@ impl Engine {
     (tx.stop == StopState::Idle).then_some(tx)
   }
 
-  /// Samples the connector and its applicable transaction ID together.
-  pub(in crate::simulator) fn triggered_meter_values_payload(
+  /// Resolves each accepted reading request when its turn arrives.
+  pub(in crate::simulator) fn sample_triggered_readings(
     &self,
-    connector: u16,
-  ) -> Result<Value> {
+    call: &mut QueuedCall,
+  ) -> Result<()> {
+    match call.context {
+      PendingContext::TriggeredMeterValues { connector } => {
+        call.payload = self.triggered_meter_values_payload(connector)?;
+      }
+      PendingContext::TxEvent {
+        connector,
+        local_tx_id,
+        seq_no,
+        ..
+      } if call.triggered_by_csms => {
+        call.payload =
+          self.triggered_transaction_payload(connector, local_tx_id, seq_no)?;
+      }
+      _ => {}
+    }
+    Ok(())
+  }
+
+  /// Samples the connector and its applicable transaction ID together.
+  fn triggered_meter_values_payload(&self, connector: u16) -> Result<Value> {
     let readings = self
       .connector_ref(connector)?
       .meter_values
@@ -623,11 +640,14 @@ impl Engine {
     &mut self,
     connector: u16,
     readings: &[MeterReading],
-    context: ReadingContext,
   ) -> Result<()> {
     let transaction = self.v1_6_meter_transaction(connector);
-    let payload =
-      self.meter_values_payload(connector, transaction, readings, context);
+    let payload = self.meter_values_payload(
+      connector,
+      transaction,
+      readings,
+      ReadingContext::SamplePeriodic,
+    );
     let pending_start = transaction.and_then(|tx| {
       (tx.v1_6_transaction_id == TransactionIdV1_6::Pending)
         .then_some(tx.local_id)
@@ -653,46 +673,137 @@ impl Engine {
       .connector_ref(request.connector)?
       .meter_values
       .for_protocol(self.config.protocol);
-    self.enqueue_transaction_event_with_readings(request, &readings)
+    self.enqueue_transaction_event_with_readings(request, readings)
   }
 
   /// Enqueues a transaction event with an explicit snapshot of meter readings.
-  pub(in crate::simulator) fn enqueue_transaction_event_with_readings(
+  pub(super) fn enqueue_transaction_event_with_readings(
     &mut self,
     request: &TransactionEventRequest,
-    readings: &[MeterReading],
+    readings: Vec<MeterReading>,
   ) -> Result<()> {
-    self.ensure_transaction_can_queue_event(
+    let sample = TransactionSample {
+      timestamp: now_timestamp(),
+      charging_state: self.connector_ref(request.connector)?.charging_state(),
+      readings,
+    };
+    let protocol = self.config.protocol;
+    let (context, transaction) = self.reserve_transaction_event(
       request.connector,
       request.local_tx_id,
       request.event_type,
+      request.id_token.is_some(),
     )?;
-    let action = OutgoingAction::TransactionEvent.as_str();
-    self.ensure_outbound_queue_capacity(action)?;
-    let protocol = self.config.protocol;
-    let charging_state =
-      self.connector_ref(request.connector)?.charging_state();
-    let transaction =
-      self.transaction_mut(request.connector, request.local_tx_id)?;
-    transaction.seq_no = transaction.seq_no.saturating_add(1);
     let payload = Self::transaction_event_v2_x_payload(
       request,
       transaction,
-      charging_state,
-      readings,
+      transaction.seq_no,
+      &sample,
       protocol,
     );
+    if request.event_type == TxEventType::Ended
+      && transaction.stop == StopState::Idle
+    {
+      // Earlier triggers share this boundary even if the register or
+      // charging state changes before the queue drains. An uncertain
+      // stop cannot admit any more updates before a retry.
+      transaction.end_sample = Some(sample);
+    }
+    self.try_enqueue_call(
+      OutgoingAction::TransactionEvent.as_str(),
+      payload,
+      context,
+    )
+  }
+
+  /// Reserves a sequence number without sampling a triggered update.
+  pub(super) fn enqueue_triggered_transaction_event(
+    &mut self,
+    connector: u16,
+    local_tx_id: u64,
+  ) -> Result<()> {
+    let (context, _) = self.reserve_transaction_event(
+      connector,
+      local_tx_id,
+      TxEventType::Updated,
+      false,
+    )?;
+    self.try_enqueue_call(
+      OutgoingAction::TransactionEvent.as_str(),
+      Value::Null,
+      context,
+    )
+  }
+
+  /// Reserves an event only after checking the session and queue capacity.
+  fn reserve_transaction_event(
+    &mut self,
+    connector: u16,
+    local_tx_id: u64,
+    event_type: TxEventType,
+    sends_token: bool,
+  ) -> Result<(PendingContext, &mut TransactionState)> {
+    self.ensure_transaction_can_queue_event(
+      connector,
+      local_tx_id,
+      event_type,
+    )?;
+    self.ensure_outbound_queue_capacity(
+      OutgoingAction::TransactionEvent.as_str(),
+    )?;
+    let transaction = self.transaction_mut(connector, local_tx_id)?;
+    transaction.seq_no = transaction.seq_no.saturating_add(1);
     let context = PendingContext::TxEvent {
-      connector: request.connector,
-      local_tx_id: request.local_tx_id,
-      event_type: request.event_type,
+      connector,
+      local_tx_id,
+      event_type,
       seq_no: transaction.seq_no,
-      credential_generation: request
-        .id_token
-        .as_ref()
-        .map(|_| transaction.credential_generation),
+      credential_generation: sends_token
+        .then_some(transaction.credential_generation),
     };
-    self.try_enqueue_call(action, payload, context)
+    Ok((context, transaction))
+  }
+
+  /// Samples a triggered update at transmission or the transaction end,
+  /// whichever comes first (F06.FR.07 and F06.FR.09).
+  fn triggered_transaction_payload(
+    &self,
+    connector: u16,
+    local_tx_id: u64,
+    seq_no: u64,
+  ) -> Result<Value> {
+    let state = self.connector_ref(connector)?;
+    let tx = state
+      .transaction
+      .as_ref()
+      .filter(|tx| tx.local_id == local_tx_id)
+      .ok_or_else(|| anyhow!("The triggered transaction ended."))?;
+    let current;
+    let sample = if let Some(sample) = &tx.end_sample {
+      sample
+    } else {
+      current = TransactionSample {
+        timestamp: now_timestamp(),
+        charging_state: state.charging_state(),
+        readings: state.meter_values.for_protocol(self.config.protocol),
+      };
+      &current
+    };
+    let request = TransactionEventRequest {
+      connector,
+      local_tx_id,
+      event_type: TxEventType::Updated,
+      trigger_reason: TransactionTriggerReason::Trigger,
+      id_token: None,
+      stopped_reason: None,
+    };
+    Ok(Self::transaction_event_v2_x_payload(
+      &request,
+      tx,
+      seq_no,
+      sample,
+      self.config.protocol,
+    ))
   }
 
   /// Encodes the flat charge point identity used by OCPP 1.6.
@@ -850,11 +961,10 @@ impl Engine {
   fn transaction_event_v2_x_payload(
     request: &TransactionEventRequest,
     transaction: &TransactionState,
-    charging_state: &str,
-    readings: &[MeterReading],
+    seq_no: u64,
+    sample: &TransactionSample,
     protocol: OcppVersion,
   ) -> Value {
-    let timestamp = now_timestamp();
     let triggered = request.trigger_reason == TransactionTriggerReason::Trigger;
     let context = match request.event_type {
       TxEventType::Started => ReadingContext::TransactionBegin,
@@ -876,12 +986,12 @@ impl Engine {
 
     to_value(&TransactionEvent_V2_X_Request {
       event_type: request.event_type.as_str(),
-      timestamp: &timestamp,
+      timestamp: &sample.timestamp,
       trigger_reason: request.trigger_reason.as_str(),
-      seq_no: transaction.seq_no,
+      seq_no,
       transaction_info: TransactionInfoPayload {
         transaction_id: &transaction.transaction_uid,
-        charging_state: triggered.then_some(charging_state),
+        charging_state: triggered.then_some(sample.charging_state),
         remote_start_id,
         stopped_reason,
       },
@@ -890,8 +1000,8 @@ impl Engine {
         connector_id: 1,
       },
       meter_value: vec![MeterValueEntry {
-        timestamp: &timestamp,
-        sampled_value: Self::sampled_values_v2_x(readings, context),
+        timestamp: &sample.timestamp,
+        sampled_value: Self::sampled_values_v2_x(&sample.readings, context),
       }],
       id_token: request.id_token.as_deref().map(|token| IdTokenPayload {
         id_token: token,

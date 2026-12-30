@@ -473,6 +473,7 @@ impl ConnectorState {
       && tx.stop == StopState::Pending
     {
       tx.stop = outcome;
+      tx.end_sample = None;
     }
   }
 

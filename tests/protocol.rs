@@ -487,11 +487,11 @@ impl Csms {
     (operation, request)
   }
 
-  /// Sets connector 1's energy to 12,000 Wh and checks the snapshot.
-  async fn update_energy(&mut self) {
+  /// Sets connector 1's energy register and checks the snapshot.
+  async fn update_energy(&mut self, wh: i64) {
     let mut update = self
       .handle
-      .update_meter(1, MeterUpdate::Set(MeterReading::energy(12_000)))
+      .update_meter(1, MeterUpdate::Set(MeterReading::energy(wh)))
       .unwrap();
     assert_eq!(
       wait_operation(&mut update).await.unwrap(),
@@ -506,7 +506,7 @@ impl Csms {
       })
       .unwrap();
     assert_eq!(energy.unit(), "Wh");
-    assert_eq!(energy.value().as_i64(), Some(12_000));
+    assert_eq!(energy.value().as_i64(), Some(wh));
   }
 }
 
@@ -3515,7 +3515,7 @@ async fn public_commands_correlate_boot_transactions_and_metering() {
     wait_operation(&mut heartbeat).await.unwrap();
     let (mut start, start_request) =
       peer.start_local_transaction(protocol).await;
-    peer.update_energy().await;
+    peer.update_energy(12_000).await;
     let meter_action = if protocol == OcppVersion::V1_6 {
       "MeterValues"
     } else {
@@ -4998,7 +4998,7 @@ async fn v1_6_meter_triggers_survive_a_failed_start() {
       .await;
     assert_eq!(peer.response(action).await["status"], "Accepted");
   }
-  peer.update_energy().await;
+  peer.update_energy(12_000).await;
   peer
     .send(json!([4, request[1], "GenericError", "", {}]))
     .await;
@@ -5175,6 +5175,142 @@ async fn triggered_reports_mark_every_sample_with_the_trigger_context() {
       }
       peer.reply(&frame, json!({})).await;
     }
+    peer.finish().await;
+  }
+}
+
+/// Holds the post-start status while both reading requests are accepted.
+async fn queue_reading_triggers(peer: &mut Csms, reports: [&str; 2]) -> Value {
+  let held = peer.call("StatusNotification").await;
+  for report in reports {
+    peer
+      .send(json!([2, report, "TriggerMessage", {"requestedMessage":report}]))
+      .await;
+    assert_eq!(
+      peer.frame().await,
+      json!([3, report, {"status":"Accepted"}])
+    );
+  }
+  held
+}
+
+#[tokio::test]
+async fn delayed_triggers_sample_each_write_and_keep_the_reserved_sequence() {
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 3).await;
+    let (_, start) = peer.start_local_transaction(protocol).await;
+    let held =
+      queue_reading_triggers(&mut peer, ["MeterValues", "TransactionEvent"])
+        .await;
+    peer.update_energy(12_000).await;
+    peer.acknowledge_status(&held).await;
+    let meter = peer.frame().await;
+    assert_eq!(meter[2], "MeterValues");
+    let sample = &meter[3]["meterValue"][0]["sampledValue"][0];
+    assert_eq!(sample["value"], 12_000);
+    assert_eq!(sample["context"], "Trigger");
+
+    // The later local sample reserves another number and keeps its reading.
+    let local = peer
+      .handle
+      .send_meter(1, Measurand::EnergyActiveImportRegister)
+      .unwrap();
+    peer.wait_queued(local.id()).await;
+    let mut unplug = peer
+      .handle
+      .set_connector_phase(1, ocppsim::ConnectorPhase::Available)
+      .unwrap();
+    peer.wait_queued(unplug.id()).await;
+    // A stop that cannot reserve a slot must not freeze the update.
+    let mut stop = peer.handle.stop_transaction(1, None).unwrap();
+    let error = wait_operation(&mut stop).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::QueueFull);
+    peer.update_energy(13_000).await;
+    peer.reply(&meter, json!({})).await;
+
+    let event = peer.frame().await;
+    assert_eq!(event[2], "TransactionEvent");
+    assert_eq!(event[3]["eventType"], "Updated");
+    assert_eq!(event[3]["triggerReason"], "Trigger");
+    assert_eq!(event[3]["seqNo"], 2);
+    let info = &event[3]["transactionInfo"];
+    assert_eq!(
+      info["transactionId"],
+      start[3]["transactionInfo"]["transactionId"]
+    );
+    assert_eq!(info["chargingState"], "Idle");
+    let sample = &event[3]["meterValue"][0];
+    assert_eq!(sample["timestamp"], event[3]["timestamp"]);
+    assert_eq!(sample["sampledValue"][0]["value"], 13_000);
+    assert_eq!(sample["sampledValue"][0]["context"], "Trigger");
+    peer.reply(&event, json!({})).await;
+    let (_, captured) =
+      peer.exchange(local, "TransactionEvent", json!({})).await;
+    assert_eq!(captured[3]["seqNo"], 3);
+    assert_eq!(
+      captured[3]["meterValue"][0]["sampledValue"][0]["value"],
+      12_000
+    );
+    peer.expect_status_report("Available").await;
+    wait_operation(&mut unplug).await.unwrap();
+    peer.finish().await;
+  }
+}
+
+#[tokio::test]
+async fn a_queued_end_closes_only_the_transaction_sample() {
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 3).await;
+    let _ = peer.start_local_transaction(protocol).await;
+    let held =
+      queue_reading_triggers(&mut peer, ["TransactionEvent", "MeterValues"])
+        .await;
+    peer.update_energy(12_000).await;
+    let mut stop = peer.handle.stop_transaction(1, None).unwrap();
+    peer.wait_queued(stop.id()).await;
+    peer.update_energy(13_000).await;
+    peer.acknowledge_status(&held).await;
+
+    let update = peer.frame().await;
+    assert_eq!(update[2], "TransactionEvent");
+    assert_eq!(update[3]["seqNo"], 2);
+    assert_eq!(update[3]["transactionInfo"]["chargingState"], "Charging");
+    let sample = &update[3]["meterValue"][0];
+    assert_eq!(sample["sampledValue"][0]["value"], 12_000);
+    assert_eq!(sample["sampledValue"][0]["context"], "Trigger");
+    peer.reply(&update, json!({})).await;
+    let meter = peer.frame().await;
+    assert_eq!(meter[2], "MeterValues");
+    assert_eq!(
+      meter[3]["meterValue"][0]["sampledValue"][0]["value"],
+      13_000
+    );
+    peer.reply(&meter, json!({})).await;
+    let end = peer.frame().await;
+    assert_eq!(end[2], "TransactionEvent");
+    assert_eq!(end[3]["eventType"], "Ended");
+    assert_eq!(end[3]["seqNo"], 3);
+    assert_eq!(end[3]["timestamp"], update[3]["timestamp"]);
+    assert_eq!(end[3]["timestamp"], sample["timestamp"]);
+    assert_eq!(end[3]["meterValue"][0]["sampledValue"][0]["value"], 12_000);
+
+    // A definitive stop failure reopens the session for new samples.
+    peer.send(json!([4, end[1], "GenericError", "", {}])).await;
+    let error = wait_operation(&mut stop).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Protocol);
+    peer
+      .send(json!([2, "retry", "TriggerMessage", {
+        "requestedMessage":"TransactionEvent"
+      }]))
+      .await;
+    assert_eq!(peer.response("retry").await["status"], "Accepted");
+    let update = peer.call("TransactionEvent").await;
+    assert_eq!(update[3]["seqNo"], 4);
+    assert_eq!(
+      update[3]["meterValue"][0]["sampledValue"][0]["value"],
+      13_000
+    );
+    peer.reply(&update, json!({})).await;
     peer.finish().await;
   }
 }

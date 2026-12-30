@@ -125,8 +125,12 @@ semantics documented in [`ocpp-support.md`](ocpp-support.md).
 
 The simulator keeps protocol-neutral state where possible.
 Outbound workflow methods usually build OCPP payloads at enqueue time.
-An OCPP 1.6 meter trigger reserves a queue slot for the connector and samples
-its readings and applicable transaction ID just before transmission.
+A meter trigger reserves a queue slot for the connector and samples its
+readings and applicable transaction ID just before transmission.
+An OCPP 2.x transaction trigger also reserves an event sequence number.
+Queuing the end of the transaction fixes the last valid sample for all
+outstanding triggers on that session.
+A failed stop that reopens the transaction discards that sample.
 OCPP 1.6 uses `StartTransaction` and `StopTransaction`; OCPP 2.0.1 and OCPP
 2.1 use `TransactionEvent`.
 Transaction workflows keep enough pending context to roll back, finish, or

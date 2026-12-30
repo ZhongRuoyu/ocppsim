@@ -149,14 +149,11 @@ fn queued_payload(simulator: &Engine, action: &str) -> Value {
     .expect("queued action")
 }
 
-/// Resolves a connector reading at the point the test examines the report.
+/// Samples deferred readings without marking the call as attempted.
 fn sampled_payload(simulator: &Engine, call: &super::QueuedCall) -> Value {
-  match call.context {
-    PendingContext::TriggeredMeterValues { connector } => {
-      simulator.triggered_meter_values_payload(connector).unwrap()
-    }
-    _ => call.payload.clone(),
-  }
+  let mut call = call.clone();
+  simulator.sample_triggered_readings(&mut call).unwrap();
+  call.payload
 }
 
 fn schema_path(schema_dir: &str, file_name: &str) -> String {

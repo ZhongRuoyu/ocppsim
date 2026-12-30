@@ -2,9 +2,8 @@
 
 use super::super::{
   BootReason, CertificateType, Engine, ExtendedTriggerMessage_V1_6,
-  OcppVersion, PendingContext, ResponseStatus, Result, TransactionEventRequest,
-  TransactionTriggerReason, TriggerMessage_V1_6, TriggerMessage_V2_X,
-  TxEventType,
+  OcppVersion, PendingContext, ResponseStatus, Result, TriggerMessage_V1_6,
+  TriggerMessage_V2_X, TxEventType,
 };
 
 /// Selects the targets and payload for a batch of triggered reports.
@@ -238,14 +237,7 @@ impl Engine {
       return Ok(());
     }
     for (connector_id, local_tx_id) in targets {
-      self.enqueue_transaction_event(&TransactionEventRequest {
-        connector: connector_id,
-        local_tx_id,
-        event_type: TxEventType::Updated,
-        trigger_reason: TransactionTriggerReason::Trigger,
-        id_token: None,
-        stopped_reason: None,
-      })?;
+      self.enqueue_triggered_transaction_event(connector_id, local_tx_id)?;
     }
     Ok(())
   }

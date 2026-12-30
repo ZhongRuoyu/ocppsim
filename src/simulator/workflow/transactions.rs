@@ -69,6 +69,7 @@ impl Engine {
         started_online: is_connected,
         start_protocol,
         stop: StopState::Idle,
+        end_sample: None,
         local_id: local_tx_id,
         transaction_uid: uuid::Uuid::new_v4().to_string(),
         id_token: id_token.clone(),
@@ -227,7 +228,10 @@ impl Engine {
         && *id == local_tx_id
       {
         std::mem::swap(seq_no, previous);
-        call.payload["seqNo"] = (*previous).into();
+        // A trigger builds its payload from the rotated number at write.
+        if !call.triggered_by_csms {
+          call.payload["seqNo"] = (*previous).into();
+        }
       }
     }
     update.payload["seqNo"] = (*seq_no).into();
@@ -404,10 +408,8 @@ impl Engine {
     &mut self,
     call: &mut QueuedCall,
   ) -> Result<()> {
+    self.sample_triggered_readings(call)?;
     match call.context {
-      PendingContext::TriggeredMeterValues { connector } => {
-        call.payload = self.triggered_meter_values_payload(connector)?;
-      }
       PendingContext::StopTxV1_6 {
         connector,
         local_tx_id,

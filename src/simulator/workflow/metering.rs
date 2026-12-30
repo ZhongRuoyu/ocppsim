@@ -4,8 +4,8 @@ use crate::metering::{MeterReading, MeterUpdate};
 use crate::ocpp::Measurand;
 
 use super::super::{
-  Engine, LogLevel, MeterInput, OcppVersion, ReadingContext, Result,
-  TransactionEventRequest, TransactionTriggerReason, TxEventType, anyhow,
+  Engine, LogLevel, MeterInput, OcppVersion, Result, TransactionEventRequest,
+  TransactionTriggerReason, TxEventType, anyhow,
 };
 
 impl Engine {
@@ -199,8 +199,6 @@ impl Engine {
       .as_ref()
       .filter(|tx| tx.started_online)
       .map(|tx| tx.local_id);
-    let readings = [reading];
-
     match (self.config.protocol, local_tx_id) {
       (OcppVersion::V2_0_1 | OcppVersion::V2_1, Some(local_tx_id)) => {
         self.enqueue_transaction_event_with_readings(
@@ -212,14 +210,10 @@ impl Engine {
             id_token: None,
             stopped_reason: None,
           },
-          &readings,
+          vec![reading],
         )?;
       }
-      _ => self.enqueue_meter_values(
-        connector,
-        &readings,
-        ReadingContext::SamplePeriodic,
-      )?,
+      _ => self.enqueue_meter_values(connector, &[reading])?,
     }
     Ok(())
   }

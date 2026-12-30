@@ -222,8 +222,11 @@ awaiting a reply.
 The CSMS can retry after the start succeeds.
 A request for another EVSE is unaffected.
 
-Triggered OCPP 2.x `TransactionEvent` messages include the current
-`transactionInfo.chargingState`.
+Triggered OCPP 2.x `MeterValues` messages sample each EVSE just before
+transmission.
+Triggered `TransactionEvent` updates sample readings and
+`transactionInfo.chargingState` together at transmission or when the
+station queues the transaction's `Ended` event, whichever comes first.
 An active transaction in the normal `Occupied` state reports `Charging`.
 With an EV connected, faults and unavailability report `SuspendedEVSE`.
 After unplugging, the charging state is `Idle` even if the connector

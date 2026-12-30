@@ -16,7 +16,7 @@ use super::connector::{
   ConnectorChange, ConnectorState, OperationalStatus, Service,
 };
 use crate::config::ResolvedConfig;
-use crate::metering::MeterUpdate;
+use crate::metering::{MeterReading, MeterUpdate};
 use crate::ocpp::{
   CertificateType, ChargingRateUnit, ConfigurationKey, ConnectorStatus,
   Measurand, OcppVersion, SecurityEventType, StopReason,
@@ -606,6 +606,17 @@ pub(super) enum Authorization {
   Denied,
 }
 
+/// Captures the state and measurements of an OCPP 2.x transaction together.
+#[derive(Debug, Clone)]
+pub(super) struct TransactionSample {
+  /// Time shared by the event and its meter values.
+  pub(super) timestamp: String,
+  /// Charging state at the time of sampling.
+  pub(super) charging_state: &'static str,
+  /// Readings supported by the negotiated protocol.
+  pub(super) readings: Vec<MeterReading>,
+}
+
 /// Identities and delivery progress of a single charging session.
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct TransactionState {
@@ -618,6 +629,8 @@ pub(in crate::simulator) struct TransactionState {
   pub(in crate::simulator) start_protocol: OcppVersion,
   /// Stop delivery and rollback state, independent of explicit statuses.
   pub(in crate::simulator) stop: StopState,
+  /// Last in-session sample for triggers waiting behind other calls.
+  pub(super) end_sample: Option<TransactionSample>,
   /// Transaction number allocated within this simulator instance.
   pub(in crate::simulator) local_id: u64,
   /// Station-generated UUID used on OCPP 2.x requests.
@@ -761,7 +774,7 @@ pub(in crate::simulator) enum PendingContext {
     /// Session to finish if it is still current.
     local_tx_id: u64,
   },
-  /// OCPP 1.6 connector report sampled independently of any start.
+  /// Connector report sampled independently of any transaction start.
   TriggeredMeterValues {
     /// Connector supplying the current readings.
     connector: u16,
