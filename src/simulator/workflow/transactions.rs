@@ -74,6 +74,7 @@ impl Engine {
         id_token: id_token.clone(),
         id_token_type,
         credential_generation: 0,
+        attempted_credential_generation: None,
         authorization: Authorization::Pending,
         v1_6_transaction_id: None,
         remote_start_id,
@@ -411,7 +412,7 @@ impl Engine {
       .any(|call| call.context.stop_target() == Some((connector, local_tx_id)))
   }
 
-  /// Binds a stop's CSMS ID or records the sequence of an attempted write.
+  /// Binds a stop's CSMS ID or records an attempted transaction event.
   pub(in crate::simulator) fn prepare_transaction_write(
     &mut self,
     call: &mut QueuedCall,
@@ -432,12 +433,18 @@ impl Engine {
         connector,
         local_tx_id,
         seq_no,
+        credential_generation,
         ..
       } => {
         // A CSMS trigger can pass older events during pending registration.
         // A partial write also reserves its number across disconnects.
         let tx = self.transaction_mut(connector, local_tx_id)?;
         tx.highest_attempted_seq_no = tx.highest_attempted_seq_no.max(seq_no);
+        // The CSMS may replace the credential before replying, or the
+        // reply may be lost. Record the generation on the outgoing event.
+        if let Some(generation) = credential_generation {
+          tx.attempted_credential_generation = Some(generation);
+        }
       }
       _ => {}
     }

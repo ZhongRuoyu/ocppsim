@@ -4647,12 +4647,30 @@ async fn reconnect_preserves_only_unattempted_remote_start_updates() {
 #[tokio::test]
 async fn pending_registration_keeps_remote_start_ahead_of_triggers() {
   for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
-    let mut peer = Csms::connect(protocol, 100).await;
-    let mut start = peer.handle.start_transaction(1, "driver").unwrap();
+    let settings = SimulatorSettings::builder()
+      .protocol(protocol)
+      .connectors(2);
+    let mut peer = Csms::connect_with(settings, 100).await;
+    // EVSE 1 has already reported its remote start. Its ID stays on
+    // the transaction, but subsequent triggers are free to pass.
+    peer
+      .send(json!([2, "earlier", "RequestStartTransaction", {
+        "evseId": 1, "remoteStartId": 11,
+        "idToken": {"idToken": "earlier", "type": "Central"}
+      }]))
+      .await;
+    assert_eq!(peer.response("earlier").await["status"], "Accepted");
+    let earlier = peer.call("TransactionEvent").await;
+    assert_eq!(earlier[3]["transactionInfo"]["remoteStartId"], 11);
+    peer
+      .reply(&earlier, accepted_start_response(protocol))
+      .await;
+
+    let mut start = peer.handle.start_transaction(2, "driver").unwrap();
     let started = peer.call("TransactionEvent").await;
     peer
       .send(json!([2, "remote", "RequestStartTransaction", {
-        "evseId":1, "remoteStartId":12,
+        "evseId":2, "remoteStartId":12,
         "idToken":{"idToken":"remote-token", "type":"Central"}
       }]))
       .await;
@@ -4680,15 +4698,27 @@ async fn pending_registration_keeps_remote_start_ahead_of_triggers() {
       Some(RejectionStatus::Pending)
     );
 
-    // Unrelated triggers can still pass the blocked transaction.
-    for action in ["TransactionEvent", "Heartbeat"] {
+    // In both batches, only EVSE 1 can pass the queued remote start.
+    for (id, seq) in [("first", 2), ("second", 3)] {
       peer
-        .send(json!([2, action, "TriggerMessage", {
-          "requestedMessage":action
+        .send(json!([2, id, "TriggerMessage", {
+          "requestedMessage":"TransactionEvent"
         }]))
         .await;
-      assert_eq!(peer.response(action).await["status"], "Accepted");
+      assert_eq!(peer.response(id).await["status"], "Accepted");
+      let trigger = peer.frame().await;
+      assert_eq!(trigger[2], "TransactionEvent");
+      assert_eq!(trigger[3]["evse"]["id"], 1);
+      assert_eq!(trigger[3]["seqNo"], seq);
+      assert_eq!(trigger[3]["triggerReason"], "Trigger");
+      peer.reply(&trigger, json!({})).await;
     }
+    peer
+      .send(json!([2, "heartbeat", "TriggerMessage", {
+        "requestedMessage":"Heartbeat"
+      }]))
+      .await;
+    assert_eq!(peer.response("heartbeat").await["status"], "Accepted");
     let heartbeat = peer.call("Heartbeat").await;
     peer.reply_background(&heartbeat).await;
     peer
@@ -4701,14 +4731,18 @@ async fn pending_registration_keeps_remote_start_ahead_of_triggers() {
     peer.reply(&retry, boot_response()).await;
 
     let remote = peer.call("TransactionEvent").await;
+    assert_eq!(remote[3]["evse"]["id"], 2);
     assert_eq!(remote[3]["seqNo"], 2);
     assert_eq!(remote[3]["triggerReason"], "RemoteStart");
     assert_eq!(remote[3]["transactionInfo"]["remoteStartId"], 12);
     peer.reply(&remote, accepted_start_response(protocol)).await;
-    let trigger = peer.call("TransactionEvent").await;
-    assert_eq!(trigger[3]["seqNo"], 3);
-    assert_eq!(trigger[3]["triggerReason"], "Trigger");
-    peer.reply(&trigger, json!({})).await;
+    for seq in [3, 4] {
+      let trigger = peer.call("TransactionEvent").await;
+      assert_eq!(trigger[3]["evse"]["id"], 2);
+      assert_eq!(trigger[3]["seqNo"], seq);
+      assert_eq!(trigger[3]["triggerReason"], "Trigger");
+      peer.reply(&trigger, json!({})).await;
+    }
     peer.finish().await;
   }
 }
@@ -4832,6 +4866,9 @@ async fn only_the_current_token_can_authorize_a_remote_start() {
     let first = peer.call("TransactionEvent").await;
     peer.send(request("second")).await;
     assert_eq!(peer.response("second").await["status"], "Accepted");
+    // The first write does not release the queued replacement.
+    peer.send(request("duplicate")).await;
+    assert_eq!(peer.response("duplicate").await["status"], "Rejected");
     peer.reply(&first, accepted_start_response(protocol)).await;
     let second = peer.call("TransactionEvent").await;
     assert_eq!(second[3]["idToken"]["idToken"], "second");

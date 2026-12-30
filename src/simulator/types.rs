@@ -608,6 +608,8 @@ pub(in crate::simulator) struct TransactionState {
   pub(in crate::simulator) id_token_type: String,
   /// Distinguishes replacements even when a remote start ID is reused.
   pub(in crate::simulator) credential_generation: u64,
+  /// Generation of the last credential whose write began.
+  pub(in crate::simulator) attempted_credential_generation: Option<u64>,
   /// Authorization of the current credential.
   pub(super) authorization: Authorization,
   /// Numeric ID returned by the CSMS in an OCPP 1.6 start response.
@@ -618,6 +620,15 @@ pub(in crate::simulator) struct TransactionState {
   pub(in crate::simulator) seq_no: u64,
   /// Highest sequence that may already have reached the CSMS.
   pub(in crate::simulator) highest_attempted_seq_no: u64,
+}
+
+impl TransactionState {
+  /// Checks whether the current remote start still needs its first write.
+  pub(in crate::simulator) fn remote_start_queued(&self) -> bool {
+    self.remote_start_id.is_some()
+      && self.attempted_credential_generation
+        != Some(self.credential_generation)
+  }
 }
 
 /// Outgoing request awaiting a wire ID and transmission.

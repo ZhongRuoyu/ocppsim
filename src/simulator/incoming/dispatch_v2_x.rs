@@ -349,19 +349,17 @@ impl Engine {
       local_tx_id,
       TxEventType::Updated,
     )?;
-    let next_event = self.next_queued_transaction_event(connector, local_tx_id);
-    let trigger = TransactionTriggerReason::RemoteStart;
-    if let Some((index, _)) = next_event
-      && self.queue[index].is_remote_start()
-    {
+    if transaction.remote_start_queued() {
       return Err(anyhow!(
         "EVSE {connector} already has a queued remote start."
       ));
     }
+    let next_event = self.next_queued_transaction_event(connector, local_tx_id);
     if !matches!(next_event, Some((_, TxEventType::Started))) {
       self.ensure_outbound_queue_capacity("TransactionEvent")?;
     }
 
+    let trigger = TransactionTriggerReason::RemoteStart;
     let transaction = self.transaction_mut(connector, local_tx_id)?;
     transaction.id_token.clone_from(&request.id_token);
     transaction.id_token_type.clone_from(&request.id_token_type);

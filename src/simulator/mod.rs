@@ -1728,7 +1728,6 @@ impl Engine {
     if self.pending.is_some() {
       return Ok(NextSend::OnEvent);
     }
-    // Keep the entire queue visible while checking transaction dependencies.
     let Some(index) = self
       .queue
       .iter()
@@ -1829,10 +1828,7 @@ impl Engine {
         .get(&connector)
         .and_then(|state| state.transaction.as_ref())
       && tx.local_id == local_tx_id
-      && tx.remote_start_id.is_some()
-      && self
-        .next_queued_transaction_event(connector, local_tx_id)
-        .is_some_and(|(index, _)| self.queue[index].is_remote_start())
+      && tx.remote_start_queued()
     {
       return false;
     }
