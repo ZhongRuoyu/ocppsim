@@ -389,19 +389,30 @@ pub(in crate::simulator) fn required_string_field<'a>(
 
 /// Reads an integral JSON number within the requested type's bounds.
 ///
-/// Draft 6 permits decimal and exponent notation for integers. Use the
-/// stored decimal digits so arbitrary-precision fractions cannot round to
-/// a valid identifier and casts cannot saturate out-of-range values.
+/// Draft 6 allows integral decimal and exponent forms. Extract integer
+/// literals first so a large identifier never passes through a float.
+/// A decimal may already have rounded during deserialization. Only use it
+/// within the range where adjacent whole numbers remain distinguishable.
 pub(in crate::simulator) fn payload_integer<T: TryFrom<i128>>(
   value: &Value,
 ) -> Option<T> {
-  let number = value.as_number()?;
-  if let Some(integer) = number.as_i128() {
-    return T::try_from(integer).ok();
-  }
-  let (significant, power) = integer_parts(number.as_str())?;
-  let scale = 10_i128.checked_pow(u32::try_from(power).ok()?)?;
-  let integer = significant.parse::<i128>().ok()?.checked_mul(scale)?;
+  const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+
+  let integer = if let Some(integer) = value.as_i64() {
+    i128::from(integer)
+  } else if let Some(integer) = value.as_u64() {
+    i128::from(integer)
+  } else {
+    let number = value.as_f64()?;
+    if number.fract() != 0.0 || number.abs() > MAX_SAFE_INTEGER {
+      return None;
+    }
+    // The range and integral checks above make this cast exact.
+    #[allow(clippy::cast_possible_truncation)]
+    {
+      number as i128
+    }
+  };
   T::try_from(integer).ok()
 }
 
@@ -415,26 +426,6 @@ pub(in crate::simulator) fn boot_interval_seconds(
     _ => i64::from(payload_integer::<i32>(value)?),
   };
   u64::try_from(seconds).ok()
-}
-
-/// Splits a whole JSON decimal into its signed digits and power of ten.
-fn integer_parts(text: &str) -> Option<(String, u64)> {
-  let (coefficient, exponent) =
-    text.split_once(['e', 'E']).unwrap_or((text, "0"));
-  let fraction = coefficient.split_once('.').map_or(0, |(_, f)| f.len());
-  let mut digits = coefficient.replace('.', "");
-  let significant = digits.trim_end_matches('0');
-  if matches!(significant, "" | "-") {
-    return Some(("0".into(), 0));
-  }
-  let zeros = digits.len() - significant.len();
-  let power = exponent
-    .parse::<i64>()
-    .ok()?
-    .checked_sub(i64::try_from(fraction).ok()?)?
-    .checked_add(i64::try_from(zeros).ok()?)?;
-  digits.truncate(significant.len());
-  Some((digits, u64::try_from(power).ok()?))
 }
 
 /// Reads a required integer within the destination type's bounds.

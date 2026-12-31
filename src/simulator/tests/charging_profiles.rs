@@ -1932,6 +1932,46 @@ fn retained_limits_use_the_wire_precision_of_the_active_protocol() {
   }
 }
 
+#[tokio::test]
+async fn strict_underflow_can_select_the_station_maximum_for_removal() {
+  for protocol in v2_x_protocols() {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    station.config.strict = true;
+    let cap =
+      profile_with_limit(protocol, "ChargingStationMaxProfile", 7, "W", 0.0);
+    station.apply_set_charging_profile(0, &cap).unwrap();
+    let local = profile_with_limit(protocol, "TxDefaultProfile", 8, "W", 2.0);
+    station.apply_set_charging_profile(1, &local).unwrap();
+    for id in 1..=2 {
+      station
+        .start_transaction(id, "driver".into(), false, None, false)
+        .unwrap();
+      assert_eq!(
+        station.connectors[&id].status(),
+        ConnectorStatus::SuspendedEvse
+      );
+    }
+
+    // The decoded criteria select EVSE zero, even in strict mode.
+    let (mut write, _rx, _tx, mut peer) = in_memory_ws_pair().await;
+    let frame = r#"[2,"clear","ClearChargingProfile",{
+      "chargingProfileCriteria":{"evseId":1e-400}
+    }]"#;
+    station
+      .handle_ws_text(frame.into(), &mut write)
+      .await
+      .unwrap();
+    assert!(matches!(read_ocpp_frame(&mut peer).await,
+      OcppFrame::CallResult { payload, .. } if payload["status"] == "Accepted"
+    ));
+    assert!(station.station_max_profile.is_none());
+    assert_eq!(station.default_profiles[&1].id, Some(8));
+    for id in 1..=2 {
+      assert_eq!(station.connectors[&id].status(), ConnectorStatus::Occupied);
+    }
+  }
+}
+
 #[test]
 fn station_maximum_caps_both_connectors_in_either_installation_order() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {

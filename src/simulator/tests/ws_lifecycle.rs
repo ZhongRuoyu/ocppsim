@@ -2821,13 +2821,118 @@ async fn integral_payload_numbers_work_in_both_validation_modes() {
 }
 
 #[tokio::test]
+async fn strict_1_6_integer_rules_follow_the_action_schema() {
+  for text in ["1.0", "1e0"] {
+    let id: Value = serde_json::from_str(text).unwrap();
+    let (reply, station) = capture_inbound_call_response_with_strict(
+      OcppVersion::V1_6,
+      true,
+      "ChangeAvailability",
+      json!({"connectorId": id, "type": "Inoperative"}),
+    )
+    .await;
+    assert!(matches!(reply, OcppFrame::CallError { .. }), "{reply:?}");
+    assert!(station.queue.is_empty());
+
+    let (reply, _) = capture_inbound_call_response_with_strict(
+      OcppVersion::V1_6,
+      true,
+      "GetLog",
+      json!({
+        "logType": "SecurityLog", "requestId": id,
+        "log": {"remoteLocation":"https://example.org/log"}
+      }),
+    )
+    .await;
+    assert!(matches!(reply, OcppFrame::CallResult { .. }), "{reply:?}");
+  }
+}
+
+#[tokio::test]
+async fn availability_scope_uses_the_decoded_connector_number() {
+  // Draft 4 sees the representation selected by the JSON decoder for -0.
+  let negative_zero = serde_json::from_str::<Value>("-0").unwrap();
+  for (strict, id, all) in [
+    (true, "0", true),
+    (true, "-0", negative_zero.is_i64()),
+    (true, "-0.0", false),
+    (true, "0e0", false),
+    (true, "1e-400", false),
+    (false, "1e-400", true),
+  ] {
+    let mut station = simulator_for_tests();
+    station.config.strict = strict;
+    let (mut write, _rx, _tx, mut read) = in_memory_ws_pair().await;
+    let frame = format!(
+      r#"[2,"scope","ChangeAvailability",{{
+        "connectorId":{id},"type":"Inoperative"
+      }}]"#
+    );
+    station.handle_ws_text(frame, &mut write).await.unwrap();
+    let reply = read_ocpp_frame(&mut read).await;
+    let expected = if all {
+      assert!(
+        matches!(reply, OcppFrame::CallResult { ref payload, .. }
+        if payload["status"] == "Accepted"),
+        "{id}: {reply:?}"
+      );
+      ConnectorStatus::Unavailable
+    } else {
+      assert!(
+        matches!(reply, OcppFrame::CallError { ref code, .. }
+        if code == "FormationViolation"),
+        "{id}: {reply:?}"
+      );
+      ConnectorStatus::Available
+    };
+    assert!(station.connectors.values().all(|s| s.status() == expected));
+  }
+}
+
+#[tokio::test]
+async fn rounded_identifiers_can_select_a_connector_or_reservation() {
+  for protocol in v2_x_protocols() {
+    for strict in [false, true] {
+      let mut station = simulator_for_tests_with_protocol(protocol);
+      station.config.strict = strict;
+      let (mut write, _rx, _tx, mut read) = in_memory_ws_pair().await;
+      station.reserve_connector(2, 7).unwrap();
+      for frame in [
+        r#"[2,"scope","ChangeAvailability",{
+          "evse":{"id":1.00000000000000001},"operationalStatus":"Inoperative"
+        }]"#,
+        r#"[2,"cancel","CancelReservation",{
+          "reservationId":7.0000000000000001
+        }]"#,
+      ] {
+        station
+          .handle_ws_text(frame.into(), &mut write)
+          .await
+          .unwrap();
+        let reply = read_ocpp_frame(&mut read).await;
+        assert!(
+          matches!(reply, OcppFrame::CallResult { ref payload, .. }
+          if payload["status"] == "Accepted"),
+          "{reply:?}"
+        );
+      }
+      assert_eq!(
+        station.connectors[&1].status(),
+        ConnectorStatus::Unavailable
+      );
+      assert_eq!(station.connectors[&2].status(), ConnectorStatus::Available);
+    }
+  }
+}
+
+#[tokio::test]
 async fn fractional_and_out_of_range_ids_cannot_change_station_state() {
   for protocol in v2_x_protocols() {
     for strict in [false, true] {
       let mut station = simulator_for_tests_with_protocol(protocol);
       station.config.strict = strict;
       let (mut write, _rx, _tx, mut read) = in_memory_ws_pair().await;
-      for id in ["1e-400", "1.00000000000000001"] {
+      for id in ["1e-10", "1.0000000000000002", "65536"] {
         let frame = format!(
           r#"[2,"{id}","ChangeAvailability",{{
             "evse":{{"id":{id}}},"operationalStatus":"Inoperative"
@@ -2869,8 +2974,9 @@ async fn fractional_and_out_of_range_ids_cannot_change_station_state() {
 #[tokio::test]
 async fn start_response_preserves_exact_transaction_id() {
   for (id, expected) in [
-    ("9007199254740993.0", Some(9_007_199_254_740_993_i64)),
-    ("1.00000000000000001", None),
+    ("9007199254740993", Some(9_007_199_254_740_993_i64)),
+    ("9007199254740993.0", None),
+    ("1.0000000000000002", None),
   ] {
     let mut station = simulator_for_tests();
     station.config.strict = false;
@@ -2896,13 +3002,12 @@ async fn start_response_preserves_exact_transaction_id() {
 fn charging_profiles_and_filters_use_the_same_integer_bounds() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     let mut station = simulator_for_tests_with_protocol(protocol);
-    let mut profile: Value = serde_json::from_str(
-      r#"{"stackLevel":1.00000000000000001,
-          "chargingSchedulePeriod":[{"limit":32}]}"#,
-    )
-    .unwrap();
-    assert!(station.apply_set_charging_profile(1, &profile).is_err());
-    assert_no_charging_profiles(&station);
+    let mut profile = json!({"chargingSchedulePeriod":[{"limit":32}]});
+    for level in ["1.0000000000000002", "9007199254740993.0"] {
+      profile["stackLevel"] = serde_json::from_str(level).unwrap();
+      assert!(station.apply_set_charging_profile(1, &profile).is_err());
+      assert_no_charging_profiles(&station);
+    }
     let level = if protocol == OcppVersion::V1_6 {
       9_007_199_254_740_993_i64
     } else {
@@ -2940,7 +3045,15 @@ fn payload_integer_checks_scale_sign_and_bounds() {
     ("1230e-1", Some(123)),
     ("1e-2", None),
     ("-9223372036854775809.0", None),
-    ("9223372036854775807.0", Some(i64::MAX)),
+    ("9223372036854775807.0", None),
+    ("9007199254740991.0", Some(9_007_199_254_740_991)),
+    ("-9007199254740991.0", Some(-9_007_199_254_740_991)),
+    ("9007199254740992.0", None),
+    ("-9007199254740992.0", None),
+    ("9007199254740993.0", None),
+    ("9007199254740993", Some(9_007_199_254_740_993)),
+    ("1e-400", Some(0)),
+    ("1.00000000000000001", Some(1)),
     ("9223372036854775808", None),
     ("1e65", None),
     ("-9223372036854775808", Some(i64::MIN)),

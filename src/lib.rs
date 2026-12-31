@@ -86,6 +86,16 @@
 //!   [`ObservationError::Lagged`] reports missed events.
 //!   Command receipts remain available independently.
 //!
+//! # Numeric precision
+//!
+//! [`MeterReading`] stores signed and unsigned 64-bit integers exactly.
+//! Fractional measurements and charging limits use finite `f64` values.
+//! For protocol integer fields, send integer literals. Decimal and exponent
+//! forms can round to whole numbers or underflow to zero, even in control
+//! fields. Strict validation operates on decoded JSON. Use `0` for integer
+//! zero because the host's JSON features affect how `-0` is decoded.
+//! The [protocol support reference] details the supported ranges.
+//!
 //! [protocol support reference]: https://github.com/ZhongRuoyu/ocppsim/blob/main/docs/ocpp-support.md
 //! [GitHub repository README]: https://github.com/ZhongRuoyu/ocppsim
 

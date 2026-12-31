@@ -574,13 +574,12 @@ not recalculated automatically within a transaction.
 
 ## Behavioral Semantics
 
-The simulator validates required fields before mutating state for supported
-inbound flows.
-Malformed CALL payloads for supported actions receive format-violation
-CALLERROR responses instead of falling back to connector zero, empty strings,
-or silent no-op behavior.
-The wire error code is `FormationViolation` for OCPP 1.6 and
-`FormatViolation` for OCPP 2.x.
+The simulator validates required fields on the decoded JSON values before
+applying a supported request.
+[Numeric conversion](#numeric-inputs-and-vendor-data) can change which
+connector or reservation a number identifies.
+A supported CALL whose decoded payload fails validation receives a CALLERROR
+with `FormationViolation` on OCPP 1.6 or `FormatViolation` on OCPP 2.x.
 Malformed OCPP frames that cannot be parsed receive `ProtocolError`.
 Inbound CSMS `CALL` and OCPP 2.1 `SEND` message ids are tracked for the active
 WebSocket connection.
@@ -929,8 +928,10 @@ Security events are retained separately for delivery when space opens.
 
 Strict mode can be enabled with `--strict`, global `strict = true`, or
 per-charge-point `strict = true`.
-When enabled, inbound CALL payloads are validated against the checked-in
-request schema before simulator dispatch.
+Strict mode validates the decoded JSON representation against the
+checked-in schema before dispatch.
+It cannot recover digits or notation lost during
+[numeric conversion](#numeric-inputs-and-vendor-data).
 Schema-invalid requests return `FormationViolation` on OCPP 1.6 or
 `FormatViolation` on OCPP 2.x without mutating simulator state.
 Matching inbound CALLRESULT payloads are validated against the checked-in
@@ -942,11 +943,41 @@ Without strict mode, supported inbound actions still validate the fields needed
 by implemented behavior, but optional fields outside that behavior may be
 ignored.
 
+## Numeric Inputs and Vendor Data
+
 The simulator preserves the value of integer literals within range.
 It accepts signed 64-bit integers in OCPP 1.6 and signed 32-bit integers in
 OCPP 2.x, subject to narrower field limits.
 For example, a connector number must fit in an unsigned 16-bit integer,
 and a boot interval must be nonnegative.
+
+Where schema validation applies, OCPP 1.6 core schemas use Draft 4 and
+require integer notation for integer fields.
+Send zero as `0`.
+Although `-0` is valid integer notation, the default JSON decoder represents
+it as a float, so strict OCPP 1.6 core validation rejects it.
+With `serde_json/arbitrary_precision` the decoder represents it as integer
+zero and validation accepts it.
+Both configurations reject `-0.0` and `0e0` in these fields.
+The OCPP 1.6 security extensions and OCPP 2.x use Draft 6 and allow integral
+values such as `1.0` and `1e0`.
+When reading decimal or exponent notation as an integer, the simulator
+requires a whole `f64` value of magnitude at most 9007199254740991.
+For example, an OCPP 1.6 transaction ID of `9007199254740993` is exact,
+but `9007199254740993.0` is rejected.
+
+Floating-point conversion can round a fraction to an integer or underflow
+to zero, even in control fields.
+For example, a strict OCPP 2.x request can select EVSE 1 with
+`1.00000000000000001` or cancel reservation 7 with `7.0000000000000001`.
+Even in strict OCPP 2.x, `1e-400` in the `chargingProfileCriteria.evseId`
+field of `ClearChargingProfile` can underflow to zero.
+This selects station-wide profiles and can remove a limit that was
+suspending multiple connectors.
+In permissive OCPP 1.6, `1e-400` can select connector zero and change
+availability for the entire station.
+These limits apply even if the host retains the original decimal digits.
+Send integer fields in integer notation to avoid this ambiguity.
 
 ## Schema Source
 

@@ -219,7 +219,7 @@ async fn boot_retry_bounds_follow_the_protocol_integer_range() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn rounded_fractions_cannot_set_a_boot_interval() {
+async fn fractional_seconds_cannot_set_a_boot_interval() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     for status in ["Accepted", "Pending", "Rejected"] {
       let mut station = simulator_for_tests_with_protocol(protocol);
@@ -228,7 +228,7 @@ async fn rounded_fractions_cannot_set_a_boot_interval() {
       let (mut write, _rx, _tx, _read) = in_memory_ws_pair().await;
       station.try_send_next(&mut write).await.unwrap();
       let response = format!(
-        r#"[3,"m1",{{"status":"{status}","interval":1.99999999999999999,
+        r#"[3,"m1",{{"status":"{status}","interval":1.9999999999999998,
           "currentTime":"2026-11-03T00:00:00Z"}}]"#
       );
       station.handle_ws_text(response, &mut write).await.unwrap();
