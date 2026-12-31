@@ -231,14 +231,10 @@ impl Engine {
   }
 
   /// Keeps the request metadata for replies written during inbound dispatch.
-  pub(super) fn begin_incoming(&mut self, frame: &OcppFrame) {
-    if let Some(publisher) = &mut self.observations
-      && let OcppFrame::Call {
-        message_id, action, ..
-      } = frame
-    {
+  pub(super) fn begin_incoming_call(&mut self, message_id: &str, action: &str) {
+    if let Some(publisher) = &mut self.observations {
       publisher.reply_to = known_action(action).map(|action| PendingRequest {
-        message_id: message_id.clone(),
+        message_id: message_id.to_owned(),
         action: action.to_owned(),
         operation_id: None,
       });
@@ -249,7 +245,7 @@ impl Engine {
   fn response_origin(
     &self,
     direction: Direction,
-    frame: &OcppFrame,
+    kind: MessageKind,
     id: &str,
   ) -> (Option<&str>, Option<OperationId>) {
     if direction == Direction::Outgoing {
@@ -261,10 +257,7 @@ impl Engine {
         .map_or((None, None), |request| {
           (Some(request.action.as_str()), request.operation_id)
         })
-    } else if matches!(
-      frame,
-      OcppFrame::CallResult { .. } | OcppFrame::CallError { .. }
-    ) {
+    } else if matches!(kind, MessageKind::CallResult | MessageKind::CallError) {
       self
         .pending
         .as_ref()
@@ -274,6 +267,49 @@ impl Engine {
         })
     } else {
       (None, None)
+    }
+  }
+
+  /// Observes a request even when only the envelope could be decoded.
+  pub(super) fn observe_request(
+    &self,
+    direction: Direction,
+    kind: MessageKind,
+    id: &str,
+    action: &str,
+    payload: Option<&Value>,
+  ) {
+    if let Some(publisher) = &self.observations {
+      publisher.emit(EventKind::Protocol(protocol_message(
+        self.config.protocol,
+        direction,
+        kind,
+        Some(id),
+        (Some(action), None),
+        None,
+        payload,
+      )));
+    }
+  }
+
+  /// Correlates a result before validation can consume the pending request.
+  pub(super) fn observe_call_result(
+    &self,
+    direction: Direction,
+    id: &str,
+    payload: Option<&Value>,
+  ) {
+    if let Some(publisher) = &self.observations {
+      let kind = MessageKind::CallResult;
+      publisher.emit(EventKind::Protocol(protocol_message(
+        self.config.protocol,
+        direction,
+        kind,
+        Some(id),
+        self.response_origin(direction, kind, id),
+        None,
+        payload,
+      )));
     }
   }
 
@@ -298,28 +334,22 @@ impl Engine {
         } else {
           MessageKind::Send
         };
-        protocol_message(
-          self.config.protocol,
+        self.observe_request(
           direction,
           kind,
-          Some(message_id),
-          (Some(action), None),
-          None,
+          message_id,
+          action,
           Some(payload),
-        )
+        );
+        return;
       }
       OcppFrame::CallResult {
         message_id,
         payload,
-      } => protocol_message(
-        self.config.protocol,
-        direction,
-        MessageKind::CallResult,
-        Some(message_id),
-        self.response_origin(direction, frame, message_id),
-        None,
-        Some(payload),
-      ),
+      } => {
+        self.observe_call_result(direction, message_id, Some(payload));
+        return;
+      }
       OcppFrame::CallError {
         message_id, code, ..
       }
@@ -336,7 +366,7 @@ impl Engine {
           direction,
           kind,
           Some(message_id),
-          self.response_origin(direction, frame, message_id),
+          self.response_origin(direction, kind, message_id),
           Some(code),
           None,
         )

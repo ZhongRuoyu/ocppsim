@@ -341,6 +341,14 @@ impl Csms {
     .expect("simulator should send a frame")
   }
 
+  /// Checks the fallback response to a malformed OCPP envelope.
+  async fn expect_protocol_error(&mut self) {
+    let error = self.frame().await;
+    assert_eq!(error[0], 4);
+    assert_eq!(error[1], "-1");
+    assert_eq!(error[2], "ProtocolError");
+  }
+
   /// Sends a JSON value as one WebSocket text message.
   async fn send(&mut self, frame: Value) {
     self
@@ -5359,6 +5367,55 @@ async fn v1_6_ignores_unsupported_types_without_claiming_their_ids() {
 }
 
 #[tokio::test]
+async fn overflowing_payloads_preserve_unsupported_types_and_unknown_actions() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let settings = SimulatorSettings::builder().protocol(protocol).strict(true);
+    let mut peer = Csms::connect_with(settings, 10).await;
+    for (unsupported, id) in [
+      (r#"[99,"id",{"n":1e400}]"#, "id"),
+      (r#"[99,{"n":1e400}]"#, "-1"),
+    ] {
+      peer.socket.send(Message::text(unsupported)).await.unwrap();
+      if protocol != OcppVersion::V1_6 {
+        let error = peer.frame().await;
+        assert_eq!(error[0], 4);
+        assert_eq!(error[1], id);
+        assert_eq!(error[2], "MessageTypeNotSupported");
+      }
+    }
+
+    // The unsupported type must neither claim the ID nor dispatch a CALL.
+    let call = r#"[2,"id","UnknownAction",{"n":[1e400]}]"#;
+    for code in ["NotImplemented", "OccurrenceConstraintViolation"] {
+      peer.socket.send(Message::text(call)).await.unwrap();
+      let error = peer.frame().await;
+      assert_eq!(error[0], 4);
+      assert_eq!(error[1], "id");
+      assert_eq!(error[2], code);
+    }
+
+    let history = peer.finish().await;
+    assert!(history.iter().any(|event| matches!(&event.kind,
+      EventKind::Protocol(message)
+        if message.kind == MessageKind::Unsupported(99)
+          && message.message_id.as_deref() == Some("id")
+    )));
+    assert!(history.iter().any(|event| matches!(&event.kind,
+      EventKind::Protocol(message)
+        if message.direction == Direction::Incoming
+          && message.kind == MessageKind::Call
+          && message.message_id.as_deref() == Some("id")
+          && message.action.is_none() && message.payload.is_none()
+    )));
+    assert!(
+      !history
+        .iter()
+        .any(|event| matches!(event.kind, EventKind::MalformedFrame { .. }))
+    );
+  }
+}
+
+#[tokio::test]
 async fn rejections_malformed_responses_and_call_errors_are_not_success() {
   let mut peer = Csms::connect(OcppVersion::V1_6, 100).await;
   for (payload, rejection) in [
@@ -5413,6 +5470,7 @@ async fn rejections_malformed_responses_and_call_errors_are_not_success() {
   let error = wait_operation(&mut invalid_frame).await.unwrap_err();
   assert_eq!(error.kind(), ErrorKind::Protocol);
   assert_eq!(error.delivery(), Delivery::Responded);
+  peer.expect_protocol_error().await;
   peer
     .socket
     .send(Message::text("private-malformed-frame"))
@@ -7370,6 +7428,34 @@ async fn a_pending_start_blocks_only_transaction_triggers_that_include_it() {
 }
 
 #[tokio::test]
+async fn overflowing_start_response_releases_the_queued_heartbeat() {
+  let mut peer = Csms::connect(OcppVersion::V1_6, 100).await;
+  let mut start = peer.handle.start_transaction(1, "driver").unwrap();
+  let request = peer.call("StartTransaction").await;
+  let heartbeat = peer.handle.heartbeat().unwrap();
+  peer.wait_queued(heartbeat.id()).await;
+
+  let reply = format!(
+    r#"[3,{},{{"transactionId":1e400,"idTagInfo":{{"status":"Accepted"}}}}]"#,
+    request[1]
+  );
+  peer.socket.send(Message::text(reply)).await.unwrap();
+  let error = start.wait_for(DEADLINE).await.unwrap().unwrap_err();
+  assert_eq!(error.kind(), ErrorKind::Protocol);
+  assert_eq!(error.delivery(), Delivery::Responded);
+  assert_eq!(error.message_id(), request[1].as_str());
+  assert!(
+    peer.handle.observations().snapshot().connectors[&1]
+      .transaction
+      .is_none()
+  );
+  peer
+    .exchange(heartbeat, "Heartbeat", json!({"currentTime": NOW}))
+    .await;
+  peer.finish().await;
+}
+
+#[tokio::test]
 async fn invalid_start_responses_roll_back_unsent_transaction_requests() {
   let accepted = json!({"status": "Accepted"});
   let extra_field = json!({"idTokenInfo": accepted, "invalid": true});
@@ -7830,6 +7916,120 @@ async fn only_the_current_token_can_authorize_a_remote_start() {
     assert!(tx.authorization_accepted);
     peer.finish().await;
   }
+}
+
+#[tokio::test]
+async fn overflowing_results_preserve_observations_before_rejection() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 10).await;
+    let unsolicited = r#"[3,"unsolicited",{"n":1e400}]"#;
+    peer.socket.send(Message::text(unsolicited)).await.unwrap();
+    let mut boot = peer.handle.boot().unwrap();
+    let request = peer.call("BootNotification").await;
+    let id = request[1].as_str().unwrap();
+    let invalid = r#"[3,"bad",[1e400]]"#;
+    for frame in [r#"[3,"other",{"n":1e400}]"#, invalid] {
+      peer.socket.send(Message::text(frame)).await.unwrap();
+    }
+    peer.expect_protocol_error().await;
+    let reply = format!(
+      r#"[3,"{id}",{{
+        "interval":1e400,"status":"Accepted","currentTime":"{NOW}"
+      }}]"#
+    );
+    peer.socket.send(Message::text(reply)).await.unwrap();
+    let error = wait_operation(&mut boot).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Protocol);
+    assert_eq!(error.delivery(), Delivery::Responded);
+    assert_eq!(error.message_id(), Some(id));
+
+    let history = peer.finish().await;
+    let mut seen = Vec::new();
+    let mut malformed = Vec::new();
+    for event in &history {
+      match &event.kind {
+        EventKind::Protocol(message)
+          if message.direction == Direction::Incoming
+            && message.kind == MessageKind::CallResult =>
+        {
+          match message.message_id.as_deref() {
+            Some("unsolicited" | "other") => {
+              assert!(message.action.is_none());
+              assert!(message.operation_id.is_none());
+            }
+            Some("bad") => panic!("array payload is not a result object"),
+            Some(value) if value == id => {
+              assert_eq!(message.action.as_deref(), Some("BootNotification"));
+              assert_eq!(message.operation_id, Some(boot.id()));
+              if serde_json::from_str::<Value>("1e400").is_err() {
+                assert!(message.payload.is_none());
+              }
+            }
+            _ => continue,
+          }
+          seen.push(message.message_id.as_deref().unwrap());
+        }
+        EventKind::MalformedFrame { bytes, .. } => malformed.push(*bytes),
+        EventKind::ValidationFailed { message_id, .. } if message_id == id => {
+          seen.push("rejected");
+        }
+        _ => {}
+      }
+    }
+    assert_eq!(seen, ["unsolicited", "other", id, "rejected"]);
+    assert_eq!(malformed, [invalid.len()]);
+  }
+}
+
+#[tokio::test]
+async fn overflowing_numbers_keep_request_and_response_ids_independent() {
+  let settings = SimulatorSettings::builder()
+    .protocol(OcppVersion::V2_1)
+    .strict(true);
+  let mut peer = Csms::connect_with(settings, 100).await;
+  let mut boot = peer.handle.boot().unwrap();
+  let request = peer.call("BootNotification").await;
+  let id = &request[1];
+
+  // A CSMS request may use the same ID as our outstanding call.
+  let call = format!(
+    r#"[2,{id},"ChangeAvailability",{{
+      "evse":{{"id":1e400}},"operationalStatus":"Inoperative"
+    }}]"#
+  );
+  peer.socket.send(Message::text(call)).await.unwrap();
+  let rejection = peer.frame().await;
+  assert_eq!(rejection[0], 4);
+  assert_eq!(rejection[1], *id);
+  assert_eq!(rejection[2], "FormatViolation");
+  let state = peer.handle.observations().snapshot();
+  assert_eq!(state.pending.unwrap().operation_id, Some(boot.id()));
+  assert_eq!(
+    state.connectors[&1].status,
+    ocppsim::ConnectorStatus::Available
+  );
+
+  let reply = format!(
+    r#"[3,{id},{{"interval":1e400,"status":"Accepted","currentTime":"{NOW}"}}]"#
+  );
+  peer.socket.send(Message::text(reply)).await.unwrap();
+  let correction = peer.frame().await;
+  assert_eq!(correction[0], 5);
+  assert_eq!(correction[1], *id);
+  assert_eq!(correction[2], "FormatViolation");
+  let error = wait_operation(&mut boot).await.unwrap_err();
+  assert_eq!(error.kind(), ErrorKind::Protocol);
+  assert_eq!(error.delivery(), Delivery::Responded);
+  let state = peer.handle.observations().snapshot();
+  assert!(state.pending.is_none());
+  assert_eq!(state.registration, Some(BootRegistrationStatus::Failed));
+  let history = peer.finish().await;
+  assert!(history.iter().any(|event| matches!(&event.kind,
+    EventKind::Protocol(message)
+      if message.kind == MessageKind::CallResultError
+        && message.operation_id == Some(boot.id())
+        && message.action.as_deref() == Some("BootNotification")
+  )));
 }
 
 #[tokio::test]
@@ -8302,22 +8502,119 @@ fn validation_failures(history: &[Event], frame: &Value) -> usize {
 }
 
 #[tokio::test]
+async fn invalid_unicode_in_error_details_leaves_the_stop_pending() {
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 100).await;
+    let _ = peer.start_local_transaction(protocol).await;
+    let mut stop = peer.handle.stop_transaction(1, None).unwrap();
+    let request = peer.call("TransactionEvent").await;
+    for details in [r#"{"info":"\uD800"}"#, r#"{"n":1e400,"info":"\uD800"}"#] {
+      let reply = format!(r#"[4,{},"GenericError","",{details}]"#, request[1]);
+      peer.socket.send(Message::text(reply)).await.unwrap();
+      peer.expect_protocol_error().await;
+    }
+    peer
+      .send(json!([2, "trigger", "TriggerMessage", {
+        "requestedMessage":"TransactionEvent"
+      }]))
+      .await;
+    assert_eq!(peer.response("trigger").await["status"], "Rejected");
+    peer.reply(&request, json!({})).await;
+    wait_operation(&mut stop).await.unwrap();
+    let history = peer.finish().await;
+    assert_eq!(validation_failures(&history, &request), 0);
+  }
+}
+
+#[tokio::test]
+async fn opaque_error_details_preserve_a_definitive_stop_rejection() {
+  let overflow = r#"{"extra":[{"n":1e400,
+    "pair":"\uD83D\uDE00","text":"a\"b\\uD800"}]}"#;
+  let deep = format!(r#"{{"info":{}0{}}}"#, "[".repeat(130), "]".repeat(130));
+  assert!(serde_json::from_str::<Value>(&deep).is_err());
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for details in [overflow, &deep] {
+      let mut peer = Csms::connect(protocol, 100).await;
+      let _ = peer.start_local_transaction(protocol).await;
+      let before = peer.handle.observations().snapshot().connectors[&1].status;
+      let mut stop = peer.handle.stop_transaction(1, None).unwrap();
+      let action = if protocol == OcppVersion::V1_6 {
+        "StopTransaction"
+      } else {
+        "TransactionEvent"
+      };
+      let request = peer.call(action).await;
+      let reply = format!(r#"[4,{},"GenericError","",{details}]"#, request[1]);
+      peer.socket.send(Message::text(reply)).await.unwrap();
+      let error = wait_operation(&mut stop).await.unwrap_err();
+      assert_eq!(error.kind(), ErrorKind::Protocol);
+      assert_eq!(error.delivery(), Delivery::Responded);
+      assert_eq!(error.message_id(), request[1].as_str());
+      assert_eq!(
+        peer.handle.observations().snapshot().connectors[&1].status,
+        before
+      );
+      assert!(error.message().contains("GenericError"));
+      if protocol != OcppVersion::V1_6 {
+        peer
+          .send(json!([2, "trigger", "TriggerMessage", {
+            "requestedMessage":"TransactionEvent"
+          }]))
+          .await;
+        assert_eq!(peer.response("trigger").await["status"], "Accepted");
+        let update = peer.call("TransactionEvent").await;
+        assert_eq!(update[3]["triggerReason"], "Trigger");
+        peer.reply(&update, json!({})).await;
+      }
+
+      let history = peer.finish().await;
+      assert_eq!(validation_failures(&history, &request), 0);
+      assert!(history.iter().any(|event| matches!(&event.kind,
+        EventKind::Protocol(message)
+          if message.kind == MessageKind::CallError
+            && message.operation_id == Some(stop.id())
+            && message.error_code.as_deref() == Some("GenericError")
+      )));
+      assert!(
+        !history
+          .iter()
+          .any(|event| matches!(event.kind, EventKind::MalformedFrame { .. }))
+      );
+    }
+  }
+}
+
+#[tokio::test]
 async fn call_result_error_length_checks_leave_a_same_id_stop_pending() {
-  for (length, failures) in [(255, 0), (256, 1)] {
+  for (length, failures, details) in [
+    (255, 0, "{}"),
+    (256, 1, "{}"),
+    (255, 0, r#"{"n":1e400}"#),
+    (256, 1, r#"{"n":1e400}"#),
+  ] {
     let protocol = OcppVersion::V2_1;
     let mut peer = Csms::connect(protocol, 100).await;
     let _ = peer.start_local_transaction(protocol).await;
     let mut stop = peer.handle.stop_transaction(1, None).unwrap();
     let request = peer.call("TransactionEvent").await;
     let description = "\u{10437}".repeat(length);
-    peer
-      .send(json!([5, request[1], "GenericError", description, {}]))
-      .await;
+    let reply = format!(
+      r#"[5,{},"GenericError","{description}",{details}]"#,
+      request[1]
+    );
+    peer.socket.send(Message::text(reply)).await.unwrap();
     peer.reply(&request, json!({})).await;
     wait_operation(&mut stop).await.unwrap();
 
     let history = peer.finish().await;
     assert_eq!(validation_failures(&history, &request), failures);
+    assert!(history.iter().any(|event| matches!(&event.kind,
+      EventKind::Protocol(message)
+        if message.kind == MessageKind::CallResultError
+          && message.direction == Direction::Incoming
+          && message.message_id.as_deref() == request[1].as_str()
+          && message.operation_id.is_none()
+    )));
   }
 }
 
@@ -8328,12 +8625,16 @@ async fn invalid_stop_replies_allow_only_a_stop_retry_for_the_transaction() {
     let mut cases = vec![
       (false, None),
       (true, None),
-      (false, Some(("GenericError", "", Value::Null))),
-      (true, Some(("Unknown", "", json!({})))),
+      (false, Some(("GenericError", "", "null"))),
+      (true, Some(("Unknown", "", "{}"))),
+      (true, Some(("Unknown", "", r#"{"n":1e400}"#))),
+      (false, Some(("GenericError", "", "[1e400]"))),
+      (true, Some(("GenericError", "", "1e400"))),
     ];
     if protocol != OcppVersion::V1_6 {
       for strict in [false, true] {
-        cases.push((strict, Some(("GenericError", &long, json!({})))));
+        cases.push((strict, Some(("GenericError", &long, "{}"))));
+        cases.push((strict, Some(("GenericError", &long, r#"{"n":1e400}"#))));
       }
     }
     for (strict, call_error) in cases {
@@ -8350,9 +8651,9 @@ async fn invalid_stop_replies_allow_only_a_stop_retry_for_the_transaction() {
       let mut stop = peer.handle.stop_transaction_online(1, None).unwrap();
       let request = peer.call(action).await;
       if let Some((code, description, details)) = &call_error {
-        peer
-          .send(json!([4, request[1], code, description, details]))
-          .await;
+        let reply =
+          format!(r#"[4,{},"{code}","{description}",{details}]"#, request[1]);
+        peer.socket.send(Message::text(reply)).await.unwrap();
       } else if protocol == OcppVersion::V1_6 {
         peer.reply(&request, Value::Null).await;
       } else {
@@ -8367,6 +8668,9 @@ async fn invalid_stop_replies_allow_only_a_stop_retry_for_the_transaction() {
         peer.handle.observations().snapshot().connectors[&1].status,
         ocppsim::ConnectorStatus::Finishing
       );
+      if matches!(call_error, Some((_, _, "[1e400]" | "1e400"))) {
+        peer.expect_protocol_error().await;
+      }
       if strict && protocol == OcppVersion::V2_1 && call_error.is_none() {
         let correction = peer.frame().await;
         assert_eq!(correction[0], 5);

@@ -18,12 +18,12 @@ use super::request::{
 
 impl Engine {
   /// Dispatches an inbound OCPP 2.x CALL action and sends its response.
-  pub(in crate::simulator) async fn handle_incoming_call_v2_x(
+  pub(super) async fn handle_incoming_call_v2_x(
     &mut self,
     write: &mut impl WsMessageSink,
     message_id: &str,
     action: &str,
-    payload: Value,
+    payload: Result<&Value, &str>,
   ) -> Result<()> {
     let Some(parsed_action) = IncomingAction_V2_X::parse(action) else {
       return self
@@ -31,12 +31,18 @@ impl Engine {
         .await;
     };
 
+    let payload = match payload {
+      Ok(payload) => payload,
+      Err(error) => {
+        return self.reject_invalid_request(write, message_id, error).await;
+      }
+    };
     self
       .handle_parsed_incoming_call_v2_x_primary(
         write,
         message_id,
         parsed_action,
-        &payload,
+        payload,
       )
       .await
   }

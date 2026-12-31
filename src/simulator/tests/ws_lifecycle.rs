@@ -418,6 +418,63 @@ async fn error_logs_redact_free_text_before_serializing_the_trace() {
 }
 
 #[tokio::test]
+async fn overflowing_payloads_are_identifiable_in_diagnostics() {
+  let (mut station, mut events) =
+    simulator_for_tests_with_protocol_and_ui(OcppVersion::V2_1);
+  station.config.trace_frames = true;
+  station.connected = true;
+  station.enqueue_boot_with_registration_state().unwrap();
+  let (mut write, _rx, _tx, mut read) = in_memory_ws_pair().await;
+  station.try_send_next(&mut write).await.unwrap();
+  let _boot = read_ocpp_frame(&mut read).await;
+  drain_log_messages(&mut events);
+
+  for (header, summary) in [
+    (r#"3,"m1""#, "CALLRESULT m1"),
+    (
+      r#"6,"wss://user:secret@host/","VendorAction""#,
+      "SEND wss://<redacted>@host/",
+    ),
+    (r#"2,"call","VendorAction""#, "CALL call"),
+  ] {
+    let frame = format!(
+      r#"[{header},{{"interval":1e400,"AuthorizationKey":"private-key"}}]"#
+    );
+    station.handle_ws_text(frame, &mut write).await.unwrap();
+    let logs = drain_log_messages(&mut events);
+    assert!(logs.iter().any(|line| line.contains(summary)), "{logs:?}");
+    assert!(logs.iter().all(|line| !line.contains("private-key")));
+    assert!(logs.iter().all(|line| !line.contains("secret")));
+    if serde_json::from_str::<Value>("1e400").is_err() {
+      assert!(logs.iter().any(|line| line.contains("payload omitted")));
+      assert!(
+        logs
+          .iter()
+          .any(|line| line.contains("could not be decoded"))
+      );
+      assert!(logs.iter().all(|line| !line.contains("AuthorizationKey")));
+    }
+  }
+  assert_eq!(
+    station.boot_registration_status,
+    BootRegistrationStatus::Failed
+  );
+}
+
+#[tokio::test]
+async fn overflowing_error_details_never_leak_into_traces() {
+  for kind in [4, 5] {
+    let frame = format!(
+      r#"[{kind},"id","GenericError","failed",
+        {{"n":1e400,"AuthorizationKey":"private-key"}}]"#
+    );
+    let events = capture_ws_text_events(OcppVersion::V2_1, frame).await;
+    assert_log_contains(&events, "id GenericError failed");
+    assert!(!format!("{events:?}").contains("private-key"));
+  }
+}
+
+#[tokio::test]
 async fn trace_frames_redacts_call_error_details() {
   let password = "0123456789abcdef0123456789abcdef";
   let frame = json!([
@@ -1376,7 +1433,7 @@ async fn remote_start_stop_v1_6_rejected_until_boot_accepted() {
   simulator.boot_registration_status = BootRegistrationStatus::Pending;
 
   simulator
-    .handle_incoming_call_v1_6(
+    .handle_incoming_call(
       &mut write,
       "start-before-boot",
       "RemoteStartTransaction",
@@ -1404,7 +1461,7 @@ async fn remote_start_stop_v1_6_rejected_until_boot_accepted() {
     .expect("local transaction");
 
   simulator
-    .handle_incoming_call_v1_6(
+    .handle_incoming_call(
       &mut write,
       "stop-before-boot",
       "RemoteStopTransaction",
@@ -1596,7 +1653,7 @@ async fn request_start_stop_v2_x_rejected_until_boot_accepted() {
     simulator.boot_registration_status = BootRegistrationStatus::Pending;
 
     simulator
-      .handle_incoming_call_v2_x(
+      .handle_incoming_call(
         &mut write,
         "start-before-boot",
         "RequestStartTransaction",
@@ -1633,7 +1690,7 @@ async fn request_start_stop_v2_x_rejected_until_boot_accepted() {
       .expect("active transaction uid");
 
     simulator
-      .handle_incoming_call_v2_x(
+      .handle_incoming_call(
         &mut write,
         "stop-before-boot",
         "RequestStopTransaction",
@@ -1798,7 +1855,7 @@ async fn offline_v2_x_transaction_stays_local_after_connecting() {
       ),
     ] {
       simulator
-        .handle_incoming_call_v2_x(&mut write, action, action, request)
+        .handle_incoming_call(&mut write, action, action, request)
         .await
         .unwrap();
       let OcppFrame::CallResult { payload, .. } =
@@ -1855,7 +1912,7 @@ async fn request_start_v2_x_reuses_the_queued_start_snapshot() {
     simulator.config.outbound_queue_limit = 1;
 
     simulator
-      .handle_incoming_call_v2_x(
+      .handle_incoming_call(
         &mut write,
         "duplicate-start",
         "RequestStartTransaction",
@@ -1918,7 +1975,7 @@ async fn request_start_v2_x_rejects_faulted_or_unavailable_active_evse() {
         .unwrap();
 
       simulator
-        .handle_incoming_call_v2_x(
+        .handle_incoming_call(
           &mut write,
           "remote-start",
           "RequestStartTransaction",
@@ -1980,7 +2037,7 @@ async fn request_start_v2_x_rejects_authorized_active_evse() {
     simulator.queue.clear();
 
     simulator
-      .handle_incoming_call_v2_x(
+      .handle_incoming_call(
         &mut write,
         "duplicate-start",
         "RequestStartTransaction",
@@ -2643,7 +2700,7 @@ async fn strict_mode_sends_call_result_error_for_invalid_v2_1_response() {
   assert_eq!(error_message_id, message_id);
   assert_eq!(code, "FormatViolation");
   assert!(description.chars().count() <= 255);
-  assert_eq!(details, json!({}));
+  assert_eq!(details, Some(json!({})));
   assert!(simulator.pending.is_none());
   assert_eq!(
     simulator.boot_registration_status,
@@ -3492,7 +3549,7 @@ async fn mock_csms_remote_start_meter_and_stop_v2_x_lifecycle() {
       in_memory_ws_pair().await;
     let mut simulator = simulator_for_tests_with_protocol(protocol);
     simulator
-      .handle_incoming_call_v2_x(
+      .handle_incoming_call(
         &mut write,
         "remote-start",
         "RequestStartTransaction",
@@ -3514,7 +3571,7 @@ async fn mock_csms_remote_start_meter_and_stop_v2_x_lifecycle() {
       .active_transaction_uid(1)
       .expect("active transaction uid");
     simulator
-      .handle_incoming_call_v2_x(
+      .handle_incoming_call(
         &mut write,
         "remote-stop",
         "RequestStopTransaction",
@@ -3550,6 +3607,240 @@ async fn mock_csms_remote_start_meter_and_stop_v2_x_lifecycle() {
         .get(&1)
         .map(|item| item.status().as_str()),
       Some("Finishing")
+    );
+  }
+}
+
+#[tokio::test]
+async fn envelope_decisions_do_not_depend_on_payload_depth() {
+  // Exceed the decoder's nesting limit even with arbitrary precision.
+  let deep = format!(r#"{{"n":{}0{}}}"#, "[".repeat(130), "]".repeat(130));
+  assert!(serde_json::from_str::<Value>(&deep).is_err());
+
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let outcome = async |text: String| {
+      let mut station = simulator_for_tests_with_protocol(protocol);
+      let (mut write, _rx, _tx, mut read) = in_memory_ws_pair().await;
+      station.enqueue_heartbeat();
+      station.try_send_next(&mut write).await.unwrap();
+      assert!(matches!(read_ocpp_frame(&mut read).await,
+        OcppFrame::Call { message_id, .. } if message_id == "m1"));
+
+      station.handle_ws_text(text, &mut write).await.unwrap();
+      write.close().await.unwrap();
+      // Error descriptions and details can depend on the decoder failure.
+      let mut replies = Vec::new();
+      while let Message::Text(text) = read.next().await.unwrap().unwrap() {
+        let OcppFrame::CallError {
+          message_id, code, ..
+        } = parse_frame(&text).unwrap()
+        else {
+          panic!("unexpected reply: {text}");
+        };
+        replies.push((message_id, code));
+      }
+      (
+        replies,
+        station.incoming_message_ids,
+        station.pending.is_some(),
+      )
+    };
+
+    for frame in [
+      r#"[-0,"m1",{}]"#,
+      r#"[99,"m1",{}]"#,
+      "[99,42,{}]",
+      r#"[2,"m1","UnknownAction",{}]"#,
+      r#"[2.0,"m1","UnknownAction",{}]"#,
+      r#"[2e0,"m1","UnknownAction",{}]"#,
+      r#"[2,42,"UnknownAction",{}]"#,
+      r#"[2,"m1",{}]"#,
+      r#"[2,"m1","UnknownAction",{},0]"#,
+      r#"[3,"m1",{}]"#,
+      r#"[3,"other",{}]"#,
+      r#"[4,"m1","GenericError","",{}]"#,
+      r#"[4,"m1",42,"",{}]"#,
+      r#"[5,"m1","GenericError","",{}]"#,
+      r#"[6,"m1","VendorAction",{}]"#,
+    ] {
+      let ordinary = outcome(frame.into()).await;
+      assert_eq!(
+        outcome(frame.replace("{}", &deep)).await,
+        ordinary,
+        "{protocol:?} {frame}"
+      );
+      // A malformed envelope takes the recovery path at both depths.
+      if crate::ocpp::parse_frame_for_protocol(protocol, frame).is_err() {
+        assert_eq!(
+          ordinary.0,
+          [("-1".to_string(), "ProtocolError".to_string())],
+          "{protocol:?} {frame}"
+        );
+      }
+    }
+  }
+}
+
+#[tokio::test]
+async fn overflow_recovery_respects_direction_and_validates_the_whole_frame() {
+  let mut station = simulator_for_tests_with_protocol(OcppVersion::V2_1);
+  station.connected = true;
+  station.enqueue_boot_with_registration_state().unwrap();
+  let (mut write, _rx, _tx, mut read) = in_memory_ws_pair().await;
+  station.try_send_next(&mut write).await.unwrap();
+  let _boot = read_ocpp_frame(&mut read).await;
+  for frame in [
+    r#"[3,"other",{"interval":1e400}]"#,
+    r#"[5,"m1","FormatViolation","",{"n":1e400}]"#,
+    r#"[6,"m1","VendorAction",{"n":1e400}]"#,
+  ] {
+    station
+      .handle_ws_text(frame.into(), &mut write)
+      .await
+      .unwrap();
+    assert_eq!(station.pending.as_ref().unwrap().message_id, "m1");
+  }
+
+  // Invalid JSON and unpaired surrogates cannot prove the peer replied.
+  for frame in [
+    r#"[3,"m1",{"interval":1e400}"#,
+    r#"[3,"m1",{"interval":1e400}] trailing"#,
+    r#"[4,"m1","GenericError","",{"n":1e400}"#,
+    r#"[4,"m1","GenericError","",{"n":1e400}] trailing"#,
+    r#"[99,"id",{"n":1e400}] trailing"#,
+    r#"[4,"m1","GenericError","",{"info":"\uD800"}]"#,
+    r#"[4,"m1","GenericError","",{"n":1e400,"list":[{"\uDC00":0}]}]"#,
+    r#"[3,"m1",{"extra":["a\"b\uD800"],"interval":1e400}]"#,
+  ] {
+    station
+      .handle_ws_text(frame.into(), &mut write)
+      .await
+      .unwrap();
+    assert_eq!(station.pending.as_ref().unwrap().message_id, "m1");
+    assert!(matches!(read_ocpp_frame(&mut read).await,
+      OcppFrame::CallError { message_id, code, .. }
+        if message_id == "-1" && code == "ProtocolError"));
+  }
+
+  station
+    .handle_ws_text(
+      r#"[4,"m1","InternalError","",{"n":1e400}]"#.into(),
+      &mut write,
+    )
+    .await
+    .unwrap();
+  assert!(station.pending.is_none());
+  assert_eq!(
+    station.boot_registration_status,
+    BootRegistrationStatus::Failed
+  );
+}
+
+#[tokio::test]
+async fn overflowing_requests_preserve_admission_and_schema_precedence() {
+  for (protocol, action) in [
+    (OcppVersion::V1_6, "UpdateFirmware"),
+    (OcppVersion::V2_0_1, "GetBaseReport"),
+    (OcppVersion::V2_1, "BatterySwap"),
+  ] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    let (mut write, _rx, _tx, mut read) = in_memory_ws_pair().await;
+    for (id, strict, expected) in [
+      ("loose", false, "NotSupported"),
+      ("strict", true, format_violation_code(protocol)),
+    ] {
+      station.config.strict = strict;
+      let call = format!(r#"[2,"{id}","{action}",{{"n":1e400}}]"#);
+      station.handle_ws_text(call, &mut write).await.unwrap();
+      assert!(matches!(read_ocpp_frame(&mut read).await,
+        OcppFrame::CallError { message_id, code, .. }
+          if message_id == id && code == expected));
+    }
+
+    if protocol != OcppVersion::V1_6 {
+      station.boot_registration_status = BootRegistrationStatus::Rejected;
+      let call = r#"[2,"bad","UnknownAction",{"n":1e400}]"#;
+      station
+        .handle_ws_text(call.into(), &mut write)
+        .await
+        .unwrap();
+      assert!(matches!(read_ocpp_frame(&mut read).await,
+        OcppFrame::CallError { message_id, code, .. }
+          if message_id == "bad" && code == "SecurityError"));
+    }
+  }
+}
+
+#[tokio::test]
+async fn malformed_envelopes_do_not_reserve_message_ids() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    station.config.strict = true;
+    let (mut write, _rx, _tx, mut read) = in_memory_ws_pair().await;
+    let mut malformed = vec![
+      r#"[2,"id","GetLocalListVersion",[]]"#,
+      r#"[2,"id","UnknownAction",[1e400]]"#,
+      r#"[2,"id","GetLocalListVersion",{"n":1e400},{}]"#,
+      r#"[3,"id",[]]"#,
+      r#"[4,"id","GenericError","",[]]"#,
+      r#"[4,"id",1,"",{"n":1e400}]"#,
+    ];
+    if protocol == OcppVersion::V2_1 {
+      malformed.extend([
+        r#"[5,"id","GenericError","",[1e400]]"#,
+        r#"[6,"id","VendorAction",[]]"#,
+      ]);
+    }
+    for frame in malformed {
+      station
+        .handle_ws_text(frame.into(), &mut write)
+        .await
+        .unwrap();
+      assert!(
+        matches!(read_ocpp_frame(&mut read).await,
+        OcppFrame::CallError { message_id, code, .. }
+          if message_id == "-1" && code == "ProtocolError"),
+        "{frame}"
+      );
+    }
+    let call = r#"[2,"id","GetLocalListVersion",{}]"#;
+    station
+      .handle_ws_text(call.into(), &mut write)
+      .await
+      .unwrap();
+    assert!(matches!(read_ocpp_frame(&mut read).await,
+      OcppFrame::CallResult { message_id, .. } if message_id == "id"));
+  }
+}
+
+#[tokio::test]
+async fn rejected_overflowing_requests_still_reserve_their_message_id() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    let (mut write, _rx, _tx, mut read) = in_memory_ws_pair().await;
+    let payload = if protocol == OcppVersion::V1_6 {
+      r#"{"connectorId":1e400,"type":"Inoperative"}"#
+    } else {
+      r#"{"evse":{"id":1e400},"operationalStatus":"Inoperative"}"#
+    };
+    let frame = format!(r#"[2,"change","ChangeAvailability",{payload}]"#);
+    for expected in [
+      format_violation_code(protocol),
+      "OccurrenceConstraintViolation",
+    ] {
+      station
+        .handle_ws_text(frame.clone(), &mut write)
+        .await
+        .unwrap();
+      assert!(matches!(read_ocpp_frame(&mut read).await,
+        OcppFrame::CallError { message_id, code, .. }
+          if message_id == "change" && code == expected));
+    }
+    assert!(
+      station
+        .connectors
+        .values()
+        .all(|s| s.status() == ConnectorStatus::Available)
     );
   }
 }
@@ -3881,7 +4172,7 @@ async fn request_start_v2_x_rejects_when_an_update_cannot_queue() {
     simulator.enqueue_heartbeat();
 
     simulator
-      .handle_incoming_call_v2_x(
+      .handle_incoming_call(
         &mut write,
         "remote-start",
         "RequestStartTransaction",

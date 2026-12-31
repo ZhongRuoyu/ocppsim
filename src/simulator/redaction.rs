@@ -43,7 +43,7 @@ pub(in crate::simulator) fn sanitized_trace_frame(frame: &OcppFrame) -> String {
       message_id,
       code,
       description,
-      details,
+      details: Some(details),
     } => build_call_error(
       &redact_text_secrets(message_id),
       &redact_text_secrets(code),
@@ -54,13 +54,17 @@ pub(in crate::simulator) fn sanitized_trace_frame(frame: &OcppFrame) -> String {
       message_id,
       code,
       description,
-      details,
+      details: Some(details),
     } => build_call_result_error(
       &redact_text_secrets(message_id),
       &redact_text_secrets(code),
       &redact_text_secrets(description),
       &redact_sensitive_fields(details),
     ),
+    OcppFrame::CallError { details: None, .. }
+    | OcppFrame::CallResultError { details: None, .. } => {
+      "OCPP error with undecodable details omitted from trace.".to_string()
+    }
     OcppFrame::Send {
       message_id,
       action,

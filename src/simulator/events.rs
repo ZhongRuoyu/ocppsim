@@ -238,6 +238,8 @@ pub enum MessageKind {
 /// visits more than 256 fields and array entries combined or a selected
 /// number exceeds 80 bytes in JSON notation after parsing.
 /// This includes OCPP 1.6 string samples and does not affect wire processing.
+/// If the simulator recovers a valid request or result envelope but cannot
+/// decode its object payload, the observation also omits the payload.
 ///
 /// The engine publishes these observations independently of terminal tracing.
 /// A matching request and response share a [`message_id`](Self::message_id)

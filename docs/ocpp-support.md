@@ -580,7 +580,52 @@ applying a supported request.
 connector or reservation a number identifies.
 A supported CALL whose decoded payload fails validation receives a CALLERROR
 with `FormationViolation` on OCPP 1.6 or `FormatViolation` on OCPP 2.x.
-Malformed OCPP frames that cannot be parsed receive `ProtocolError`.
+
+When the JSON decoder cannot represent a number such as `1e400` or reaches
+its nesting limit, the simulator can still validate the message envelope.
+For a known message type, recovery requires the correct number and types
+of fields, including an object for the payload or error details.
+The simulator checks the complete JSON syntax and rejects unpaired Unicode
+surrogates, including in nested keys and values.
+
+Malformed frames receive `ProtocolError` with the fallback ID `-1`.
+A malformed request does not reserve its message ID.
+A malformed `CALLRESULT` or `CALLERROR` in otherwise valid JSON can still
+identify a pending request that requires response validation.
+In that case the simulator fails the request and treats the outcome of
+a transaction stop as uncertain.
+
+The following rules apply to recovered envelopes.
+
+- OCPP 1.6 ignores unknown message types.
+  OCPP 2.x replies with `MessageTypeNotSupported` and uses `-1` if the
+  message ID is unreadable.
+- A CALL still passes through registration and duplicate checks.
+  For an object payload, an unknown action receives `NotImplemented` and
+  a recognized but unsupported action receives `NotSupported`.
+  In strict mode, validation against an available request schema takes
+  precedence and requires a decodable payload.
+- For `CALLERROR` and OCPP 2.1 `CALLRESULTERROR`, the simulator validates
+  the code and description and checks that the error details are an object.
+  The simulator skips the contents of that object during recovery.
+  An oversized number or nesting beyond the normal decoder's limit inside
+  the object therefore leaves a valid `CALLERROR` definitive, including
+  when the peer rejects a transaction stop.
+  A `CALLRESULTERROR` never settles a pending CALL with the same ID.
+- OCPP 2.1 `SEND` remains one-way and subject to duplicate checks.
+
+Supported actions and CALLRESULT processing require a fully decodable
+payload, even if the out-of-range number occurs in an unused vendor field.
+The host's JSON features can therefore affect which payloads are accepted.
+An undecodable CALLRESULT fails its matching pending call immediately.
+The receipt reports `Protocol` and `Responded`.
+In strict OCPP 2.1 mode, a matching invalid CALLRESULT also receives a
+`CALLRESULTERROR`.
+For a valid CALLRESULT envelope with an undecodable object payload, the
+simulator publishes the incoming protocol observation before rejection.
+The observation omits the payload and retains the message ID and any
+matching action and operation ID.
+
 Inbound CSMS `CALL` and OCPP 2.1 `SEND` message ids are tracked for the active
 WebSocket connection.
 Duplicate `CALL` ids receive `OccurrenceConstraintViolation` before dispatch,

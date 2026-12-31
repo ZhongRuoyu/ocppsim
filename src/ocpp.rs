@@ -1,5 +1,6 @@
 //! Defines protocol vocabulary, wire formats, and version-specific limits.
 
+use serde::de::{Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde_json::{Value, json};
 
 /// Minimum number of hexadecimal digits in a 1.6 authorization key.
@@ -419,14 +420,14 @@ pub enum OcppMessageTypeId {
 }
 
 impl OcppMessageTypeId {
-  /// Parses a numeric OCPP `MessageTypeId` into a typed enum.
-  pub fn from_i64(value: i64) -> Option<Self> {
+  /// Recognizes only the message types defined by this protocol.
+  fn parse(protocol: OcppVersion, value: i64) -> Option<Self> {
     match value {
       2 => Some(Self::Call),
       3 => Some(Self::CallResult),
       4 => Some(Self::CallError),
-      5 => Some(Self::CallResultError),
-      6 => Some(Self::Send),
+      5 if protocol == OcppVersion::V2_1 => Some(Self::CallResultError),
+      6 if protocol == OcppVersion::V2_1 => Some(Self::Send),
       _ => None,
     }
   }
@@ -2835,8 +2836,8 @@ pub enum OcppFrame {
     code: String,
     /// Human-readable explanation from the peer.
     description: String,
-    /// Additional error data supplied by the peer.
-    details: Value,
+    /// Error data, omitted only for a verified but undecodable object.
+    details: Option<Value>,
   },
   /// OCPP 2.1 report of a failure processing a CALLRESULT.
   CallResultError {
@@ -2846,8 +2847,8 @@ pub enum OcppFrame {
     code: String,
     /// Human-readable explanation from the peer.
     description: String,
-    /// Additional error data supplied by the peer.
-    details: Value,
+    /// Error data, omitted only for a verified but undecodable object.
+    details: Option<Value>,
   },
   /// OCPP 2.1 one-way message.
   Send {
@@ -2892,32 +2893,196 @@ pub fn parse_frame_for_protocol(
     .as_i64()
     .ok_or_else(|| "MessageTypeId must be an integer.".to_string())?;
   // Ignore unsupported payloads before applying any later dialect's schema.
-  let kind =
-    OcppMessageTypeId::from_i64(message_type).filter(|kind| match kind {
-      OcppMessageTypeId::CallResultError | OcppMessageTypeId::Send => {
-        protocol == OcppVersion::V2_1
-      }
-      _ => true,
-    });
+  let kind = OcppMessageTypeId::parse(protocol, message_type);
+  if array.len() < 2 && (kind.is_some() || protocol != OcppVersion::V1_6) {
+    return Err("OCPP frame is too short.".to_string());
+  }
   let id = array.get(1).and_then(Value::as_str);
-  let message_id = if kind.is_none() && protocol == OcppVersion::V1_6 {
-    // OCPP 1.6 has no error response for an unknown type. Recover a valid
-    // ID for observations only, even if the rest of the frame is missing.
+  let Some(kind) = kind else {
+    return unsupported_frame(protocol, message_type, id);
+  };
+  let message_id = id.map(validate_message_id).transpose()?.map(str::to_owned);
+  parse_known_frame(kind, message_id, array)
+}
+
+/// Preserves a usable ID without imposing a schema on an unknown type.
+fn unsupported_frame(
+  protocol: OcppVersion,
+  message_type: i64,
+  id: Option<&str>,
+) -> Result<OcppFrame, String> {
+  let id = if protocol == OcppVersion::V1_6 {
+    // OCPP 1.6 ignores these messages. The ID is for observations only.
     id.and_then(|id| validate_message_id(id).ok())
   } else {
-    if array.len() < 2 {
-      return Err("OCPP frame is too short.".to_string());
-    }
     id.map(validate_message_id).transpose()?
   };
+  Ok(OcppFrame::Unsupported {
+    message_type,
+    message_id: id.map(str::to_owned),
+  })
+}
 
-  match kind {
-    Some(kind) => parse_known_frame(kind, message_id, array),
-    None => Ok(OcppFrame::Unsupported {
-      message_type,
-      message_id,
-    }),
+/// Describes a complete wire envelope without retaining its body.
+pub(crate) enum RecoveredEnvelope {
+  /// A frame whose body is opaque to protocol processing.
+  Frame(OcppFrame),
+  /// A request or one-way message with an unreadable body.
+  Request {
+    /// Identifies one-way messages that must never receive a reply.
+    send: bool,
+    /// Validated ID for admission and duplicate checks.
+    message_id: String,
+    /// Action name used for routing only.
+    action: String,
+  },
+  /// A result with an unreadable object payload.
+  CallResult(String),
+  /// A malformed response envelope that still identifies its request.
+  MalformedResponse(String),
+}
+
+/// Checks for a JSON object while skipping its members without conversion.
+struct OpaqueObject;
+
+impl<'de> serde::Deserialize<'de> for OpaqueObject {
+  fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+    decoder.deserialize_map(IgnoredAny).map(|_| Self)
   }
+}
+
+/// Reads the frame fields that can affect dispatch and correlation.
+struct EnvelopeVisitor {
+  /// Negotiated dialect for interpreting message types.
+  protocol: OcppVersion,
+  /// On retry, recovers only a response ID or an unsupported message type.
+  header_only: bool,
+}
+
+impl<'de> Visitor<'de> for EnvelopeVisitor {
+  type Value = Option<RecoveredEnvelope>;
+
+  fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("an OCPP array frame")
+  }
+
+  fn visit_seq<A: SeqAccess<'de>>(
+    self,
+    mut seq: A,
+  ) -> Result<Self::Value, A::Error> {
+    use RecoveredEnvelope as Envelope;
+    // Match Value::as_i64 even when the host's JSON features affect -0.
+    let Some(message_type) = seq
+      .next_element::<serde_json::Number>()?
+      .and_then(|number| number.as_i64())
+    else {
+      return Ok(None);
+    };
+    let Some(kind) = OcppMessageTypeId::parse(self.protocol, message_type)
+    else {
+      // A non-string ID can itself contain an out-of-range number.
+      let id = if self.header_only {
+        seq.next_element::<IgnoredAny>()?;
+        None
+      } else {
+        let Some(id) = seq.next_element::<String>()? else {
+          return Ok(None);
+        };
+        Some(id)
+      };
+      while seq.next_element::<IgnoredAny>()?.is_some() {}
+      return Ok(
+        unsupported_frame(self.protocol, message_type, id.as_deref())
+          .ok()
+          .map(Envelope::Frame),
+      );
+    };
+    let Some(message_id) = seq.next_element::<String>()? else {
+      return Ok(None);
+    };
+    if validate_message_id(&message_id).is_err() {
+      return Ok(None);
+    }
+    if self.header_only {
+      if !matches!(
+        kind,
+        OcppMessageTypeId::CallResult | OcppMessageTypeId::CallError
+      ) {
+        return Ok(None);
+      }
+      while seq.next_element::<IgnoredAny>()?.is_some() {}
+      return Ok(Some(Envelope::MalformedResponse(message_id)));
+    }
+    let envelope = match kind {
+      OcppMessageTypeId::Call | OcppMessageTypeId::Send => {
+        let (Some(action), Some(OpaqueObject)) =
+          (seq.next_element()?, seq.next_element()?)
+        else {
+          return Ok(None);
+        };
+        Envelope::Request {
+          send: kind == OcppMessageTypeId::Send,
+          message_id,
+          action,
+        }
+      }
+      OcppMessageTypeId::CallResult => {
+        if seq.next_element::<OpaqueObject>()?.is_some() {
+          Envelope::CallResult(message_id)
+        } else {
+          Envelope::MalformedResponse(message_id)
+        }
+      }
+      OcppMessageTypeId::CallError | OcppMessageTypeId::CallResultError => {
+        let (Some(code), Some(description), Some(OpaqueObject)) = (
+          seq.next_element()?,
+          seq.next_element()?,
+          seq.next_element()?,
+        ) else {
+          return Ok(
+            (kind == OcppMessageTypeId::CallError)
+              .then_some(Envelope::MalformedResponse(message_id)),
+          );
+        };
+        Envelope::Frame(error_frame(kind, message_id, code, description, None))
+      }
+    };
+    Ok(Some(envelope))
+  }
+}
+
+/// Recovers routing fields without converting numbers in the body.
+/// A valid JSON number can exceed the host's float range.
+pub(crate) fn recover_envelope(
+  protocol: OcppVersion,
+  text: &str,
+) -> Option<RecoveredEnvelope> {
+  let read = |header_only| {
+    let mut decoder = serde_json::Deserializer::from_str(text);
+    let envelope = decoder.deserialize_seq(EnvelopeVisitor {
+      protocol,
+      header_only,
+    })?;
+    decoder.end()?;
+    Ok::<_, serde_json::Error>(envelope)
+  };
+  // A malformed reply may still identify the request it failed. Never
+  // admit a request or settle a stop as rejected from the header alone.
+  let envelope = read(false).or_else(|_| read(true)).ok()??;
+
+  // IgnoredAny checks escape syntax but accepts unpaired surrogates.
+  // The structure is now known, so each opening quote starts a string.
+  // Let serde_json validate it and locate its end, including for map keys.
+  if text.contains(r"\u") {
+    let mut rest = text;
+    while let Some(start) = rest.find('"') {
+      let mut strings = serde_json::Deserializer::from_str(&rest[start..])
+        .into_iter::<String>();
+      strings.next()?.ok()?;
+      rest = &rest[start + strings.byte_offset()..];
+    }
+  }
+  Some(envelope)
 }
 
 /// Validates the shape and fields of a supported message type.
@@ -2988,21 +3153,38 @@ fn parse_known_frame(
         .ok_or_else(|| "ErrorDescription must be a string.".to_string())?
         .to_string();
       let details = parse_nullable_object(&array[4])?;
-      if kind == OcppMessageTypeId::CallError {
-        Ok(OcppFrame::CallError {
-          message_id: parsed_id,
-          code,
-          description,
-          details,
-        })
-      } else {
-        Ok(OcppFrame::CallResultError {
-          message_id: parsed_id,
-          code,
-          description,
-          details,
-        })
-      }
+      Ok(error_frame(
+        kind,
+        parsed_id,
+        code,
+        description,
+        Some(details),
+      ))
+    }
+  }
+}
+
+/// Keeps errors about a result distinct from errors about a pending call.
+fn error_frame(
+  kind: OcppMessageTypeId,
+  message_id: String,
+  code: String,
+  description: String,
+  details: Option<Value>,
+) -> OcppFrame {
+  if kind == OcppMessageTypeId::CallError {
+    OcppFrame::CallError {
+      message_id,
+      code,
+      description,
+      details,
+    }
+  } else {
+    OcppFrame::CallResultError {
+      message_id,
+      code,
+      description,
+      details,
     }
   }
 }
@@ -3080,14 +3262,14 @@ fn parse_nullable_object(value: &Value) -> Result<Value, String> {
   }
 }
 
-/// Copies a message ID after checking its character limit.
-fn validate_message_id(value: &str) -> Result<String, String> {
+/// Checks the character limit for a received message ID.
+fn validate_message_id(value: &str) -> Result<&str, String> {
   if value.chars().count() > OCPP_MESSAGE_ID_MAX_CHARS {
     return Err(format!(
       "MessageId must be at most {OCPP_MESSAGE_ID_MAX_CHARS} characters."
     ));
   }
-  Ok(value.to_string())
+  Ok(value)
 }
 
 #[cfg(test)]

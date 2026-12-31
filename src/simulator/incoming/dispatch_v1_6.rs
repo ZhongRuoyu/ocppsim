@@ -13,12 +13,12 @@ use super::request::{
 
 impl Engine {
   /// Dispatches an inbound OCPP 1.6 CALL action and sends its response.
-  pub(in crate::simulator) async fn handle_incoming_call_v1_6(
+  pub(super) async fn handle_incoming_call_v1_6(
     &mut self,
     write: &mut impl WsMessageSink,
     message_id: &str,
     action: &str,
-    payload: Value,
+    payload: Result<&Value, &str>,
   ) -> Result<()> {
     let Some(parsed_action) = IncomingAction_V1_6::parse(action) else {
       return self
@@ -26,12 +26,30 @@ impl Engine {
         .await;
     };
 
+    if parsed_action == IncomingAction_V1_6::UpdateFirmware {
+      return self
+        .send_call_error(
+          write,
+          message_id,
+          OcppErrorCode::NotSupported.as_str(),
+          "Use SignedUpdateFirmware for OCPP 1.6 security whitepaper \
+          firmware updates.",
+          json!({}),
+        )
+        .await;
+    }
+    let payload = match payload {
+      Ok(payload) => payload,
+      Err(error) => {
+        return self.reject_invalid_request(write, message_id, error).await;
+      }
+    };
     self
       .handle_parsed_incoming_call_v1_6_primary(
         write,
         message_id,
         parsed_action,
-        &payload,
+        payload,
       )
       .await
   }
@@ -109,18 +127,6 @@ impl Engine {
         message_id,
         self.install_certificate_from_payload(payload)
       ),
-      IncomingAction_V1_6::UpdateFirmware => {
-        self
-          .send_call_error(
-            write,
-            message_id,
-            OcppErrorCode::NotSupported.as_str(),
-            "Use SignedUpdateFirmware for OCPP 1.6 security whitepaper \
-            firmware updates.",
-            json!({}),
-          )
-          .await?;
-      }
       IncomingAction_V1_6::RemoteStartTransaction => {
         self
           .handle_remote_start_transaction_call_v1_6(write, message_id, payload)
@@ -411,7 +417,7 @@ impl Engine {
   }
 
   /// Replies with `NotImplemented` for unrecognized OCPP 1.6 actions.
-  /// The primary dispatcher rejects `UpdateFirmware` with `NotSupported`.
+  /// The dispatcher rejects `UpdateFirmware` with `NotSupported`.
   async fn handle_unknown_incoming_action_v1_6(
     &mut self,
     write: &mut impl WsMessageSink,

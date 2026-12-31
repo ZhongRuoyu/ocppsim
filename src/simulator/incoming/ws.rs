@@ -5,9 +5,10 @@ use std::collections::btree_map::Entry;
 use futures_util::SinkExt;
 
 use crate::ocpp::{
-  OcppMessageTypeId, checked_error_description, parse_frame_for_protocol,
+  RecoveredEnvelope, checked_error_description, parse_frame_for_protocol,
+  recover_envelope,
 };
-use crate::simulator::events::{Direction, EventKind};
+use crate::simulator::events::{Direction, EventKind, MessageKind};
 use crate::simulator::observation::pending_request;
 
 use super::super::support::{boot_interval_seconds, payload_integer};
@@ -75,32 +76,15 @@ impl Engine {
     text: String,
     write: &mut impl WsMessageSink,
   ) -> Result<()> {
-    match parse_frame_for_protocol(self.config.protocol, &text) {
-      Ok(frame) => {
-        self.observe_frame(Direction::Incoming, &frame);
-        if self.config.trace_frames {
-          self.log_trace(LogLevel::Rx, sanitized_trace_frame(&frame));
-        }
-        self.begin_incoming(&frame);
-        let result = self.handle_parsed_ws_frame(frame, write).await;
-        if let Some(observer) = &mut self.observations {
-          observer.reply_to = None;
-        }
-        result?;
-        self.emit_runtime_state();
-      }
-      Err(error) => {
-        if let Some(observer) = &self.observations {
-          observer.emit(EventKind::MalformedFrame { bytes: text.len() });
-        }
-        if self.config.trace_frames {
-          self.log(LogLevel::Rx, "Malformed OCPP frame omitted from trace.");
-        }
-        self.reject_malformed_response(&text);
-        self.handle_malformed_ws_frame(write, error).await?;
-      }
+    let result = match parse_frame_for_protocol(self.config.protocol, &text) {
+      Ok(frame) => self.handle_parsed_ws_frame(frame, write).await,
+      Err(error) => self.handle_undecodable_frame(write, &text, &error).await,
+    };
+    if let Some(observer) = &mut self.observations {
+      observer.reply_to = None;
     }
-
+    result?;
+    self.emit_runtime_state();
     Ok(())
   }
 
@@ -110,6 +94,10 @@ impl Engine {
     frame: OcppFrame,
     write: &mut impl WsMessageSink,
   ) -> Result<()> {
+    self.observe_frame(Direction::Incoming, &frame);
+    if self.config.trace_frames {
+      self.log_trace(LogLevel::Rx, sanitized_trace_frame(&frame));
+    }
     match frame {
       OcppFrame::Call {
         message_id,
@@ -145,7 +133,7 @@ impl Engine {
           &message_id,
           &code,
           &description,
-          &details,
+          details.as_ref(),
         )?;
       }
       OcppFrame::CallResultError {
@@ -158,7 +146,7 @@ impl Engine {
           &message_id,
           &code,
           &description,
-          &details,
+          details.as_ref(),
         );
       }
       OcppFrame::Send {
@@ -203,7 +191,7 @@ impl Engine {
     message_id: &str,
     code: &str,
     description: &str,
-    details: &Value,
+    details: Option<&Value>,
   ) -> Result<()> {
     // A malformed error cannot establish that the peer rejected a stop.
     if !self.valid_error_fields(code, description, details) {
@@ -215,7 +203,9 @@ impl Engine {
       LogLevel::Rx,
       format!("CALLERROR {message_id} {code} {description}"),
     );
-    if self.config.trace_frames {
+    if self.config.trace_frames
+      && let Some(details) = details
+    {
       self.log_trace(
         LogLevel::Rx,
         format!("CALLERROR details={}", sanitized_trace_details(details)),
@@ -229,9 +219,10 @@ impl Engine {
     &self,
     code: &str,
     description: &str,
-    details: &Value,
+    details: Option<&Value>,
   ) -> bool {
-    details.is_object()
+    // None denotes a verified object whose members could not be decoded.
+    details.is_none_or(Value::is_object)
       && OcppErrorCode::is_valid_for(self.config.protocol, code)
       && checked_error_description(self.config.protocol, description).is_some()
   }
@@ -243,6 +234,7 @@ impl Engine {
     message_id: &str,
     action: &str,
   ) -> Result<bool> {
+    self.begin_incoming_call(message_id, action);
     match (self.config.protocol, self.boot_registration_status) {
       (
         OcppVersion::V1_6,
@@ -348,6 +340,16 @@ impl Engine {
       LogLevel::Warn,
       format!("Response schema validation failed for {action}: {error}"),
     );
+    self.reject_call_result(write, message_id, &error).await
+  }
+
+  /// Completes a matching invalid reply before writing any correction.
+  async fn reject_call_result(
+    &mut self,
+    write: &mut impl WsMessageSink,
+    message_id: &str,
+    error: &str,
+  ) -> Result<()> {
     let send_correction =
       self.config.strict && self.config.protocol == OcppVersion::V2_1;
     if send_correction && let Some(observer) = &mut self.observations {
@@ -362,7 +364,7 @@ impl Engine {
           write,
           message_id,
           OcppErrorCode::format_violation_for(self.config.protocol).as_str(),
-          &error,
+          error,
           json!({}),
         )
         .await?;
@@ -376,7 +378,7 @@ impl Engine {
     message_id: &str,
     code: &str,
     description: &str,
-    details: &Value,
+    details: Option<&Value>,
   ) {
     // This refers to a reply we sent, even if our pending call has the same ID.
     if !self.valid_error_fields(code, description, details) {
@@ -391,7 +393,9 @@ impl Engine {
       LogLevel::Warn,
       format!("Received CALLRESULTERROR {message_id} {code} {description}"),
     );
-    if self.config.trace_frames {
+    if self.config.trace_frames
+      && let Some(details) = details
+    {
       self.log_trace(
         LogLevel::Warn,
         format!(
@@ -421,43 +425,110 @@ impl Engine {
     }
   }
 
-  /// An invalid response envelope can still identify its originating request.
-  /// Leave unidentifiable traffic and unsolicited calls independent.
-  fn reject_malformed_response(&mut self, text: &str) {
-    let Some(pending) = self
-      .pending
-      .as_ref()
-      .filter(|p| p.requires_response_validation())
-    else {
-      return;
-    };
-    let Ok(frame) = serde_json::from_str::<Value>(text) else {
-      return;
-    };
-    let kind = frame
-      .get(0)
-      .and_then(Value::as_i64)
-      .and_then(OcppMessageTypeId::from_i64);
-    let Some(id) = frame.get(1).and_then(Value::as_str) else {
-      return;
-    };
-    if matches!(
-      kind,
-      Some(OcppMessageTypeId::CallResult | OcppMessageTypeId::CallError)
-    ) && pending.message_id == id
-    {
-      self.reject_response(id);
+  /// Reports a malformed frame without exposing any of its raw contents.
+  fn report_malformed_frame(&self, bytes: usize, error: &str) {
+    if let Some(observer) = &self.observations {
+      observer.emit(EventKind::MalformedFrame { bytes });
     }
+    if self.config.trace_frames {
+      self.log(LogLevel::Rx, "Malformed OCPP frame omitted from trace.");
+    }
+    self.log(LogLevel::Warn, format!("Malformed OCPP frame: {error}"));
   }
 
-  /// Reports a malformed envelope with a protocol error and fallback message
-  /// ID.
-  async fn handle_malformed_ws_frame(
+  /// Logs a recovered envelope without exposing the skipped payload.
+  fn log_undecodable_payload(&self, kind: &str, message_id: &str) {
+    if self.config.trace_frames {
+      self.log(
+        LogLevel::Rx,
+        format!("{kind} {message_id} (payload omitted)"),
+      );
+    }
+    self.log(
+      LogLevel::Warn,
+      format!("{kind} {message_id} payload could not be decoded."),
+    );
+  }
+
+  /// Dispatches decisions that require only the envelope. Never supplies
+  /// an invented payload to schema validation or an action handler.
+  async fn handle_undecodable_frame(
     &mut self,
     write: &mut impl WsMessageSink,
-    error: impl std::fmt::Display,
+    text: &str,
+    error: &str,
   ) -> Result<()> {
-    self.log(LogLevel::Warn, format!("Malformed OCPP frame: {error}"));
+    use RecoveredEnvelope as Envelope;
+    match recover_envelope(self.config.protocol, text) {
+      Some(Envelope::Frame(frame)) => {
+        return self.handle_parsed_ws_frame(frame, write).await;
+      }
+      Some(Envelope::Request {
+        message_id,
+        action,
+        send,
+      }) => {
+        let (kind, name) = if send {
+          (MessageKind::Send, "SEND")
+        } else {
+          (MessageKind::Call, "CALL")
+        };
+        self.observe_request(
+          Direction::Incoming,
+          kind,
+          &message_id,
+          &action,
+          None,
+        );
+        self.log_undecodable_payload(name, &message_id);
+        if send {
+          self.accept_unique_inbound_send_id(&message_id)?;
+          return Ok(());
+        }
+        if !self
+          .accept_inbound_call(write, &message_id, &action)
+          .await?
+        {
+          return Ok(());
+        }
+        // Strict schema validation takes precedence over action lookup.
+        if self.config.strict
+          && crate::embedded_schemas::incoming_request_schema_text(
+            self.config.protocol,
+            &action,
+          )
+          .is_some()
+        {
+          return self.reject_invalid_request(write, &message_id, error).await;
+        }
+        return self
+          .dispatch_incoming_call(write, &message_id, &action, Err(error))
+          .await;
+      }
+      Some(Envelope::CallResult(message_id)) => {
+        self.observe_call_result(Direction::Incoming, &message_id, None);
+        self.log_undecodable_payload("CALLRESULT", &message_id);
+        if self
+          .pending
+          .as_ref()
+          .is_some_and(|p| p.message_id == message_id)
+        {
+          self.reject_call_result(write, &message_id, error).await?;
+        }
+        return Ok(());
+      }
+      malformed => {
+        self.report_malformed_frame(text.len(), error);
+        if let Some(Envelope::MalformedResponse(id)) = malformed
+          && self.pending.as_ref().is_some_and(|p| {
+            p.requires_response_validation() && p.message_id == id
+          })
+        {
+          self.reject_response(&id);
+        }
+      }
+    }
+
     let call_error = build_call_error(
       "-1",
       OcppErrorCode::ProtocolError.as_str(),
@@ -512,6 +583,19 @@ impl Engine {
       }
     }
 
+    self
+      .dispatch_incoming_call(write, message_id, action, Ok(&payload))
+      .await
+  }
+
+  /// Classifies the action before requiring a decoded body for its handler.
+  async fn dispatch_incoming_call(
+    &mut self,
+    write: &mut impl WsMessageSink,
+    message_id: &str,
+    action: &str,
+    payload: Result<&Value, &str>,
+  ) -> Result<()> {
     match self.config.protocol {
       OcppVersion::V1_6 => {
         self
