@@ -8723,6 +8723,8 @@ async fn data_transfer_preserves_the_vendor_json_type() {
       Some(Value::Null),
       Some(json!(true)),
       Some(json!(42)),
+      Some(json!(1.5)),
+      Some(json!({"evseId": 1.5, "remoteStartId": 9_007_199_254_740_993_i64})),
       Some(json!([1, 2])),
       Some(json!({"channels": [1, 2]})),
     ] {

@@ -1024,6 +1024,17 @@ availability for the entire station.
 These limits apply even if the host retains the original decimal digits.
 Send integer fields in integer notation to avoid this ambiguity.
 
+Vendor data uses `serde_json::Value` and the host's JSON features.
+The simulator does not enable `arbitrary_precision` or `raw_value`.
+If the host enables either feature, avoid vendor object keys reserved by
+that feature (`$serde_json::private::Number` or
+`$serde_json::private::RawValue`).
+The JSON library can interpret such objects as special values.
+The 80-byte limit for numbers in protocol observations applies after JSON
+parsing, including when a host retains long numbers.
+It also applies to OCPP 1.6 string samples.
+Exceeding it omits the observation payload without changing wire processing.
+
 ## Schema Source
 
 The canonical schema paths used by tests are under `schemas/`:

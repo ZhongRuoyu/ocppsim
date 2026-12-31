@@ -12,6 +12,32 @@ use ocppsim::{
 use tokio::net::TcpListener;
 use tokio::time::timeout;
 
+/// Checks the JSON behavior a host gets by depending on the simulator.
+/// CI runs this separately from builds that opt into either JSON feature.
+#[test]
+#[ignore = "requires the simulator's own serde_json feature selection"]
+fn default_json_behavior_for_embedded_callers() {
+  #[derive(Debug, PartialEq, serde::Deserialize)]
+  #[serde(untagged)]
+  enum Measurement {
+    Count(u64),
+    Reading(f64),
+  }
+
+  assert_eq!(
+    serde_json::from_str::<Measurement>("1.5").unwrap(),
+    Measurement::Reading(1.5)
+  );
+  for key in [
+    "$serde_json::private::Number",
+    "$serde_json::private::RawValue",
+  ] {
+    let json = format!(r#"{{"{key}":"42"}}"#);
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value[key], "42");
+  }
+}
+
 /// Maximum wait for a simulator operation, observation, or connection attempt.
 const DEADLINE: Duration = Duration::from_secs(3);
 

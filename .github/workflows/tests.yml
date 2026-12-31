@@ -78,6 +78,16 @@ jobs:
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Run tests
         run: cargo test --locked --all-targets --all-features
+      - name: Test JSON feature combinations
+        run: |
+          cargo test --locked --all-features --test simulator \
+            -- --ignored --exact default_json_behavior_for_embedded_callers
+          cargo test --locked --all-targets --all-features \
+            --features serde_json/arbitrary_precision
+          cargo test --locked --all-targets --all-features \
+            --features serde_json/raw_value
+          cargo test --locked --all-targets --all-features \
+            --features serde_json/arbitrary_precision,serde_json/raw_value
       - name: Run additional feature-dependent tests
         run: |
           cargo test --locked --all-targets --no-default-features

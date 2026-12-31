@@ -49,8 +49,7 @@ rustls = { version = "0.23.40", default-features = false, features = [
 ] }
 rustls-pemfile = "2.2.0"
 serde = { version = "1.0.228", features = ["derive"] }
-# Preserve integer fields written in decimal or exponent notation.
-serde_json = { version = "1.0.150", features = ["arbitrary_precision"] }
+serde_json = "1.0.150"
 tokio = { version = "1.52.3", features = [
   "macros",
   "rt",

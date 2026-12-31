@@ -734,6 +734,11 @@ impl SimulatorHandle {
   /// Sends a vendor's `DataTransfer` request on a registered connection.
   /// OCPP 1.6 accepts a JSON string for `data`. OCPP 2.x accepts any JSON
   /// value, including an explicit null. Pass `None` to omit the field.
+  /// Vendor data follows the host's [`serde_json::Value`] semantics.
+  /// Objects using the private `$serde_json::private::Number` or
+  /// `$serde_json::private::RawValue` keys are unsupported when the host
+  /// enables the corresponding `arbitrary_precision` or `raw_value` feature.
+  ///
   /// `message_id` identifies the vendor message within its payload.
   /// The simulator assigns the OCPP exchange ID when sending the request.
   /// Await [`DataTransferOperation::wait`] for an accepted transfer's

@@ -128,6 +128,14 @@ cargo fmt --all --check
 cargo build --locked --all-targets --all-features
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-targets --all-features
+cargo test --locked --all-features --test simulator \
+  -- --ignored --exact default_json_behavior_for_embedded_callers
+cargo test --locked --all-targets --all-features \
+  --features serde_json/arbitrary_precision
+cargo test --locked --all-targets --all-features \
+  --features serde_json/raw_value
+cargo test --locked --all-targets --all-features \
+  --features serde_json/arbitrary_precision,serde_json/raw_value
 cargo test --locked --all-targets --no-default-features
 cargo test --locked --all-targets --no-default-features \
   --features tls-aws-lc-rs
@@ -143,6 +151,11 @@ the AWS-LC fallback.
 The TLS tests check that the simulator respects the host's installed provider,
 leaves the process default unchanged, and reports a missing provider when
 neither the host nor the simulator supplies one.
+Cargo unifies dependency features across the host and simulator.
+Run the default JSON behavior test separately, only when the host has
+not opted into either additional `serde_json` feature.
+It checks untagged Serde enums and objects with private marker keys.
+The other builds exercise simulator behavior with host-selected features.
 Run doctests separately because `--all-targets` skips them.
 
 Keep comments focused on intent or non-obvious behavior.
