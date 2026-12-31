@@ -5,8 +5,7 @@ use super::super::payloads::{
   StartTransactionV1_6Request, StopTransactionV1_6Request, to_value,
 };
 use super::super::types::{
-  Authorization, PendingStatus, StopState, StoredChargingProfile,
-  TransactionIdV1_6,
+  Authorization, StopState, StoredChargingProfile, TransactionIdV1_6,
 };
 use super::super::{
   ConnectorStatus, Engine, IdTokenType, LogLevel, OcppVersion, OutgoingAction,
@@ -333,9 +332,9 @@ impl Engine {
     state.begin_stop();
     let status = state.status();
     if previous != status {
-      let change = self.transaction_status(connector, previous, status);
-      self.transaction_mut(connector, local_tx_id)?.stop_status =
-        change.map(PendingStatus::new);
+      let stop = self.pending_status(connector, previous, status);
+      self.transaction_mut(connector, local_tx_id)?.stop_status = stop;
+      self.reconcile_status(connector);
     }
     self.log_transaction_stopped(connector);
     self.emit_runtime_state();

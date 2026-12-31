@@ -478,14 +478,14 @@ async fn only_a_possible_write_can_expose_an_outdated_status() {
       // Replay the reversal only if the peer may have seen the fault.
       if matches!(sink, StalledFlush) {
         let report = station.queue.pop_front().unwrap();
-        assert!(matches!(
-          report.context,
-          PendingContext::StatusNotification {
-            connector: 1,
-            status: ConnectorStatus::Available,
-            ..
-          }
-        ));
+        let PendingContext::StatusNotification {
+          connector, report, ..
+        } = report.context
+        else {
+          panic!("expected status replay");
+        };
+        assert_eq!(connector, 1);
+        assert_eq!(report.status, ConnectorStatus::Available);
       }
       assert!(station.queue.is_empty());
     }

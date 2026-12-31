@@ -1242,6 +1242,153 @@ async fn a_full_boot_retry_reports_every_connector_as_space_opens() {
 }
 
 #[test]
+fn only_2_0_1_replays_an_unacknowledged_return_to_the_same_value() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for acknowledge_first in [false, true] {
+      let mut station = registered_station_for(protocol);
+      station.set_connector_status(1, "Available", true).unwrap();
+      station.begin_call_write("earlier".into());
+      for acknowledge in [acknowledge_first, !acknowledge_first] {
+        if acknowledge {
+          station.handle_call_result("earlier", &json!({})).unwrap();
+        } else {
+          station.set_connector_status(1, "Faulted", true).unwrap();
+          station.set_connector_status(1, "Available", true).unwrap();
+        }
+      }
+      let repair = "2026-01-01T00:00:00Z";
+      station.latest_statuses.get_mut(&1).unwrap().timestamp = repair.into();
+      station.handle_disconnect("repair not written");
+      station.connected = true;
+      station.disconnected_at = None;
+      station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
+      // If the earlier report was already confirmed, both subsequent
+      // changes stayed unsent and the CSMS still knows the current value.
+      if protocol == OcppVersion::V2_0_1 && !acknowledge_first {
+        assert_eq!(station.queue.len(), 1);
+        assert_eq!(station.queue[0].payload["connectorStatus"], "Available");
+        assert_eq!(station.queue[0].payload["timestamp"], repair);
+        station.begin_call_write("repair".into());
+        station.handle_call_result("repair", &json!({})).unwrap();
+        station.handle_disconnect("repair confirmed");
+        station.connected = true;
+        station.disconnected_at = None;
+        station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
+      }
+      assert!(station.queue.is_empty(), "{protocol:?}");
+    }
+  }
+}
+
+#[test]
+fn rollback_checks_which_occurrence_was_acknowledged_after_boot() {
+  let mut station = registered_station();
+  station.resize_connectors(1);
+  station.set_connector_status(1, "Preparing", true).unwrap();
+  station.begin_call_write("plug".into());
+  station.handle_call_result("plug", &json!({})).unwrap();
+  for status in ["Available", "Preparing", "Available"] {
+    station.set_connector_status(1, status, true).unwrap();
+  }
+  let unplug = "2026-01-01T00:00:00Z";
+  station.latest_statuses.get_mut(&1).unwrap().timestamp = unplug.into();
+  station
+    .start_transaction(1, "driver".into(), false, None, true)
+    .unwrap();
+  station.stop_transaction(1, None, false, true).unwrap();
+  station.enqueue_all_status_notifications().unwrap();
+  station.begin_call_write("first unplug".into());
+  station
+    .handle_call_result("first unplug", &json!({}))
+    .unwrap();
+
+  // Both requests unwind. Confirming the first Available after boot
+  // cannot cover the second, even though the wire values are identical.
+  station.handle_disconnect("unsent start and stop");
+  station.connected = true;
+  station.disconnected_at = None;
+  station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
+  assert_eq!(station.queue.len(), 2);
+  assert_eq!(station.queue[0].payload["connectorId"], 1);
+  assert_eq!(station.queue[0].payload["status"], "Available");
+  assert_eq!(station.queue[0].payload["timestamp"], unplug);
+  assert_eq!(station.queue[1].payload["connectorId"], 0);
+}
+
+#[test]
+fn rollback_cannot_restore_history_before_an_intervening_repair() {
+  use crate::ConnectorCondition::{Faulted, Normal};
+  use crate::simulator::connector::ConnectorChange;
+
+  let mut station = registered_station_for(OcppVersion::V2_0_1);
+  station.resize_connectors(1);
+  station.set_connector_status(1, "Preparing", true).unwrap();
+  station.begin_call_write("plug".into());
+  station.handle_call_result("plug", &json!({})).unwrap();
+  station.set_connector_status(1, "Available", true).unwrap();
+  station
+    .start_transaction(1, "driver".into(), false, None, true)
+    .unwrap();
+  for condition in [Faulted, Normal] {
+    station
+      .change_connector(1, ConnectorChange::Condition(condition), true)
+      .unwrap();
+  }
+  // Registration selected the repair, a later occurrence than the start.
+  station.enqueue_all_status_notifications().unwrap();
+  station.begin_call_write("unplug".into());
+  station.handle_call_result("unplug", &json!({})).unwrap();
+  station.handle_disconnect("unsent start");
+  station.connected = true;
+  station.disconnected_at = None;
+  station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
+  assert_eq!(station.queue[0].payload["connectorStatus"], "Available");
+  station.begin_call_write("restored".into());
+  station.handle_call_result("restored", &json!({})).unwrap();
+  station.handle_disconnect("confirmed");
+  station.connected = true;
+  station.disconnected_at = None;
+  station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
+  assert!(station.queue.is_empty());
+}
+
+#[test]
+fn offline_changes_become_fixed_at_admission() {
+  for limit in [1, 2] {
+    let mut station = registered_station_for(OcppVersion::V2_0_1);
+    station.handle_disconnect("offline");
+    station.set_connector_status(2, "Faulted", false).unwrap();
+    station.set_connector_status(1, "Preparing", false).unwrap();
+
+    station.config.outbound_queue_limit = limit;
+    station.connected = true;
+    station.disconnected_at = None;
+    station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
+    // EVSE 2 occupies the first slot. With only one slot the offline
+    // occupancy is still deferred and the outage can replace it.
+    station
+      .change_availability_v2_x(&json!({
+        "evse": {"id": 1, "connectorId": 1},
+        "operationalStatus": "Inoperative"
+      }))
+      .unwrap();
+    // A fresh baseline must keep the admitted change before the outage.
+    station.enqueue_all_status_notifications().unwrap();
+    for status in ["Faulted", "Occupied", "Unavailable"] {
+      if status == "Occupied" && limit == 1 {
+        continue;
+      }
+      station.enqueue_deferred_status_notifications();
+      assert_eq!(station.queue[0].payload["connectorStatus"], status);
+      station.begin_call_write(status.into());
+      station.handle_call_result(status, &json!({})).unwrap();
+    }
+    assert!(station.deferred_statuses.is_empty());
+    assert!(station.queue.is_empty());
+  }
+}
+
+#[test]
 fn replay_preserves_offline_transitions_across_a_second_disconnect() {
   let mut station = registered_station();
   station.handle_disconnect("offline");

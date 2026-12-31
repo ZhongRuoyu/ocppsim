@@ -1619,7 +1619,7 @@ impl Engine {
     // Keep the pending call visible during rollback. A queued duplicate
     // cannot undo an earlier stop that may already have reached the CSMS.
     for call in calls.into_iter().rev() {
-      self.fail_stop(&call.context, types::StopState::Idle);
+      self.rollback_unsent_stop(&call.context);
       match call.context {
         PendingContext::StartTxV1_6 {
           connector,
@@ -1631,8 +1631,7 @@ impl Engine {
           event_type: TxEventType::Started,
           ..
         } => {
-          if let Err(error) =
-            self.cancel_transaction_start(connector, local_tx_id)
+          if let Err(error) = self.rollback_unsent_start(connector, local_tx_id)
           {
             self.log(
               LogLevel::Error,
@@ -1793,16 +1792,14 @@ impl Engine {
     }
     if let PendingContext::StatusNotification {
       connector,
-      sequence,
-      status,
-      sampled_start,
+      ref report,
       ..
     } = call.context
     {
-      if self.unwritten_statuses.get(&connector) == Some(&sequence) {
+      if self.unwritten_statuses.get(&connector) == Some(&report.sequence) {
         self.unwritten_statuses.remove(&connector);
       }
-      self.record_status_write(connector, status, sampled_start);
+      self.record_status_write(connector, report);
     }
     self.pending = Some(PendingCall {
       message_id,

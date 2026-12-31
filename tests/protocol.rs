@@ -2432,6 +2432,94 @@ async fn plugging_in_without_a_token_keeps_the_reservation_until_canceled() {
   }
 }
 
+/// Lets boot overtake the queued status, then disconnects at the
+/// second heartbeat before the transaction request reaches the wire.
+async fn interrupt_after_boot(
+  peer: &mut Csms,
+  heartbeat: &Value,
+  confirmation: Option<&str>,
+) {
+  let mut boot = peer.handle.boot().unwrap();
+  peer.wait_queued(boot.id()).await;
+  peer.reply_background(heartbeat).await;
+  accept_queued_boot(peer, &mut boot).await;
+  if let Some(status) = confirmation {
+    peer.expect_status_report(status).await;
+  }
+  assert_eq!(peer.frame().await[2], "Heartbeat");
+  peer.handle.disconnect().unwrap().wait().await.unwrap();
+  reconnect(peer).await;
+  if peer.handle.observations().snapshot().protocol == OcppVersion::V1_6 {
+    // The controller baseline was still queued at disconnect.
+    let controller = peer.frame().await;
+    assert_eq!(controller[3]["connectorId"], 0);
+    peer.acknowledge_status(&controller).await;
+  }
+}
+
+#[tokio::test]
+async fn unwritten_start_restores_only_post_boot_coverage() {
+  use OcppVersion::{V1_6, V2_0_1};
+  use ocppsim::ConnectorStatus::{Available, Preparing};
+
+  for protocol in [V1_6, V2_0_1] {
+    for after_boot in [true, false] {
+      let mut peer = Csms::connect(protocol, 4).await;
+      let plug = peer.handle.set_connector_status(1, Preparing).unwrap();
+      peer.exchange(plug, "StatusNotification", json!({})).await;
+      let _hold = peer.handle.heartbeat().unwrap();
+      let mut beat = peer.frame().await;
+      assert_eq!(beat[2], "Heartbeat");
+      let unplug = peer.handle.set_connector_status(1, Available).unwrap();
+      peer.wait_queued(unplug.id()).await;
+      if !after_boot {
+        peer.reply_background(&beat).await;
+        peer.expect_status_report("Available").await;
+        let _hold = peer.handle.heartbeat().unwrap();
+        beat = peer.frame().await;
+        assert_eq!(beat[2], "Heartbeat");
+      }
+      let gate = peer.handle.heartbeat().unwrap();
+      peer.wait_queued(gate.id()).await;
+      let mut start = peer.handle.start_transaction(1, "driver").unwrap();
+      peer.wait_queued(start.id()).await;
+      interrupt_after_boot(&mut peer, &beat, after_boot.then_some("Available"))
+        .await;
+      let failure = start.wait_for(DEADLINE).await.unwrap().unwrap_err();
+      assert_eq!(failure.delivery(), Delivery::NotSent);
+      if !after_boot {
+        peer.expect_status_report("Available").await;
+      }
+      peer.expect_heartbeat_next().await;
+      peer.finish().await;
+    }
+  }
+}
+
+#[tokio::test]
+async fn unwritten_stop_restores_post_boot_coverage() {
+  let mut peer = Csms::connect(OcppVersion::V1_6, 4).await;
+  let _ = peer.start_local_transaction(OcppVersion::V1_6).await;
+  peer.expect_status_report("Charging").await;
+  let _hold = peer.handle.heartbeat().unwrap();
+  let beat = peer.frame().await;
+  assert_eq!(beat[2], "Heartbeat");
+  let change = peer
+    .handle
+    .set_connector_status(1, ocppsim::ConnectorStatus::SuspendedEv)
+    .unwrap();
+  peer.wait_queued(change.id()).await;
+  let gate = peer.handle.heartbeat().unwrap();
+  peer.wait_queued(gate.id()).await;
+  let mut stop = peer.handle.stop_transaction(1, None).unwrap();
+  peer.wait_queued(stop.id()).await;
+  interrupt_after_boot(&mut peer, &beat, Some("SuspendedEV")).await;
+  let failure = wait_operation(&mut stop).await.unwrap_err();
+  assert_eq!(failure.delivery(), Delivery::NotSent);
+  peer.expect_heartbeat_next().await;
+  peer.finish().await;
+}
+
 #[tokio::test]
 async fn local_repairs_respect_administrative_outages_and_occupancy() {
   use ocppsim::{ConnectorCondition, ConnectorPhase, ConnectorStatus};

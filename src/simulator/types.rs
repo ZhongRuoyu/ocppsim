@@ -770,12 +770,8 @@ pub(in crate::simulator) enum PendingContext {
   StatusNotification {
     /// Connector whose status was reported.
     connector: u16,
-    /// State captured for the wire.
-    status: ConnectorStatus,
-    /// Transition that supplied a provisional occupancy at sampling time.
-    sampled_start: Option<u64>,
-    /// Orders independent reports even when their statuses are identical.
-    sequence: u64,
+    /// Original sample, including the occurrence covered by its reply.
+    report: StatusReport,
     /// Distinguishes a replaceable baseline from a change or request.
     source: StatusSource,
   },
@@ -1141,10 +1137,27 @@ pub(in crate::simulator) struct ConfigurationEntry {
 pub(in crate::simulator) enum StatusSource {
   /// A change that must keep its occurrence time and place in history.
   Transition,
-  /// A boot or reconnect report of the current state.
+  /// An independent boot or reconnect sample.
   Refresh,
+  /// An OCPP 2.0.1 offline change that becomes fixed at admission.
+  OfflineRefresh,
   /// A separate observation, such as a stop with unchanged occupancy.
   Snapshot,
+}
+
+impl StatusSource {
+  /// Identifies current-state reports that a new baseline can replace.
+  pub(super) fn is_refresh(self) -> bool {
+    matches!(self, Self::Refresh | Self::OfflineRefresh)
+  }
+
+  /// Preserves an admitted offline change across subsequent registrations.
+  pub(super) fn admitted(self) -> Self {
+    match self {
+      Self::OfflineRefresh => Self::Transition,
+      source => source,
+    }
+  }
 }
 
 /// Captures one status change or independent observation.
@@ -1180,6 +1193,8 @@ pub(super) struct DeferredStatus {
 pub(super) struct PendingStatus {
   /// Original report, including the operation that caused it.
   pub(super) change: DeferredStatus,
+  /// Occurrence to restore if the transaction request is never written.
+  pub(super) previous: Option<StatusReport>,
   /// First wire value to replace the transaction-controlled phase.
   pub(super) replaced_by: Option<ConnectorStatus>,
   /// A possible write sampled this start and has not been superseded.
@@ -1190,13 +1205,30 @@ pub(super) struct PendingStatus {
 
 impl PendingStatus {
   /// Holds a change until the transaction response settles it.
-  pub(super) fn new(change: DeferredStatus) -> Self {
+  pub(super) fn new(
+    change: DeferredStatus,
+    previous: Option<StatusReport>,
+  ) -> Self {
     Self {
       change,
+      previous,
       replaced_by: None,
       exposed: false,
       matched_correction: false,
     }
+  }
+
+  /// Only a direct rollback restores the displaced occurrence. A later
+  /// change, even to the same wire status, has its own place in history.
+  pub(super) fn take_displaced(
+    &mut self,
+    latest: Option<u64>,
+  ) -> Option<(u64, StatusReport)> {
+    let sequence = self.change.report.sequence;
+    if latest != Some(sequence) {
+      return None;
+    }
+    Some((sequence, self.previous.take()?))
   }
 
   /// Keeps an independently established change, or an indication that
@@ -1218,6 +1250,12 @@ impl PendingStatus {
 pub(super) struct StatusDelivery {
   /// Wire value the CSMS is still known to have confirmed.
   pub(super) confirmed: Option<ConnectorStatus>,
+  /// Latest occurrence acknowledged since the last full baseline.
+  pub(super) acknowledged: Option<u64>,
+  /// First occurrence eligible to cover a baseline or outstanding change.
+  pub(super) required_from: Option<u64>,
+  /// Latest OCPP 2.0.1 offline change still awaiting confirmation.
+  pub(super) offline_from: Option<u64>,
   /// An outdated write needs confirmation of the actual status.
   pub(super) needs_correction: bool,
 }

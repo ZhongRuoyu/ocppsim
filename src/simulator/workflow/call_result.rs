@@ -66,12 +66,9 @@ impl Engine {
         );
       }
       PendingContext::StatusNotification {
-        connector,
-        status,
-        sampled_start,
-        ..
+        connector, report, ..
       } => {
-        self.confirm_status(*connector, *status, *sampled_start);
+        self.confirm_status(*connector, report);
         self.log_status_notification_call_result(*connector);
       }
       PendingContext::StartTxV1_6 {

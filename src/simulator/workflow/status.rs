@@ -1,6 +1,6 @@
 //! Preserves status changes and resolves live requests at transmission.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use super::super::payloads::{
@@ -8,6 +8,7 @@ use super::super::payloads::{
 };
 use super::super::types::{
   DeferredStatus, PendingStatus, StatusDelivery, StatusReport, StatusSource,
+  StopState,
 };
 use super::super::{
   ConfigurationKey, ConnectorState, ConnectorStatus, Engine, OcppVersion,
@@ -16,13 +17,20 @@ use super::super::{
 };
 
 impl StatusReport {
+  /// Checks whether this occurrence can still supply a new baseline.
+  fn outstanding(
+    &self,
+    queued: &BTreeSet<u64>,
+    deferred: &BTreeMap<u64, DeferredStatus>,
+  ) -> bool {
+    queued.contains(&self.sequence) || deferred.contains_key(&self.sequence)
+  }
+
   /// Keeps the value and its provenance together through the reply.
-  fn context(&self, connector: u16, source: StatusSource) -> PendingContext {
+  fn context(self, connector: u16, source: StatusSource) -> PendingContext {
     PendingContext::StatusNotification {
       connector,
-      status: self.status,
-      sampled_start: self.sampled_start,
-      sequence: self.sequence,
+      report: self,
       source,
     }
   }
@@ -45,6 +53,53 @@ impl ConnectorState {
 }
 
 impl StatusDelivery {
+  /// Acknowledging an earlier equal value cannot discharge a later
+  /// obligation. Keep the evidence in case a provisional change unwinds.
+  fn acknowledge(
+    &mut self,
+    protocol: OcppVersion,
+    report: &StatusReport,
+    latest: Option<&StatusReport>,
+  ) {
+    self.confirmed = Some(report.status.wire_status(protocol));
+    self.acknowledged = self.acknowledged.max(Some(report.sequence));
+    // In 2.0.1 a reply must cover the latest change already awaiting
+    // confirmation. Later online changes can still cancel each other
+    // out if none reaches the transport.
+    if protocol == OcppVersion::V2_0_1 {
+      self.required_from = latest.map(|r| r.sequence);
+    }
+    self.offline_from.take_if(|from| report.sequence >= *from);
+  }
+
+  /// Keeps a replayed offline change distinct from a baseline sample.
+  fn refresh_source(&self, report: &StatusReport) -> StatusSource {
+    if self
+      .offline_from
+      .is_some_and(|from| from <= report.sequence)
+    {
+      StatusSource::OfflineRefresh
+    } else {
+      StatusSource::Refresh
+    }
+  }
+
+  /// B04 uses `NotifyEvent` in 2.1. Without a fresh boot, only interrupted
+  /// corrections require a status report there.
+  fn replay_source(
+    &self,
+    protocol: OcppVersion,
+    report: &StatusReport,
+  ) -> Option<StatusSource> {
+    if protocol == OcppVersion::V2_1 {
+      return self.needs_correction.then_some(StatusSource::Refresh);
+    }
+    (self.acknowledged < self.required_from
+      || self.offline_from.is_some()
+      || self.confirmed != Some(report.status.wire_status(protocol)))
+    .then(|| self.refresh_source(report))
+  }
+
   /// A confirmation and a physical change can arrive in either order.
   /// A provisional match cannot settle an older correction on its own.
   fn reconcile(&mut self, state: &mut ConnectorState) {
@@ -70,7 +125,7 @@ impl StatusDelivery {
 impl Engine {
   /// Checks for settlement before offline operation begins. Intermediate
   /// changes while offline can reverse before reporting resumes.
-  fn reconcile_status(&mut self, connector: u16) {
+  pub(super) fn reconcile_status(&mut self, connector: u16) {
     if self.config.protocol == OcppVersion::V2_1
       && self.disconnected_at.is_none()
       && let Some(delivery) = self.status_delivery.get_mut(&connector)
@@ -99,8 +154,7 @@ impl Engine {
   pub(in crate::simulator) fn record_status_write(
     &mut self,
     connector: u16,
-    status: ConnectorStatus,
-    sampled_start: Option<u64>,
+    report: &StatusReport,
   ) {
     let delivery = self.status_delivery.entry(connector).or_default();
     let protocol = self.config.protocol;
@@ -108,7 +162,7 @@ impl Engine {
       delivery.confirmed = None;
       return;
     }
-    let wire = status.wire_status(protocol);
+    let wire = report.status.wire_status(protocol);
     let state = self
       .connectors
       .get_mut(&connector)
@@ -118,7 +172,7 @@ impl Engine {
     // A captured report can predate a retry that happens to match it.
     // Only a sample of this start can expose its provisional occupancy.
     let historical = wire != current
-      || (provisional.is_some() && sampled_start != provisional);
+      || (provisional.is_some() && report.sampled_start != provisional);
     if delivery.confirmed != Some(wire) {
       delivery.confirmed = None;
     }
@@ -130,7 +184,7 @@ impl Engine {
       if historical {
         start.matched_correction = false;
       }
-      if sampled_start == Some(start.change.report.sequence) {
+      if report.sampled_start == Some(start.change.report.sequence) {
         start.exposed = true;
       }
     }
@@ -142,16 +196,19 @@ impl Engine {
   pub(super) fn confirm_status(
     &mut self,
     connector: u16,
-    status: ConnectorStatus,
-    sampled_start: Option<u64>,
+    report: &StatusReport,
   ) {
     let delivery = self.status_delivery.entry(connector).or_default();
-    delivery.confirmed = Some(status.wire_status(self.config.protocol));
+    delivery.acknowledge(
+      self.config.protocol,
+      report,
+      self.latest_statuses.get(&connector),
+    );
     if self.config.protocol == OcppVersion::V2_1
       && let Some(state) = self.connectors.get_mut(&connector)
     {
       if let Some(start) = state.pending_start_mut()
-        && sampled_start != Some(start.change.report.sequence)
+        && report.sampled_start != Some(start.change.report.sequence)
       {
         start.exposed = false;
       }
@@ -204,11 +261,24 @@ impl Engine {
     previous: ConnectorStatus,
     status: ConnectorStatus,
   ) -> Result<()> {
-    let change = self.capture_transaction_status(connector, previous, status);
-    self.transaction_mut(connector, local_tx_id)?.start_status =
-      change.map(PendingStatus::new);
+    let start = self.pending_status(connector, previous, status);
+    self.transaction_mut(connector, local_tx_id)?.start_status = start;
     self.reconcile_status(connector);
     Ok(())
+  }
+
+  /// Keeps the displaced occurrence with the provisional change. It can
+  /// outlive its queue entry, including across a successful boot.
+  pub(super) fn pending_status(
+    &mut self,
+    connector: u16,
+    previous: ConnectorStatus,
+    status: ConnectorStatus,
+  ) -> Option<PendingStatus> {
+    let displaced = self.latest_statuses.get(&connector).cloned();
+    let change =
+      self.capture_transaction_status(connector, previous, status)?;
+    Some(PendingStatus::new(change, displaced))
   }
 
   /// Gives a transaction its own copy of the change before other inputs
@@ -276,6 +346,65 @@ impl Engine {
     self.report_transaction_status(connector, changes)
   }
 
+  /// Unwinds only the transaction requests that never reached the wire.
+  pub(in crate::simulator) fn rollback_unsent_start(
+    &mut self,
+    connector: u16,
+    local_tx_id: u64,
+  ) -> Result<()> {
+    let latest = self.latest_statuses.get(&connector).map(|r| r.sequence);
+    let start = &mut self.transaction_mut(connector, local_tx_id)?.start_status;
+    let displaced = start.as_mut().and_then(|p| p.take_displaced(latest));
+    let [_, _, rollback] =
+      self.cancel_transaction_start(connector, local_tx_id)?;
+    self.restore_status(connector, displaced, rollback);
+    Ok(())
+  }
+
+  /// An unwritten stop can also have displaced a boot baseline in 1.6.
+  pub(in crate::simulator) fn rollback_unsent_stop(
+    &mut self,
+    context: &PendingContext,
+  ) {
+    let Some((connector, local_tx_id)) = context.stop_target() else {
+      return;
+    };
+    let latest = self.latest_statuses.get(&connector).map(|r| r.sequence);
+    let displaced = self
+      .transaction_mut(connector, local_tx_id)
+      .ok()
+      .and_then(|tx| tx.stop_status.as_mut())
+      .and_then(|p| p.take_displaced(latest));
+    let [_, rollback] = self.fail_stop(context, StopState::Idle);
+    self.restore_status(connector, displaced, rollback);
+  }
+
+  /// Undoing an unwritten request can restore the original occurrence.
+  /// A different outcome, such as a scheduled outage, is a new change.
+  fn restore_status(
+    &mut self,
+    connector: u16,
+    displaced: Option<(u64, StatusReport)>,
+    rollback: Option<DeferredStatus>,
+  ) {
+    let (Some((withdrawn, previous)), Some(change)) = (displaced, rollback)
+    else {
+      return;
+    };
+    let protocol = self.config.protocol;
+    if previous.status.wire_status(protocol)
+      != change.report.status.wire_status(protocol)
+    {
+      return;
+    }
+    if let Some(delivery) = self.status_delivery.get_mut(&connector)
+      && delivery.required_from == Some(withdrawn)
+    {
+      delivery.required_from = Some(previous.sequence);
+    }
+    self.latest_statuses.insert(connector, previous);
+  }
+
   /// A canceled start also withdraws its queued stop. Only retract a
   /// reported value if it lacked independent physical backing. A later
   /// fault can hide the withdrawal without establishing occupancy.
@@ -340,6 +469,14 @@ impl Engine {
     self.defer_status_notification(connector, status);
     self.enqueue_deferred_status_notifications();
     Ok(())
+  }
+
+  /// Indexes each target's last deferred report before merging queued work.
+  fn rebuild_unwritten_statuses(&mut self) {
+    self.unwritten_statuses.clear();
+    for (&sequence, work) in &self.deferred_statuses {
+      self.unwritten_statuses.insert(work.connector, sequence);
+    }
   }
 
   /// A submitted operation owns its reserved slot and receipt. Terminal
@@ -422,24 +559,33 @@ impl Engine {
       .collect()
   }
 
+  /// Reuses an outstanding change or takes a fresh baseline sample.
+  fn prepare_baseline(
+    &mut self,
+    connector: u16,
+    outstanding: &BTreeSet<u64>,
+  ) -> Result<bool> {
+    let status = self.status_for_report(connector)?;
+    if self.record_transition(connector, status) {
+      return Ok(true);
+    }
+    let previous = &self.latest_statuses[&connector];
+    if previous.outstanding(outstanding, &self.deferred_statuses) {
+      return Ok(false);
+    }
+    let report = self.new_status_report(connector, status);
+    self.latest_statuses.insert(connector, report);
+    Ok(true)
+  }
+
   /// Replaces only the previous baseline after boot or a long outage.
   pub(in crate::simulator) fn enqueue_all_status_notifications(
     &mut self,
   ) -> Result<()> {
-    // Renew the baseline without losing an interrupted correction if this
-    // connection also fails before the new baseline reaches the CSMS.
-    if self.config.protocol != OcppVersion::V2_1 {
-      self.status_delivery.clear();
-    }
     self
       .deferred_statuses
-      .retain(|_, work| work.source != StatusSource::Refresh);
-    // Rebuild the last unwritten report per target without obsolete
-    // refreshes.
-    self.unwritten_statuses.clear();
-    for (&sequence, work) in &self.deferred_statuses {
-      self.unwritten_statuses.insert(work.connector, sequence);
-    }
+      .retain(|_, work| !work.source.is_refresh());
+    self.rebuild_unwritten_statuses();
     // Each queued report must follow all earlier deferred reports, even
     // with a full queue. A trigger behind it only needs to yield if its
     // target has another report between that point and the request.
@@ -457,14 +603,14 @@ impl Engine {
       }
       if let PendingContext::StatusNotification {
         connector,
-        sequence,
+        ref report,
         source,
-        ..
       } = call.context
       {
-        if source == StatusSource::Refresh {
+        if source.is_refresh() {
           return false;
         }
+        let sequence = report.sequence;
         queued_through = sequence;
         let last = self.unwritten_statuses.entry(connector).or_default();
         *last = (*last).max(sequence);
@@ -477,23 +623,32 @@ impl Engine {
     for trigger in triggers.into_iter().rev() {
       self.waiting_status_triggers.push_front(trigger);
     }
-    // Only an outstanding transition can also serve as the new baseline.
-    // Other targets start fresh, including for subsequent short outages.
-    for state in self.connectors.values() {
-      if let Some(tx) = &state.transaction {
-        for pending in tx.start_status.iter().chain(&tx.stop_status) {
+    // The same registration boundary applies to replay history and to
+    // occurrences a queued transaction might restore. Visit the start
+    // first because a queued stop can displace that very occurrence.
+    for state in self.connectors.values_mut() {
+      if let Some(tx) = &mut state.transaction {
+        for pending in tx.start_status.iter_mut().chain(&mut tx.stop_status) {
+          pending
+            .previous
+            .take_if(|r| !r.outstanding(&outstanding, &self.deferred_statuses));
           outstanding.insert(pending.change.report.sequence);
         }
       }
     }
-    self.latest_statuses.retain(|_, report| {
-      self.deferred_statuses.contains_key(&report.sequence)
-        || outstanding.contains(&report.sequence)
-    });
     for connector in self.status_targets() {
-      let status = self.status_for_report(connector)?;
-      if self.record_transition(connector, status) {
-        self.defer_refresh(connector);
+      let fresh = self.prepare_baseline(connector, &outstanding)?;
+      // An outstanding transition can cover the baseline. A report
+      // preceding that transition cannot, even when its value matches.
+      let report = &self.latest_statuses[&connector];
+      let delivery = self.status_delivery.entry(connector).or_default();
+      if self.config.protocol != OcppVersion::V2_1 {
+        delivery.acknowledged = None;
+        delivery.required_from = Some(report.sequence);
+      }
+      if fresh {
+        let source = delivery.refresh_source(report);
+        self.retain_status(self.captured_status(connector, source));
       }
     }
     self.enqueue_deferred_status_notifications();
@@ -516,21 +671,13 @@ impl Engine {
     }
     for id in self.status_targets() {
       let status = self.status_for_report(id)?;
-      // B04 uses NotifyEvent in 2.1. Only finish correcting historical
-      // reports there, without replaying unrelated offline changes.
-      let replay = if protocol == OcppVersion::V2_1 {
-        self
-          .status_delivery
-          .get(&id)
-          .is_some_and(|d| d.needs_correction)
-      } else {
-        self.status_delivery.get(&id).and_then(|d| d.confirmed)
-          != Some(status.wire_status(protocol))
-      };
-      if replay {
-        // Preserve occurrence time and order (OCPP 1.6 section 4.9).
-        self.remember_status(id, status);
-        self.defer_refresh(id);
+      // Preserve occurrence time and order (OCPP 1.6 section 4.9).
+      self.remember_status(id, status);
+      let delivery = self.status_delivery.entry(id).or_default();
+      if let Some(source) =
+        delivery.replay_source(protocol, &self.latest_statuses[&id])
+      {
+        self.retain_status(self.captured_status(id, source));
       }
     }
     self.enqueue_deferred_status_notifications();
@@ -621,18 +768,19 @@ impl Engine {
     {
       return false;
     }
+    let report = self.new_status_report(connector, status);
     if protocol == OcppVersion::V2_0_1 && self.disconnected_at.is_some() {
       // B04.FR.02 includes a connector that changes while offline and
       // later returns to its previously acknowledged wire status.
-      self.status_delivery.remove(&connector);
+      let delivery = self.status_delivery.entry(connector).or_default();
+      delivery.offline_from = Some(report.sequence);
     }
-    let report = self.new_status_report(connector, status);
     // Supersede the old refresh even if a later reversal restores its value.
     if let Some(previous) = self.latest_statuses.insert(connector, report)
       && self
         .deferred_statuses
         .get(&previous.sequence)
-        .is_some_and(|work| work.source == StatusSource::Refresh)
+        .is_some_and(|work| work.source.is_refresh())
     {
       self.deferred_statuses.remove(&previous.sequence);
       if self.unwritten_statuses.get(&connector) == Some(&previous.sequence) {
@@ -679,11 +827,6 @@ impl Engine {
       source: StatusSource::Snapshot,
       origin: self.operation_origin(),
     }
-  }
-
-  /// Uses the current transition for a boot or offline refresh.
-  fn defer_refresh(&mut self, connector: u16) {
-    self.retain_status(self.captured_status(connector, StatusSource::Refresh));
   }
 
   /// Gives the report its own identity before replay history can change.
@@ -735,8 +878,8 @@ impl Engine {
           .enumerate()
           .rev()
           .filter_map(|(index, call)| match call.context {
-            PendingContext::StatusNotification { sequence, .. } => {
-              Some((index, sequence))
+            PendingContext::StatusNotification { ref report, .. } => {
+              Some((index, report.sequence))
             }
             _ => None,
           })
@@ -760,7 +903,7 @@ impl Engine {
       operation_id: work.origin,
       triggered_by_csms: false,
       payload: self.status_payload(work.connector, &work.report),
-      context: work.report.context(work.connector, work.source),
+      context: work.report.context(work.connector, work.source.admitted()),
     }
   }
 
@@ -830,13 +973,13 @@ impl Engine {
     let index = self.next_call_index()?;
     // With a full queue, send the earlier change directly. The later
     // call keeps its slot and receipt until its own write begins.
-    if let PendingContext::StatusNotification { sequence, .. } =
+    if let PendingContext::StatusNotification { ref report, .. } =
       self.queue[index].context
       && self
         .deferred_statuses
         .keys()
         .next()
-        .is_some_and(|&first| first < sequence)
+        .is_some_and(|&first| first < report.sequence)
     {
       return Some(self.take_deferred_status());
     }
