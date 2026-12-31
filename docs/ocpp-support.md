@@ -757,6 +757,18 @@ Cancel the reservation before starting a transaction.
 The local authorization list version is stored, but local authorization list
 contents are not used to make authorization decisions.
 
+Before switching from OCPP 1.6 to 2.x, the simulator checks that retained
+reservation IDs, the local list version, charging profile IDs and stack
+levels fit in signed 32-bit integers.
+This includes hidden default profiles.
+Strict OCPP 2.1 also requires nonnegative reservation IDs so that
+`CancelReservation` can still address every retained reservation.
+This applies even when only the strictness setting changes.
+Both checks exclude state discarded when reducing the connector count.
+An incompatible value prevents the switch before any settings change.
+Cancel the reservation, replace the list version or clear the profile
+under the original settings before retrying.
+
 OCPP 1.6 `UnlockConnector` supports idle connectors only.
 It returns `UnlockFailed` when a transaction is active and does not implement
 the transaction-stop sequence required by the complete unlock workflow.
@@ -929,6 +941,12 @@ Schema-invalid responses are not applied; OCPP 2.1 also sends
 Without strict mode, supported inbound actions still validate the fields needed
 by implemented behavior, but optional fields outside that behavior may be
 ignored.
+
+The simulator preserves the value of integer literals within range.
+It accepts signed 64-bit integers in OCPP 1.6 and signed 32-bit integers in
+OCPP 2.x, subject to narrower field limits.
+For example, a connector number must fit in an unsigned 16-bit integer,
+and a boot interval must be nonnegative.
 
 ## Schema Source
 

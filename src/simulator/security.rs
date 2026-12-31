@@ -22,7 +22,7 @@ use super::types::{
 use super::{
   CertificateType, Engine, LogLevel, OcppVersion, OutgoingAction,
   PendingContext, ResponseStatus, Result, SimulatorConfig, Value, anyhow,
-  normalize_identifier, now_timestamp, required_i64_field,
+  normalize_identifier, now_timestamp, required_integer_field,
   required_string_field,
 };
 use base64::Engine as _;
@@ -939,7 +939,7 @@ impl Engine {
     if self.config.protocol == OcppVersion::V2_1
       && payload.get("requestId").is_some()
     {
-      let id = required_i64_field(payload, "requestId")?;
+      let id = i64::from(required_integer_field::<i32>(payload, "requestId")?);
       let Some(&purpose) = self.security.signing_requests.get(&id) else {
         return Ok(ResponseStatus::Rejected);
       };
@@ -968,7 +968,7 @@ impl Engine {
     &mut self,
     payload: &Value,
   ) -> Result<Value> {
-    let request_id = required_i64_field(payload, "requestId")?;
+    let request_id = required_integer_field(payload, "requestId")?;
     let log_type = required_string_field(payload, "logType")?;
     let location = payload
       .get("log")
@@ -1024,7 +1024,7 @@ impl Engine {
     &mut self,
     payload: &Value,
   ) -> Result<ResponseStatus> {
-    let request_id = required_i64_field(payload, "requestId")?;
+    let request_id = required_integer_field(payload, "requestId")?;
     let firmware = payload
       .get("firmware")
       .and_then(Value::as_object)

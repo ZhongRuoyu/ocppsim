@@ -682,9 +682,9 @@ impl Engine {
     if !errors.is_empty() {
       return Err(anyhow!(errors.join("; ")));
     }
-    // Schema validation can round a decimal very close to an integer.
+    // Schema validation alone does not enforce the protocol's integer range.
     if action == crate::ocpp::OutgoingAction::BootNotification.as_str()
-      && boot_interval_seconds(&payload["interval"]).is_none()
+      && boot_interval_seconds(protocol, &payload["interval"]).is_none()
     {
       return Err(anyhow!("interval must be a whole number of seconds."));
     }

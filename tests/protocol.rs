@@ -181,14 +181,19 @@ impl Csms {
 
   /// Checks the reservation decision without skipping unexpected reports.
   async fn expect_reservation(&mut self, expected: &str) {
+    self.expect_reservation_id(7, expected).await;
+  }
+
+  /// Requests an explicit reservation ID under the current dialect.
+  async fn expect_reservation_id(&mut self, booking: i64, expected: &str) {
     let id = uuid::Uuid::new_v4().to_string();
     let reserve = match self.handle.observations().snapshot().protocol {
       OcppVersion::V1_6 => json!({
-        "connectorId": 1, "reservationId": 7, "expiryDate": "2035-01-01T00:00:00Z",
-        "idTag": "driver"
+        "connectorId": 1, "reservationId": booking,
+        "expiryDate": "2035-01-01T00:00:00Z", "idTag": "driver"
       }),
       _ => json!({
-        "evseId": 1, "id": 7, "expiryDateTime": "2035-01-01T00:00:00Z",
+        "evseId": 1, "id": booking, "expiryDateTime": "2035-01-01T00:00:00Z",
         "idToken": {"type": "Central", "idToken": "driver"}
       }),
     };
@@ -812,6 +817,69 @@ async fn protocol_switch_drops_the_2_0_1_offline_threshold() {
       .as_deref(),
     Some("44")
   );
+  peer.finish().await;
+}
+
+#[tokio::test]
+async fn settings_changes_keep_reservations_cancelable() {
+  use OcppVersion::{V1_6, V2_0_1, V2_1};
+
+  let large = i64::from(i32::MAX) + 1;
+  for protocol in [V2_0_1, V2_1] {
+    check_reservation_switch(V1_6, false, large, protocol, false).await;
+  }
+  for source in [V1_6, V2_0_1, V2_1] {
+    // In 2.1 the initial negative reservation requires permissive mode.
+    check_reservation_switch(source, source != V2_1, -1, V2_1, true).await;
+  }
+}
+
+/// Checks atomic rejection, cancellation under the original settings and retry.
+async fn check_reservation_switch(
+  source: OcppVersion,
+  strict: bool,
+  id: i64,
+  destination: OcppVersion,
+  target_strict: bool,
+) {
+  let initial = SimulatorSettings::builder().protocol(source).strict(strict);
+  let mut peer = Csms::connect_with(initial, 10).await;
+  peer.expect_reservation_id(id, "Accepted").await;
+  peer.expect_status_report("Reserved").await;
+  peer.handle.disconnect().unwrap().wait().await.unwrap();
+  let before = peer.handle.observations().snapshot();
+  assert_eq!(before.connectors[&1].reservation_id, Some(id));
+
+  let target = SimulatorSettings::builder()
+    .connection(
+      format!("ws://{}/ocpp", peer.listener.local_addr().unwrap()),
+      "CP-TEST",
+    )
+    .protocol(destination)
+    .strict(target_strict)
+    .build()
+    .unwrap();
+  let mut switch = peer.handle.connect_with(target.clone()).unwrap();
+  let error = wait_operation(&mut switch).await.unwrap_err();
+  assert_eq!(error.kind(), ErrorKind::InvalidInput);
+  assert!(error.message().contains("reservationId"));
+  assert!(!error.was_applied());
+  assert_eq!(peer.handle.observations().snapshot(), before);
+
+  let mut reconnect = peer.handle.connect().unwrap();
+  peer.socket = Csms::accept(&peer.listener, source).await;
+  wait_operation(&mut reconnect).await.unwrap();
+  peer
+    .send(json!([2, "release", "CancelReservation", {
+      "reservationId": id
+    }]))
+    .await;
+  assert_eq!(peer.response("release").await["status"], "Accepted");
+  peer.expect_status_report("Available").await;
+  peer.handle.disconnect().unwrap().wait().await.unwrap();
+  let mut switch = peer.handle.connect_with(target).unwrap();
+  peer.socket = Csms::accept(&peer.listener, destination).await;
+  wait_operation(&mut switch).await.unwrap();
   peer.finish().await;
 }
 

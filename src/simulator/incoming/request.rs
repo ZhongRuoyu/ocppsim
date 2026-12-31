@@ -6,8 +6,8 @@ use super::super::connector::{AvailabilityScope, OperationalStatus};
 use super::super::support::payload_integer;
 use super::super::{
   ChargingRateUnit, IdTokenType, OcppVersion, Result, Value, anyhow,
-  normalize_identifier, optional_u16_field, required_i64_field,
-  required_string_field, required_u16_field, required_u64_field,
+  normalize_identifier, optional_u16_field, required_integer_field,
+  required_string_field, required_u16_field,
 };
 
 /// OCPP 1.6 remote start parameters retained for authorization and charging.
@@ -43,7 +43,7 @@ impl RemoteStopTransactionRequestV1_6 {
   /// Requires an integer `transactionId` in the stop payload.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     Ok(Self {
-      transaction_id: required_i64_field(payload, "transactionId")?,
+      transaction_id: required_integer_field(payload, "transactionId")?,
     })
   }
 }
@@ -85,7 +85,8 @@ impl RequestStartTransactionRequest_V2_X {
     }
     Ok(Self {
       connector: optional_u16_field(payload, "evseId")?,
-      remote_start_id: required_i64_field(payload, "remoteStartId")?,
+      remote_start_id: required_integer_field::<i32>(payload, "remoteStartId")?
+        .into(),
       id_token,
       id_token_type: id_token_type.to_string(),
       charging_profile: optional_object_field(payload, "chargingProfile")?,
@@ -190,7 +191,7 @@ impl ReserveNowRequestV1_6 {
     let _ = required_string_field(payload, "idTag")?;
     Ok(Self {
       connector: required_u16_field(payload, "connectorId")?,
-      reservation_id: required_i64_field(payload, "reservationId")?,
+      reservation_id: required_integer_field(payload, "reservationId")?,
     })
   }
 }
@@ -214,7 +215,7 @@ impl ReserveNowRequest_V2_X {
     let _ = required_nested_string_field(payload, "idToken", "type")?;
     Ok(Self {
       connector: optional_u16_field(payload, "evseId")?,
-      reservation_id: required_i64_any_field(payload, &["id", "reservationId"])
+      reservation_id: reservation_id_v2_x(payload, &["id", "reservationId"])
         .ok_or_else(|| anyhow!("id is required."))?,
     })
   }
@@ -231,14 +232,14 @@ impl CancelReservationRequest {
   /// Reads the required 1.6 `reservationId`.
   pub(in crate::simulator) fn parse_v1_6(payload: &Value) -> Result<Self> {
     Ok(Self {
-      reservation_id: required_i64_field(payload, "reservationId")?,
+      reservation_id: required_integer_field(payload, "reservationId")?,
     })
   }
 
   /// Reads `reservationId` with `id` as a fallback.
   pub(in crate::simulator) fn parse_v2_x(payload: &Value) -> Result<Self> {
     Ok(Self {
-      reservation_id: required_i64_any_field(payload, &["reservationId", "id"])
+      reservation_id: reservation_id_v2_x(payload, &["reservationId", "id"])
         .ok_or_else(|| anyhow!("reservationId is required."))?,
     })
   }
@@ -292,7 +293,7 @@ impl SendLocalListRequestV1_6 {
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     let _ = required_string_field(payload, "updateType")?;
     Ok(Self {
-      list_version: required_i64_field(payload, "listVersion")?,
+      list_version: required_integer_field(payload, "listVersion")?,
     })
   }
 }
@@ -310,7 +311,8 @@ impl SendLocalListRequest_V2_X {
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     let _ = required_string_field(payload, "updateType")?;
     Ok(Self {
-      version_number: required_i64_field(payload, "versionNumber")?,
+      version_number: required_integer_field::<i32>(payload, "versionNumber")?
+        .into(),
     })
   }
 }
@@ -370,7 +372,7 @@ impl ClearChargingProfileCriteriaV1_6 {
     Ok(Self {
       connector: optional_u16_field(payload, "connectorId")?,
       purpose: optional_string_field(payload, "chargingProfilePurpose")?,
-      stack_level: optional_i64_field(payload, "stackLevel")?,
+      stack_level: optional_integer_field(payload, "stackLevel")?,
     })
   }
 }
@@ -392,7 +394,8 @@ impl ClearChargingProfileCriteria_V2_X {
     Ok(Self {
       connector: optional_u16_field(payload, "evseId")?,
       purpose: optional_string_field(payload, "chargingProfilePurpose")?,
-      stack_level: optional_i64_field(payload, "stackLevel")?,
+      stack_level: optional_integer_field::<i32>(payload, "stackLevel")?
+        .map(i64::from),
     })
   }
 }
@@ -410,7 +413,9 @@ impl ClearChargingProfileRequest_V2_X {
   /// Selects by ID first, using nested criteria only when the ID is absent.
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     // K10.FR.03 takes precedence over criteria matching in K10.FR.04.
-    let profile_id = optional_i64_field(payload, "chargingProfileId")?;
+    let profile_id =
+      optional_integer_field::<i32>(payload, "chargingProfileId")?
+        .map(i64::from);
     let criteria = if profile_id.is_some() {
       None
     } else {
@@ -486,7 +491,9 @@ impl CompositeScheduleRequestV1_6 {
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     Ok(Self {
       connector: required_u16_field(payload, "connectorId")?,
-      duration: required_u64_field(payload, "duration")?,
+      duration: u64::try_from(required_integer_field::<i64>(
+        payload, "duration",
+      )?)?,
       charging_rate_unit: optional_string_field(payload, "chargingRateUnit")?,
     })
   }
@@ -508,7 +515,9 @@ impl CompositeScheduleRequest_V2_X {
   pub(in crate::simulator) fn parse(payload: &Value) -> Result<Self> {
     Ok(Self {
       connector: required_u16_field(payload, "evseId")?,
-      duration: required_u64_field(payload, "duration")?,
+      duration: u64::try_from(required_integer_field::<i32>(
+        payload, "duration",
+      )?)?,
       charging_rate_unit: optional_string_field(payload, "chargingRateUnit")?,
     })
   }
@@ -568,7 +577,7 @@ impl UpdateFirmwareRequest_V2_X {
     let _ =
       required_nested_string_field(payload, "firmware", "retrieveDateTime")?;
     Ok(Self {
-      request_id: required_i64_field(payload, "requestId")?,
+      request_id: required_integer_field::<i32>(payload, "requestId")?.into(),
     })
   }
 }
@@ -599,11 +608,12 @@ fn required_nested_string_field<'a>(
 }
 
 /// Reads the first present field without masking a malformed primary ID.
-fn required_i64_any_field(payload: &Value, fields: &[&str]) -> Option<i64> {
+fn reservation_id_v2_x(payload: &Value, fields: &[&str]) -> Option<i64> {
   fields
     .iter()
     .find_map(|field| payload.get(field))
-    .and_then(payload_integer)
+    .and_then(payload_integer::<i32>)
+    .map(i64::from)
 }
 
 /// Copies an optional string and rejects present values of other types.
@@ -621,10 +631,10 @@ pub(super) fn optional_string_field(
 }
 
 /// Reads an optional signed integer and rejects invalid representations.
-pub(super) fn optional_i64_field(
+pub(super) fn optional_integer_field<T: TryFrom<i128>>(
   payload: &Value,
   field: &str,
-) -> Result<Option<i64>> {
+) -> Result<Option<T>> {
   let Some(value) = payload.get(field) else {
     return Ok(None);
   };

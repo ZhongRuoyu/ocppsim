@@ -76,8 +76,8 @@ pub(in crate::simulator) use redaction::{
 pub(in crate::simulator) use support::{
   REDACTED_SENSITIVE_VALUE, authorize_status, default_configuration_entries,
   map_stop_reason_v1_6, map_stop_reason_v2_x, now_timestamp,
-  optional_u16_field, required_i64_field, required_string_field,
-  required_u16_field, required_u64_field, validate_websocket_response,
+  optional_u16_field, required_integer_field, required_string_field,
+  required_u16_field, validate_websocket_response,
 };
 pub(in crate::simulator) use types::{
   ConfigurationEntry, Engine, HeartbeatTask, PendingCall, PendingContext,
@@ -1149,6 +1149,60 @@ impl Engine {
     .then_some("An active transaction belongs to the current CSMS and station.")
   }
 
+  /// Checks only identifiers and profile filters that survive resizing.
+  /// Even a hidden default can become active again after a transaction.
+  fn validate_retained_integers(
+    &self,
+    target: &SimulatorConnectionConfig,
+  ) -> Result<(), OperationError> {
+    let check = |field: &str, value: i64| {
+      i32::try_from(value).map_err(|_| {
+        OperationError::new(
+          ErrorKind::InvalidInput,
+          format!(
+            "Retained {field} {value} does not fit an OCPP {} integer.",
+            target.protocol.label()
+          ),
+        )
+      })
+    };
+    check("listVersion", self.local_auth_list_version)?;
+    for (_, state) in self.connectors.range(..=target.connectors) {
+      if let Some(id) = state.reservation_id() {
+        check("reservationId", id)?;
+        // A retained reservation must still be cancelable after the switch.
+        if target.protocol == OcppVersion::V2_1 && target.strict && id < 0 {
+          return Err(OperationError::new(
+            ErrorKind::InvalidInput,
+            format!(
+              "Strict OCPP 2.1 cannot cancel retained reservationId {id}."
+            ),
+          ));
+        }
+      }
+    }
+    let defaults = self
+      .default_profiles
+      .range(..=target.connectors)
+      .map(|(_, profile)| profile);
+    let overrides = self
+      .connectors
+      .range(..=target.connectors)
+      .filter_map(|(_, state)| state.transaction_profile());
+    for profile in self
+      .station_max_profile
+      .iter()
+      .chain(defaults)
+      .chain(overrides)
+    {
+      if let Some(id) = profile.id {
+        check("chargingProfileId", id)?;
+      }
+      check("stackLevel", profile.stack_level)?;
+    }
+    Ok(())
+  }
+
   /// Checks the state that would survive a switch before changing settings.
   fn validate_connection_target(
     &self,
@@ -1156,6 +1210,9 @@ impl Engine {
   ) -> Result<(), OperationError> {
     if let Some(message) = self.transaction_conflict(target) {
       return Err(OperationError::new(ErrorKind::Unavailable, message));
+    }
+    if target.protocol != OcppVersion::V1_6 {
+      self.validate_retained_integers(target)?;
     }
     for (&key, entry) in &self.configuration {
       if key != key.canonical()

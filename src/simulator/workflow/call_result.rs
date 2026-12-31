@@ -121,7 +121,8 @@ impl Engine {
       .and_then(Value::as_str)
       .and_then(ResponseStatus::parse)
       .unwrap_or(ResponseStatus::Unknown);
-    let interval = payload.get("interval").and_then(boot_interval_seconds);
+    let interval =
+      boot_interval_seconds(self.config.protocol, &payload["interval"]);
     self.log(
       LogLevel::Info,
       format!(

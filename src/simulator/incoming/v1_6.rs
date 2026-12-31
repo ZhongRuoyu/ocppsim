@@ -9,7 +9,7 @@ use super::super::types::StoredChargingProfile;
 use super::super::{
   ChargingRateUnit, ConfigurationKey, ConfigurationOrigin, Engine, LogLevel,
   PendingContext, ResponseStatus, Result, Value, anyhow, now_timestamp,
-  required_i64_field, required_string_field,
+  required_integer_field, required_string_field,
 };
 use super::request::{
   AvailabilityRequest, CancelReservationRequest,
@@ -226,7 +226,7 @@ impl Engine {
   ) -> Result<ResponseStatus> {
     // OCPP 1.6 errata 3.26 gives an explicit ID precedence over all filters.
     if payload.get("id").is_some() {
-      let id = required_i64_field(payload, "id")?;
+      let id = required_integer_field(payload, "id")?;
       return Ok(self.clear_charging_profiles_matching(None, |profile| {
         profile.id == Some(id)
       }));

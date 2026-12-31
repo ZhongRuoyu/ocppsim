@@ -6,11 +6,10 @@ use super::super::payloads::{
   GetVariables_V2_X_Response, SetVariables_V2_X_Response, StatusPayload,
   VariableResult_V2_X, to_value,
 };
-use super::super::support::payload_integer;
 use super::super::{
   ChargingRateUnit, ConfigurationKey, ConfigurationOrigin, Engine, LogLevel,
   ResponseStatus, Result, Value, VariableAttributeType, anyhow, now_timestamp,
-  required_u64_field,
+  required_integer_field,
 };
 use super::request::{
   AvailabilityRequest, CancelReservationRequest,
@@ -46,10 +45,7 @@ impl Engine {
     &mut self,
     payload: &Value,
   ) -> Result<Value> {
-    let request_id = payload
-      .get("requestId")
-      .and_then(payload_integer)
-      .ok_or_else(|| anyhow!("requestId is required."))?;
+    let request_id = required_integer_field::<i32>(payload, "requestId")?;
     let location = payload
       .get("log")
       .and_then(Value::as_object)
@@ -64,7 +60,7 @@ impl Engine {
       ),
     );
     if !self.supports_file_transfer_location(location)
-      || !self.enqueue_upload_progress(Some(request_id))
+      || !self.enqueue_upload_progress(Some(request_id.into()))
     {
       return Ok(to_value(&GetLog_V2_X_Response {
         status: ResponseStatus::Rejected.as_str(),
@@ -318,15 +314,6 @@ impl Engine {
         VariableAttributeType::parse,
       )
       .ok_or_else(|| anyhow!("Invalid attributeType."))?;
-    let evse = entry["component"].get("evse");
-    if let Some(evse) = evse {
-      check_descriptor_fields(evse, &["id", "connectorId"])?;
-      required_u64_field(evse, "id")?;
-      if evse.get("connectorId").is_some() {
-        required_u64_field(evse, "connectorId")?;
-      }
-    }
-
     let communication_controller = self.config.protocol
       == crate::OcppVersion::V2_0_1
       && component
@@ -338,7 +325,7 @@ impl Engine {
         _ => !communication_controller,
       })
       .filter(|key| self.configuration.contains_key(key));
-    let status = if evse.is_some()
+    let status = if entry["component"].get("evse").is_some()
       || !(communication_controller
         || component.is_some_and(is_supported_variable_component))
     {
@@ -353,12 +340,22 @@ impl Engine {
     } else {
       ResponseStatus::Accepted
     };
-    let result = VariableResult_V2_X::from_entry(entry, status.as_str())?;
+    let mut result = VariableResult_V2_X::from_entry(entry, status.as_str())?;
+    if let Some(evse) = result.component.get_mut("evse") {
+      check_descriptor_fields(evse, &["id", "connectorId"])?;
+      // Echo protocol selectors in integer notation. Leave customData alone.
+      for field in ["id", "connectorId"] {
+        if field == "id" || evse.get(field).is_some() {
+          let id = required_integer_field::<i32>(evse, field)?;
+          evse[field] = u32::try_from(id)?.into();
+        }
+      }
+    }
     Ok((key.filter(|_| status == ResponseStatus::Accepted), result))
   }
 }
 
-/// Checks the fields copied verbatim into variable responses.
+/// Checks the descriptor fields echoed in variable responses.
 /// Only `customData` allows arbitrary vendor fields.
 fn check_descriptor_fields(value: &Value, fields: &[&str]) -> Result<()> {
   let object = value

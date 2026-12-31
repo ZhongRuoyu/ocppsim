@@ -405,15 +405,16 @@ pub(in crate::simulator) fn payload_integer<T: TryFrom<i128>>(
   T::try_from(integer).ok()
 }
 
-/// Caps oversized positive whole intervals without rounding fractions.
+/// Reads seconds within the protocol's nonnegative integer range.
 pub(in crate::simulator) fn boot_interval_seconds(
+  protocol: OcppVersion,
   value: &Value,
 ) -> Option<u64> {
-  payload_integer(value).or_else(|| {
-    let text = value.as_number()?.as_str();
-    (!text.starts_with('-') && integer_parts(text).is_some())
-      .then_some(u64::MAX)
-  })
+  let seconds = match protocol {
+    OcppVersion::V1_6 => payload_integer::<i64>(value)?,
+    _ => i64::from(payload_integer::<i32>(value)?),
+  };
+  u64::try_from(seconds).ok()
 }
 
 /// Splits a whole JSON decimal into its signed digits and power of ten.
@@ -436,15 +437,15 @@ fn integer_parts(text: &str) -> Option<(String, u64)> {
   Some((digits, u64::try_from(power).ok()?))
 }
 
-/// Reads a required integer field from an inbound request payload.
-pub(in crate::simulator) fn required_i64_field(
+/// Reads a required integer within the destination type's bounds.
+pub(in crate::simulator) fn required_integer_field<T: TryFrom<i128>>(
   payload: &Value,
   field: &str,
-) -> Result<i64> {
+) -> Result<T> {
   payload
     .get(field)
     .and_then(payload_integer)
-    .ok_or_else(|| anyhow!("{field} is required."))
+    .ok_or_else(|| anyhow!("{field} is required and must be an integer."))
 }
 
 /// Reads a required connector-like `u16` field from a request payload.
@@ -455,17 +456,6 @@ pub(in crate::simulator) fn required_u16_field(
   optional_u16_field(payload, field)?.ok_or_else(|| {
     anyhow!("{field} is required and must be an unsigned integer.")
   })
-}
-
-/// Reads a required unsigned integer field from an inbound request payload.
-pub(in crate::simulator) fn required_u64_field(
-  payload: &Value,
-  field: &str,
-) -> Result<u64> {
-  payload
-    .get(field)
-    .and_then(payload_integer)
-    .ok_or_else(|| anyhow!("{field} is required and must be unsigned."))
 }
 
 /// Reads an optional connector-like `u16` field from a request payload.

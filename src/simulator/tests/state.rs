@@ -35,6 +35,132 @@ fn connection_config_for_state_tests(
 }
 
 #[test]
+fn switching_to_2_x_checks_the_retained_local_list_version() {
+  let mut station = simulator_for_tests();
+  for version in [i64::from(i32::MIN) - 1, i64::from(i32::MAX) + 1] {
+    station.apply_local_list_version(version);
+    for protocol in v2_x_protocols() {
+      let target = connection_config_for_state_tests(protocol);
+      let error = station.validate_connection_target(&target).unwrap_err();
+      assert!(error.message().contains("listVersion"));
+      assert_eq!(station.local_auth_list_version, version);
+    }
+    station
+      .validate_connection_target(&connection_config_for_state_tests(
+        OcppVersion::V1_6,
+      ))
+      .unwrap();
+  }
+  for version in [i32::MIN, i32::MAX] {
+    station.apply_local_list_version(version.into());
+    for protocol in v2_x_protocols() {
+      let target = connection_config_for_state_tests(protocol);
+      station.validate_connection_target(&target).unwrap();
+    }
+  }
+}
+
+#[test]
+fn retained_reservations_must_be_cancelable_under_the_target_settings() {
+  use OcppVersion::{V1_6, V2_0_1, V2_1};
+
+  for source in [V1_6, V2_0_1, V2_1] {
+    let mut station = simulator_for_tests_with_protocol(source);
+    station.config.strict = source != V2_1;
+    station.reserve_connector(1, 0).unwrap();
+    station.reserve_connector(2, -1).unwrap();
+    for (protocol, strict) in [(V1_6, true), (V2_0_1, true), (V2_1, false)] {
+      let mut target = connection_config_for_state_tests(protocol);
+      target.strict = strict;
+      station.validate_connection_target(&target).unwrap();
+    }
+
+    let mut target = connection_config_for_state_tests(V2_1);
+    target.strict = true;
+    let error = station.validate_connection_target(&target).unwrap_err();
+    assert!(error.message().contains("reservationId"));
+    assert_eq!(station.connectors[&2].reservation_id(), Some(-1));
+
+    // Zero is valid, and the negative ID disappears with its connector.
+    target.connectors = 1;
+    station.validate_connection_target(&target).unwrap();
+    station.apply_connection_config(target);
+    assert_eq!(station.connectors[&1].reservation_id(), Some(0));
+    assert!(!station.connectors.contains_key(&2));
+  }
+}
+
+#[test]
+fn protocol_switch_checks_hidden_and_transaction_profiles() {
+  let large = i64::from(i32::MAX) + 1;
+  for (connector, purpose, field) in [
+    (0, "ChargePointMaxProfile", "chargingProfileId"),
+    (0, "TxDefaultProfile", "stackLevel"),
+    (1, "TxDefaultProfile", "chargingProfileId"),
+    (1, "TxProfile", "stackLevel"),
+  ] {
+    let mut station = simulator_for_tests();
+    station
+      .start_transaction(1, "driver".into(), false, None, false)
+      .unwrap();
+    let mut profile = json!({
+      "chargingProfilePurpose": purpose, "chargingProfileId": 1,
+      "stackLevel": 0, "chargingSchedulePeriod": [{"limit": 16}]
+    });
+    profile[field] = json!(large);
+    assert_eq!(
+      station
+        .apply_set_charging_profile(connector, &profile)
+        .unwrap(),
+      ResponseStatus::Accepted
+    );
+    if purpose == "TxDefaultProfile" {
+      // A temporary override hides the incompatible default.
+      let temporary = json!({
+        "chargingProfilePurpose": "TxProfile", "chargingProfileId": 2,
+        "chargingSchedulePeriod": [{"limit": 8}]
+      });
+      assert_eq!(
+        station.apply_set_charging_profile(1, &temporary).unwrap(),
+        ResponseStatus::Accepted
+      );
+    }
+    for protocol in v2_x_protocols() {
+      let target = connection_config_for_state_tests(protocol);
+      let error = station.validate_connection_target(&target).unwrap_err();
+      assert!(error.message().contains(field), "{error}");
+    }
+    station.clear_charging_profile_v1_6(&json!({})).unwrap();
+    let target = connection_config_for_state_tests(OcppVersion::V2_1);
+    station.validate_connection_target(&target).unwrap();
+  }
+}
+
+#[test]
+fn removing_a_connector_ignores_its_discarded_ids() {
+  let mut station = simulator_for_tests();
+  let large = i64::from(i32::MAX) + 1;
+  let profile = json!({
+    "chargingProfileId":large, "stackLevel":large,
+    "chargingSchedulePeriod":[{"limit":16}]
+  });
+  assert_eq!(
+    station.apply_set_charging_profile(2, &profile).unwrap(),
+    ResponseStatus::Accepted
+  );
+  assert_eq!(
+    station.reserve_connector(2, large).unwrap(),
+    ResponseStatus::Accepted
+  );
+  let mut target = connection_config_for_state_tests(OcppVersion::V2_1);
+  target.connectors = 1;
+  station.validate_connection_target(&target).unwrap();
+  station.apply_connection_config(target);
+  assert!(!station.connectors.contains_key(&2));
+  assert!(!station.default_profiles.contains_key(&2));
+}
+
+#[test]
 fn offline_threshold_follows_the_active_protocol_in_snapshots() {
   use crate::simulator::events::Publisher;
 

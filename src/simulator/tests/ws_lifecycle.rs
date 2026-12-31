@@ -2821,7 +2821,7 @@ async fn integral_payload_numbers_work_in_both_validation_modes() {
 }
 
 #[tokio::test]
-async fn integer_fields_preserve_wire_precision() {
+async fn fractional_and_out_of_range_ids_cannot_change_station_state() {
   for protocol in v2_x_protocols() {
     for strict in [false, true] {
       let mut station = simulator_for_tests_with_protocol(protocol);
@@ -2836,7 +2836,8 @@ async fn integer_fields_preserve_wire_precision() {
         station.handle_ws_text(frame, &mut write).await.unwrap();
         assert!(matches!(
           read_ocpp_frame(&mut read).await,
-          OcppFrame::CallError { .. }
+          OcppFrame::CallError { message_id, code, .. }
+            if message_id == id && code == "FormatViolation"
         ));
         assert!(
           station
@@ -2845,18 +2846,22 @@ async fn integer_fields_preserve_wire_precision() {
             .all(|state| { state.status() == ConnectorStatus::Available })
         );
       }
-      let frame = r#"[2,"start","RequestStartTransaction",{
-        "evseId":1,"remoteStartId":9007199254740993.0,
-        "idToken":{"idToken":"driver","type":"Central"}
-      }]"#;
-      station
-        .handle_ws_text(frame.into(), &mut write)
-        .await
-        .unwrap();
-      assert_eq!(
-        station.queue[0].payload["transactionInfo"]["remoteStartId"],
-        9_007_199_254_740_993_i64
-      );
+      for id in ["9007199254740993.0", "2147483648", "-2147483649"] {
+        let frame = format!(
+          r#"[2,"{id}","RequestStartTransaction",{{
+            "evseId":1,"remoteStartId":{id},
+            "idToken":{{"idToken":"driver","type":"Central"}}
+          }}]"#
+        );
+        station.handle_ws_text(frame, &mut write).await.unwrap();
+        assert!(matches!(
+          read_ocpp_frame(&mut read).await,
+          OcppFrame::CallError { message_id, code, .. }
+            if message_id == id && code == "FormatViolation"
+        ));
+        assert!(station.queue.is_empty());
+        assert!(station.connectors[&1].transaction.is_none());
+      }
     }
   }
 }
@@ -2888,7 +2893,7 @@ async fn start_response_preserves_exact_transaction_id() {
 }
 
 #[test]
-fn stored_charging_profile_filters_preserve_wire_precision() {
+fn charging_profiles_and_filters_use_the_same_integer_bounds() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     let mut station = simulator_for_tests_with_protocol(protocol);
     let mut profile: Value = serde_json::from_str(
@@ -2898,11 +2903,19 @@ fn stored_charging_profile_filters_preserve_wire_precision() {
     .unwrap();
     assert!(station.apply_set_charging_profile(1, &profile).is_err());
     assert_no_charging_profiles(&station);
-    profile["stackLevel"] = serde_json::from_str("9007199254740993.0").unwrap();
+    let level = if protocol == OcppVersion::V1_6 {
+      9_007_199_254_740_993_i64
+    } else {
+      profile["stackLevel"] = json!(2_147_483_648_i64);
+      assert!(station.apply_set_charging_profile(1, &profile).is_err());
+      assert_no_charging_profiles(&station);
+      i64::from(i32::MAX)
+    };
+    profile["stackLevel"] = json!(level);
     station.apply_set_charging_profile(1, &profile).unwrap();
     for (id, expected) in [
-      (9_007_199_254_740_992_i64, ResponseStatus::Unknown),
-      (9_007_199_254_740_993_i64, ResponseStatus::Accepted),
+      (level - 1, ResponseStatus::Unknown),
+      (level, ResponseStatus::Accepted),
     ] {
       let filter = json!({"stackLevel":id});
       let result = if protocol == OcppVersion::V1_6 {
@@ -3194,6 +3207,41 @@ async fn station_triggers_ignore_irrelevant_connector_numbers() {
       OcppFrame::CallResult { payload, .. } if payload["status"] == "Accepted"
     ));
     assert_eq!(station.queue[0].action, "Heartbeat");
+  }
+}
+
+#[test]
+fn reservation_ids_use_the_same_bounds_for_booking_and_cancellation() {
+  for protocol in v2_x_protocols() {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    let mut request = json!({
+      "expiryDateTime":"2026-11-03T00:00:00Z",
+      "idToken":{"idToken":"driver","type":"Central"}
+    });
+    for id in [-2_147_483_649_i64, 2_147_483_648] {
+      request["id"] = json!(id);
+      assert!(station.reserve_now_v2_x(&request).is_err());
+      assert_no_reservations(&station);
+    }
+
+    request["id"] = json!(2_147_483_647.0);
+    assert_eq!(
+      station.reserve_now_v2_x(&request).unwrap(),
+      ResponseStatus::Accepted
+    );
+    let invalid = json!({"reservationId":2_147_483_648_i64,"id":i32::MAX});
+    assert!(station.cancel_reservation_v2_x(&invalid).is_err());
+    assert_eq!(
+      station.connectors[&1].reservation_id(),
+      Some(i32::MAX.into())
+    );
+    assert_eq!(
+      station
+        .cancel_reservation_v2_x(&json!({"reservationId":i32::MAX}))
+        .unwrap(),
+      ResponseStatus::Accepted
+    );
+    assert_no_reservations(&station);
   }
 }
 

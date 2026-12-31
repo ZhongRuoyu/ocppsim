@@ -237,6 +237,12 @@ impl SimulatorHandle {
   /// If a retained local or CSMS override is invalid for the new protocol,
   /// the operation fails with [`ErrorKind::InvalidInput`] before any change.
   /// The new settings can explicitly replace the incompatible value.
+  /// Switching from OCPP 1.6 to 2.x also requires retained reservation IDs,
+  /// the local list version, charging profile IDs and stack levels to fit in
+  /// signed 32-bit integers.
+  /// Strict OCPP 2.1 requires nonnegative retained reservation IDs, even
+  /// when only the strictness setting changes.
+  /// An incompatible value produces the same error.
   /// Completion has the same meaning as [`connect`](Self::connect).
   ///
   /// # Errors

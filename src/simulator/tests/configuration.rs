@@ -517,6 +517,40 @@ fn assert_get_variables_reads_configuration(simulator: &Engine, schema: &str) {
 }
 
 #[test]
+fn variable_responses_canonicalize_only_protocol_integer_fields() {
+  for_each_v2_x_simulator(|_, mut station| {
+    let mut entry = get_variable_data("HeartbeatInterval");
+    let vendor = json!({"vendorId": "example", "id": 1.5, "connectorId": 3.0});
+    entry["component"]["evse"] = json!({
+      "id": 1.0, "connectorId": 2.0, "customData": vendor
+    });
+    let read = station
+      .get_variables_v2_x(&json!({"getVariableData":[entry]}))
+      .unwrap();
+    let expected = json!({"id": 1, "connectorId": 2, "customData": vendor});
+    assert_eq!(read["getVariableResult"][0]["component"]["evse"], expected);
+    entry["attributeValue"] = json!("19");
+    let write = station
+      .set_variables_v2_x(&json!({"setVariableData":[entry]}))
+      .unwrap();
+    assert_eq!(write["setVariableResult"][0]["component"]["evse"], expected);
+
+    let original = station.configuration.clone();
+    for id in [json!(-1), json!(1.5), json!(2_147_483_648_i64)] {
+      entry["component"]["evse"]["id"] = id;
+      assert!(
+        station
+          .set_variables_v2_x(&json!({"setVariableData":[
+            set_variable_data("HeartbeatInterval", "17"), entry
+          ]}))
+          .is_err()
+      );
+      assert_eq!(station.configuration, original);
+    }
+  });
+}
+
+#[test]
 fn variable_addresses_must_fit_the_echoed_descriptors() {
   for_each_v2_x_simulator(|protocol, mut station| {
     let heartbeat = ConfigurationKey::HeartbeatInterval;

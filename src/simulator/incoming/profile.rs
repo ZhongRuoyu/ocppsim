@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::super::types::{ProfileScope, StoredChargingProfile};
 use super::super::{ChargingRateUnit, OcppVersion};
-use super::request::{optional_i64_field, optional_string_field};
+use super::request::{optional_integer_field, optional_string_field};
 use ProfileError::Rejected;
 
 /// Keeps the sum of whole tenths exact even with 65,535 connectors.
@@ -37,14 +37,15 @@ pub(super) fn parse_profile(
   profile: &Value,
   scope: ProfileScope,
 ) -> ProfileResult<StoredChargingProfile> {
-  let id_v1 = optional_i64_field(profile, "chargingProfileId")?;
-  let id_v2 = optional_i64_field(profile, "id")?;
+  let id_v1 = profile_integer(protocol, profile, "chargingProfileId")?;
+  let id_v2 = profile_integer(protocol, profile, "id")?;
   let id = if protocol == OcppVersion::V1_6 {
     id_v1
   } else {
     id_v2
   };
-  let stack_level = optional_i64_field(profile, "stackLevel")?.unwrap_or(0);
+  let stack_level =
+    profile_integer(protocol, profile, "stackLevel")?.unwrap_or(0);
   if stack_level < 0 {
     return Err(Rejected("InvalidStackLevel"));
   }
@@ -119,7 +120,7 @@ fn validate_kind(
     // K01.FR.121-122. Static schedules cannot carry dynamic updates.
     if profile.get("dynUpdateInterval").is_some()
       || profile.get("dynUpdateTime").is_some()
-      || optional_i64_field(profile, "maxOfflineDuration")?
+      || profile_integer(protocol, profile, "maxOfflineDuration")?
         .is_some_and(|v| v < 0)
     {
       return Err(Rejected("InvalidProfile"));
@@ -153,7 +154,8 @@ fn check_schedule_options(schedule: &Value) -> ProfileResult<()> {
   if schedule
     .get("useLocalTime")
     .is_some_and(|flag| flag != false)
-    || optional_i64_field(schedule, "randomizedDelay")?.is_some_and(|v| v != 0)
+    || optional_integer_field::<i32>(schedule, "randomizedDelay")?
+      .is_some_and(|v| v != 0)
     || schedule.get("limitAtSoC").is_some()
   {
     return Err(Rejected("InvalidSchedule"));
@@ -172,7 +174,7 @@ fn validate_schedule(
     check_schedule_options(schedule)?;
   }
   if protocol != OcppVersion::V1_6 {
-    optional_i64_field(schedule, "id")?;
+    profile_integer(protocol, schedule, "id")?;
   }
   let has_start = timestamp(schedule, "startSchedule")?.is_some();
   // K01.FR.40-41. An omitted kind remains valid in a shorthand profile.
@@ -182,7 +184,7 @@ fn validate_schedule(
     _ => false,
   };
   if (protocol != OcppVersion::V1_6 && wrong_start)
-    || optional_i64_field(schedule, "duration")?.is_some_and(|v| v < 0)
+    || profile_integer(protocol, schedule, "duration")?.is_some_and(|v| v < 0)
   {
     return Err(Rejected("InvalidSchedule"));
   }
@@ -209,7 +211,7 @@ fn validate_schedule(
   let mut previous = None;
   for period in periods {
     // K01.FR.31 and .35. Only the initial zero may be implicit.
-    let offset = match optional_i64_field(period, "startPeriod")? {
+    let offset = match profile_integer(protocol, period, "startPeriod")? {
       Some(offset) => offset,
       None if previous.is_none() => 0,
       None => return Err(anyhow!("Missing period offset.").into()),
@@ -264,9 +266,9 @@ fn validate_period(
       return Err(Rejected("InvalidSchedule"));
     }
   }
-  let phases = optional_i64_field(period, "numberPhases")?;
+  let phases = profile_integer(protocol, period, "numberPhases")?;
   if phases.is_some_and(|n| !(0..=3).contains(&n))
-    || optional_i64_field(period, "phaseToUse")?
+    || profile_integer(protocol, period, "phaseToUse")?
       .is_some_and(|phase| phases != Some(1) || !(1..=3).contains(&phase))
   {
     return Err(Rejected("InvalidSchedule"));
@@ -294,6 +296,18 @@ fn validate_period(
     }
   }
   Ok(limit)
+}
+
+/// Reads a profile integer in the range for the selected protocol.
+fn profile_integer(
+  protocol: OcppVersion,
+  object: &Value,
+  field: &str,
+) -> anyhow::Result<Option<i64>> {
+  match protocol {
+    OcppVersion::V1_6 => optional_integer_field(object, field),
+    _ => Ok(optional_integer_field::<i32>(object, field)?.map(i64::from)),
+  }
 }
 
 /// Accepts finite JSON numbers and, in permissive mode, numeric strings.

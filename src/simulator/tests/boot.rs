@@ -188,6 +188,37 @@ async fn integral_decimal_boot_intervals_set_the_retry_or_heartbeat() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn boot_retry_bounds_follow_the_protocol_integer_range() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for (interval, valid) in [
+      (i64::from(i32::MAX), true),
+      (i64::from(i32::MAX) + 1, protocol == OcppVersion::V1_6),
+    ] {
+      let mut station = simulator_for_tests_with_protocol(protocol);
+      station.connected = true;
+      station.enqueue_boot_with_registration_state().unwrap();
+      let (mut write, _rx, _tx, _read) = in_memory_ws_pair().await;
+      station.try_send_next(&mut write).await.unwrap();
+      let response = format!(
+        r#"[3,"m1",{{"status":"Pending","interval":{interval},
+          "currentTime":"2026-11-03T00:00:00Z"}}]"#
+      );
+      station.handle_ws_text(response, &mut write).await.unwrap();
+      let (status, seconds) = if valid {
+        (BootRegistrationStatus::Pending, 2_147_483_647)
+      } else {
+        (BootRegistrationStatus::Failed, 1)
+      };
+      assert_eq!(station.boot_registration_status, status);
+      assert_eq!(
+        station.boot_retry_remaining(),
+        Some(Duration::from_secs(seconds))
+      );
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
 async fn rounded_fractions_cannot_set_a_boot_interval() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     for status in ["Accepted", "Pending", "Rejected"] {
