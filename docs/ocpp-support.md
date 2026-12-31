@@ -504,15 +504,23 @@ Integer arithmetic is exact across signed and unsigned 64-bit values.
 The library also supports integer deltas within the signed 128-bit range.
 Integer literals and results outside the supported range are rejected
 instead of being rounded to floating point.
-Use integer operands for large integer readings; lossy mixed conversions
-and nonzero adjustments too small to change the stored value are rejected.
+Use integer operands for large integer readings.
+Mixed arithmetic requires both operands to be exactly representable as
+finite `f64` values.
+A nonzero adjustment too small to change the stored value is rejected.
 
 OCPP 1.6 encodes values as strings and OCPP 2.x uses JSON numbers.
-The Rust API preserves the supplied JSON number in stored readings,
-outgoing samples, and observations.
-`MeterReading::new` rejects numbers longer than 80 bytes in JSON notation
-with `MeterError::ValueTooLong`.
-The limit counts the sign, decimal point, and exponent.
+The terminal and Rust API use the same numeric ranges.
+`MeterReading::new` accepts primitive numbers and returns a validated reading.
+`MeterReading::value` returns a `MeterValue` containing an `i64`, `u64`, or
+finite `f64`.
+Snapshots, outgoing samples, and adjustments use this stored value.
+A floating-point zero is always stored and reported as positive zero.
+Changing only its sign does not emit a connector change event.
+Fractional inputs and sums can round, including at a measurement bound.
+For example, `99.00000000000000001` is stored as `99.0` and adding one
+percentage point gives `100.0`.
+
 OCPP 1.6 omits the unit field for frequency, RPM, and power factor because
 its unit enumeration cannot represent Hz, RPM, or a unitless ratio.
 OCPP 2.x also omits the unit for unitless readings.

@@ -54,7 +54,7 @@ pub(super) async fn snapshot_at_next_event(
 }
 
 #[tokio::test]
-async fn oversized_number_omits_the_observation_payload_only() {
+async fn projected_number_size_does_not_affect_the_trigger() {
   for strict in [false, true] {
     let (mut write, _read, _tx, mut rx) = in_memory_ws_pair().await;
     let mut station = simulator_for_tests_with_protocol(OcppVersion::V2_1);
@@ -62,12 +62,11 @@ async fn oversized_number_omits_the_observation_payload_only() {
     station.initialize_observations(publisher);
     station.config.strict = strict;
     station.connected = true;
-    let id: Value =
-      serde_json::from_str(&format!("1.{}", "0".repeat(32768))).unwrap();
-    let request = crate::ocpp::build_call(
-      "trigger",
-      "TriggerMessage",
-      &json!({"requestedMessage":"StatusNotification", "evse":{"id":id}}),
+    let id = format!("1.{}", "0".repeat(32768));
+    let request = format!(
+      r#"[2,"trigger","TriggerMessage",{{
+      "requestedMessage":"StatusNotification","evse":{{"id":{id}}}
+    }}]"#
     );
     let (event, _) = snapshot_at_next_event(&observations, async {
       station.handle_ws_text(request, &mut write).await.unwrap();
@@ -78,7 +77,13 @@ async fn oversized_number_omits_the_observation_payload_only() {
     };
     assert_eq!(message.message_id.as_deref(), Some("trigger"));
     assert_eq!(message.action.as_deref(), Some("TriggerMessage"));
-    assert!(message.payload.is_none());
+    // Only a host retaining all digits has an oversized number to project.
+    let stored: Value = serde_json::from_str(&id).unwrap();
+    if stored.to_string().len() > 80 {
+      assert!(message.payload.is_none());
+    } else {
+      assert_eq!(message.payload.unwrap()["evse"]["id"], stored);
+    }
     let crate::ocpp::OcppFrame::CallResult { payload, .. } =
       super::ws_lifecycle::read_ocpp_frame(&mut rx).await
     else {

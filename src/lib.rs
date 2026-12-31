@@ -100,6 +100,7 @@ pub mod terminal;
 
 pub use metering::{
   MeterDelta, MeterError, MeterReading, MeterReadingLifetime, MeterUpdate,
+  MeterValue,
 };
 pub use ocpp::{
   ConfigurationKey, ConnectorStatus, Measurand, MeterValueLocation,

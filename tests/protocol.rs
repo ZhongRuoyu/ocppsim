@@ -12,11 +12,11 @@ use http::header::{
 use ocppsim::{
   BootRegistrationStatus, ConfigurationKey, ConfigurationOrigin,
   ConnectionState, Delivery, Direction, ErrorKind, Event, EventKind, Events,
-  Measurand, MessageKind, MeterReading, MeterUpdate, ObservationError,
-  OcppVersion, Operation, OperationError, OperationId, OperationOutcome,
-  OperationStage, PasswordPolicy, RejectionStatus, Simulator, SimulatorHandle,
-  SimulatorSettings, SimulatorSettingsBuilder, StartTransactionOperation,
-  TransactionStart,
+  Measurand, MessageKind, MeterReading, MeterUpdate, MeterValue,
+  ObservationError, OcppVersion, Operation, OperationError, OperationId,
+  OperationOutcome, OperationStage, PasswordPolicy, RejectionStatus, Simulator,
+  SimulatorHandle, SimulatorSettings, SimulatorSettingsBuilder,
+  StartTransactionOperation, TransactionStart,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
@@ -8430,13 +8430,55 @@ async fn canceled_transaction_events_preserve_the_next_wire_sequence() {
 }
 
 #[tokio::test]
-async fn observations_preserve_exact_meter_values_across_protocols() {
-  let boundary = format!("1.{}1", "0".repeat(77));
+async fn signed_meter_zero_agrees_on_the_wire_and_in_snapshots() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     let mut peer = Csms::connect(protocol, 100).await;
-    for text in ["9007199254740993", "1e-400", "1e+400", &boundary] {
-      let reading =
-        MeterReading::new(Measurand::Voltage, text.parse().unwrap()).unwrap();
+    for value in [0.0, -0.0] {
+      let reading = MeterReading::new(Measurand::Voltage, value).unwrap();
+      let operation = peer
+        .handle
+        .send_meter_with_update(1, MeterUpdate::Set(reading))
+        .unwrap();
+      let (_, frame) = peer.exchange(operation, "MeterValues", json!({})).await;
+      let sample = &frame[3]["meterValue"][0]["sampledValue"][0]["value"];
+      if protocol == OcppVersion::V1_6 {
+        assert_eq!(sample, "0.0");
+      } else {
+        assert_eq!(sample.as_f64().unwrap().to_bits(), 0);
+      }
+      let state = peer.handle.observations().snapshot();
+      let voltage = state.connectors[&1]
+        .readings
+        .iter()
+        .find(|r| r.measurand() == Measurand::Voltage)
+        .unwrap();
+      assert_eq!(voltage.value().as_f64().unwrap().to_bits(), 0);
+    }
+    let history = peer.finish().await;
+    let changes = history.iter().filter(|event| matches!(&event.kind,
+      EventKind::ConnectorChanged { state: Some(state), .. }
+        if state.readings.iter().any(|r| r.measurand() == Measurand::Voltage)
+    )).count();
+    assert_eq!(changes, 1);
+  }
+}
+
+#[tokio::test]
+async fn observations_preserve_meter_values_across_protocols() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 100).await;
+    for (value, expected) in [
+      (
+        MeterValue::from(9_007_199_254_740_993_i64),
+        json!(9_007_199_254_740_993_i64),
+      ),
+      (u64::MAX.into(), json!(u64::MAX)),
+      (i64::MIN.into(), json!(i64::MIN)),
+      (230.5.into(), json!(230.5)),
+      (1e-100.into(), json!(1e-100)),
+      (f64::MAX.into(), json!(f64::MAX)),
+    ] {
+      let reading = MeterReading::new(Measurand::Voltage, value).unwrap();
       let operation = peer
         .handle
         .send_meter_with_update(1, MeterUpdate::Set(reading.clone()))
@@ -8455,9 +8497,12 @@ async fn observations_preserve_exact_meter_values_across_protocols() {
       let path = "/meterValue/0/sampledValue/0/value";
       let sample = frame[3].pointer(path).unwrap();
       if protocol == OcppVersion::V1_6 {
-        assert_eq!(sample.as_str(), Some(text));
+        assert_eq!(
+          serde_json::from_str::<Value>(sample.as_str().unwrap()).unwrap(),
+          expected
+        );
       } else {
-        assert_eq!(sample.as_number().unwrap().as_str(), text);
+        assert_eq!(sample, &expected);
       }
       assert_eq!(peer.observed_request(id).await.pointer(path), Some(sample));
     }
@@ -8473,7 +8518,7 @@ async fn observed_meter_reports_retain_the_units_on_the_wire() {
     (Measurand::EnergyApparentImport, "VAh"),
     (Measurand::DisplayRemainingTimeToTargetSoc, "s"),
   ] {
-    let reading = MeterReading::new(measurand, 50.into()).unwrap();
+    let reading = MeterReading::new(measurand, 50).unwrap();
     let operation = peer
       .handle
       .send_meter_with_update(1, MeterUpdate::Set(reading))

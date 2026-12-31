@@ -4,7 +4,7 @@ use crate::metering::{MeterReading, MeterUpdate};
 use crate::ocpp::Measurand;
 
 use super::super::{
-  Engine, LogLevel, MeterInput, OcppVersion, Result, TransactionEventRequest,
+  Engine, LogLevel, OcppVersion, Result, TransactionEventRequest,
   TransactionTriggerReason, TxEventType, anyhow,
 };
 
@@ -96,13 +96,8 @@ impl Engine {
   pub(in crate::simulator) fn update_meter_value(
     &mut self,
     connector: u16,
-    input: MeterInput,
+    update: MeterUpdate,
   ) -> Result<()> {
-    let (update, terminal) = match input {
-      #[cfg(feature = "terminal")]
-      MeterInput::Terminal(update) => (update, true),
-      MeterInput::Api(update) => (update, false),
-    };
     let measurand = match &update {
       MeterUpdate::Set(reading) => reading.measurand,
       MeterUpdate::Adjust(measurand, _) => *measurand,
@@ -116,15 +111,6 @@ impl Engine {
         .adjusted(measurand, &delta)
         .map_err(anyhow::Error::msg)?,
     };
-    // A zero adjustment can preserve an API integer too large for i128.
-    // Only decimal or exponent notation bypasses the integer bounds.
-    if terminal
-      && !reading.value.is_i64()
-      && !reading.value.is_u64()
-      && !reading.value.as_str().contains(['.', 'e', 'E'])
-    {
-      return Err(anyhow!("Integer measurand value is out of range."));
-    }
     self.set_meter_value(connector, reading)
   }
 
@@ -152,7 +138,7 @@ impl Engine {
     &mut self,
     connector: u16,
     measurand: Measurand,
-    update: Option<MeterInput>,
+    update: Option<MeterUpdate>,
     is_connected: bool,
   ) -> Result<()> {
     if let Some(update) = update {

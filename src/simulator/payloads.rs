@@ -3,9 +3,9 @@
 #![allow(non_camel_case_types)]
 
 use serde::Serialize;
-use serde_json::{Number, Value};
+use serde_json::Value;
 
-use crate::metering::MeterReading;
+use crate::metering::{MeterReading, MeterValue};
 use crate::ocpp::{MeterUnit, SecurityEventType};
 
 /// Station identity nested in an OCPP 2.x boot notification.
@@ -73,12 +73,12 @@ pub(super) struct UnitOfMeasure<'a> {
   pub unit: &'a str,
 }
 
-/// OCPP 2.x meter sample preserving the JSON number.
+/// OCPP 2.x meter sample with a numeric reading.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct SampledValue_V2_X<'a> {
   /// Numeric reading with its original precision.
-  pub value: &'a Number,
+  pub value: MeterValue,
   /// Reason the reading was taken.
   pub context: &'a str,
   /// Wire name of the measured quantity.
@@ -95,7 +95,7 @@ impl<'a> SampledValue_V2_X<'a> {
   /// Encodes a stored reading using OCPP 2.x's numeric sample format.
   pub(super) fn new(reading: &'a MeterReading, context: &'a str) -> Self {
     Self {
-      value: &reading.value,
+      value: reading.value,
       context,
       measurand: reading.measurand.as_str(),
       unit_of_measure: (!reading.unit.is_empty()).then_some(UnitOfMeasure {

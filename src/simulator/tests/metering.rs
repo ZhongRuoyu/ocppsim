@@ -160,9 +160,7 @@ fn soc_updates_are_local_when_sending_is_unavailable() {
         .handle_common_command(
           Command::UpdateMeterValue {
             connector: 1,
-            update: MeterInput::Api(MeterUpdate::Set(
-              MeterReading::soc(75.5).unwrap(),
-            )),
+            update: MeterUpdate::Set(MeterReading::soc(75.5).unwrap()),
           },
           connected,
         )
@@ -333,11 +331,8 @@ fn generic_readings_are_filtered_when_the_protocol_changes() {
   assert_eq!(samples[0]["measurand"], "Energy.Active.Import.Register");
 }
 
-fn soc_adjustment(delta: f64) -> MeterInput {
-  MeterInput::Api(MeterUpdate::Adjust(
-    Measurand::Soc,
-    crate::MeterDelta::Float(delta),
-  ))
+fn soc_adjustment(delta: f64) -> MeterUpdate {
+  MeterUpdate::Adjust(Measurand::Soc, crate::MeterDelta::Float(delta))
 }
 
 #[test]

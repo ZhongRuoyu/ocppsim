@@ -236,7 +236,7 @@ pub enum MessageKind {
 /// details and free-form descriptions are withheld.
 /// The event retains its metadata but omits the whole payload if projection
 /// visits more than 256 fields and array entries combined or a selected
-/// number exceeds 80 bytes in JSON notation.
+/// number exceeds 80 bytes in JSON notation after parsing.
 /// This includes OCPP 1.6 string samples and does not affect wire processing.
 ///
 /// The engine publishes these observations independently of terminal tracing.

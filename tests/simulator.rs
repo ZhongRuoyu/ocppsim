@@ -5,8 +5,9 @@ use std::time::Duration;
 use ocppsim::{
   ConfigurationKey, ConfigurationOrigin, ConnectionState, ConnectorStatus,
   Delivery, ErrorKind, EventKind, Measurand, MeterDelta, MeterError,
-  MeterReading, MeterUpdate, ObservationError, OcppVersion, OperationOutcome,
-  OperationStage, PasswordPolicy, Simulator, SimulatorSettings,
+  MeterReading, MeterUpdate, MeterValue, ObservationError, OcppVersion,
+  OperationOutcome, OperationStage, PasswordPolicy, Simulator,
+  SimulatorSettings,
 };
 use tokio::net::TcpListener;
 use tokio::time::timeout;
@@ -181,7 +182,7 @@ fn meter_validation_errors_can_be_matched_and_propagated() {
     ),
     (Measurand::PowerFactor, 2, MeterError::InvalidPowerFactor),
   ] {
-    assert_eq!(MeterReading::new(measurand, value.into()), Err(expected));
+    assert_eq!(MeterReading::new(measurand, value), Err(expected));
   }
   assert_eq!(
     MeterReading::soc(-0.5),
@@ -203,15 +204,37 @@ fn meter_validation_errors_can_be_matched_and_propagated() {
   );
 }
 
-#[tokio::test]
-async fn integer_adjustments_follow_the_host_json_number_range() {
-  use serde_json::Number;
+#[test]
+fn meter_values_support_native_numbers_and_exact_conversions() {
+  let current = MeterReading::new(Measurand::CurrentImport, 16).unwrap();
+  assert_eq!(current.value(), MeterValue::Integer(16));
+  assert_eq!(current.value().as_u64(), Some(16));
+  assert_eq!(current.value().as_f64(), Some(16.0));
 
+  let voltage = MeterReading::new(Measurand::Voltage, 230.5).unwrap();
+  assert_eq!(voltage.value(), MeterValue::Float(230.5));
+  assert_eq!(voltage.value().as_i64(), None);
+  assert_eq!(MeterValue::from(u64::MAX).as_i64(), None);
+  assert_eq!(MeterValue::from(u64::MAX).as_f64(), None);
+  assert_eq!(MeterValue::from(i64::MIN).as_u64(), None);
+  assert_eq!(MeterValue::from(1_u64 << 63).as_f64(), Some(2_f64.powi(63)));
+  assert_eq!(
+    MeterDelta::from(u64::MAX),
+    MeterDelta::Integer(u64::MAX.into())
+  );
+  assert_eq!(MeterDelta::from(i128::MAX), MeterDelta::Integer(i128::MAX));
+  assert_eq!(MeterDelta::from(0.5), MeterDelta::Float(0.5));
+}
+
+#[tokio::test]
+async fn integer_overflow_leaves_the_stored_reading_unchanged() {
   let (simulator, _) = Simulator::start(SimulatorSettings::default()).unwrap();
   let handle = simulator.handle();
   let measurand = Measurand::PowerActiveImport;
-  for (initial, delta) in [(Number::from(u64::MAX), 1), (i64::MIN.into(), -1)] {
-    let reading = MeterReading::new(measurand, initial.clone()).unwrap();
+  for (initial, delta) in
+    [(MeterValue::from(u64::MAX), 1), (i64::MIN.into(), -1)]
+  {
+    let reading = MeterReading::new(measurand, initial).unwrap();
     handle
       .update_meter(1, MeterUpdate::Set(reading))
       .unwrap()
@@ -224,30 +247,17 @@ async fn integer_adjustments_follow_the_host_json_number_range() {
         MeterUpdate::Adjust(measurand, MeterDelta::Integer(delta)),
       )
       .unwrap();
-    let expected = Number::from_i128(initial.as_i128().unwrap() + delta);
-    let stored = if let Some(wide) = expected {
-      change.wait().await.unwrap();
-      handle
-        .update_meter(1, MeterUpdate::Adjust(measurand, 0.into()))
-        .unwrap()
-        .wait()
-        .await
-        .unwrap();
-      wide
-    } else {
-      assert_eq!(
-        change.wait().await.unwrap_err().kind(),
-        ErrorKind::InvalidInput
-      );
-      initial
-    };
+    assert_eq!(
+      change.wait().await.unwrap_err().kind(),
+      ErrorKind::InvalidInput
+    );
     let snapshot = handle.observations().snapshot();
     let reading = snapshot.connectors[&1]
       .readings
       .iter()
       .find(|r| r.measurand() == measurand)
       .unwrap();
-    assert_eq!(reading.value(), &stored);
+    assert_eq!(reading.value(), initial);
   }
   simulator.shutdown().await.unwrap();
 }

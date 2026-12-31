@@ -1,5 +1,5 @@
 use super::*;
-use crate::metering::{MeterDelta, MeterError, MeterReadings};
+use crate::metering::{MeterDelta, MeterError, MeterReadings, MeterValue};
 use crate::ocpp::MeterValueLocation;
 
 const PROTOCOLS: [OcppVersion; 3] =
@@ -16,7 +16,7 @@ fn all_supported_measurands_serialize_in_their_protocol() {
       .collect::<Vec<_>>();
     for measurand in &supported {
       simulator
-        .set_meter_value(1, MeterReading::new(*measurand, 1.into()).unwrap())
+        .set_meter_value(1, MeterReading::new(*measurand, 1).unwrap())
         .unwrap();
     }
     simulator.enqueue_triggered_meter_values(1).unwrap();
@@ -83,16 +83,16 @@ fn generic_readings_use_canonical_units_and_locations() {
     (Measurand::PowerFactor, ""),
     (Measurand::DisplayChargingComplete, ""),
   ] {
-    assert_eq!(MeterReading::new(measurand, 1.into()).unwrap().unit, unit);
+    assert_eq!(MeterReading::new(measurand, 1).unwrap().unit, unit);
   }
   assert_eq!(
-    MeterReading::new(Measurand::DisplayTargetSoc, 50.into())
+    MeterReading::new(Measurand::DisplayTargetSoc, 50)
       .unwrap()
       .location,
     Some(MeterValueLocation::Ev)
   );
   assert_eq!(
-    MeterReading::new(Measurand::Temperature, (-5).into())
+    MeterReading::new(Measurand::Temperature, -5)
       .unwrap()
       .location,
     Some(MeterValueLocation::Body)
@@ -107,14 +107,13 @@ fn generic_queries_select_set_readings_without_mutating_or_sending() {
   simulator
     .set_meter_value(
       1,
-      MeterReading::new(Measurand::EnergyActiveImportRegister, 1234.into())
-        .unwrap(),
+      MeterReading::new(Measurand::EnergyActiveImportRegister, 1234).unwrap(),
     )
     .unwrap();
   simulator
     .set_meter_value(
       1,
-      MeterReading::new(Measurand::PowerActiveImport, 7200.into()).unwrap(),
+      MeterReading::new(Measurand::PowerActiveImport, 7200).unwrap(),
     )
     .unwrap();
   simulator
@@ -170,18 +169,14 @@ fn generic_commands_share_meter_and_soc_state_and_lifetimes() {
   simulator
     .set_meter_value(
       1,
-      MeterReading::new(Measurand::EnergyActiveImportRegister, 1000.into())
-        .unwrap(),
+      MeterReading::new(Measurand::EnergyActiveImportRegister, 1000).unwrap(),
     )
     .unwrap();
   simulator
-    .set_meter_value(1, MeterReading::new(Measurand::Soc, 50.into()).unwrap())
+    .set_meter_value(1, MeterReading::new(Measurand::Soc, 50).unwrap())
     .unwrap();
   simulator
-    .update_meter_value(
-      1,
-      MeterInput::Api(MeterUpdate::Adjust(Measurand::Soc, 5.into())),
-    )
+    .update_meter_value(1, MeterUpdate::Adjust(Measurand::Soc, 5.into()))
     .unwrap();
   drain_log_messages(&mut ui_rx);
   simulator
@@ -210,18 +205,14 @@ fn protocol_changes_filter_stored_readings_and_reject_unsupported_names() {
   let (mut simulator, mut ui_rx) =
     simulator_for_tests_with_protocol_and_ui(OcppVersion::V1_6);
   simulator
-    .set_meter_value(
-      1,
-      MeterReading::new(Measurand::Temperature, 25.into()).unwrap(),
-    )
+    .set_meter_value(1, MeterReading::new(Measurand::Temperature, 25).unwrap())
     .unwrap();
   simulator.config.protocol = OcppVersion::V2_0_1;
   assert!(
     simulator
       .set_meter_value(
         1,
-        MeterReading::new(Measurand::PowerActiveSetpoint, (-100).into())
-          .unwrap()
+        MeterReading::new(Measurand::PowerActiveSetpoint, -100).unwrap()
       )
       .is_err()
   );
@@ -272,7 +263,7 @@ fn transaction_cleanup_expires_ev_values_and_keeps_cumulative_registers() {
   ];
   for measurand in persistent.iter().chain(&transaction) {
     simulator
-      .set_meter_value(1, MeterReading::new(*measurand, 1.into()).unwrap())
+      .set_meter_value(1, MeterReading::new(*measurand, 1).unwrap())
       .unwrap();
   }
   simulator
@@ -297,7 +288,7 @@ fn starting_a_transaction_resets_configured_cable_loss_only() {
     (Measurand::Soc, 50),
   ] {
     simulator
-      .set_meter_value(1, MeterReading::new(measurand, value.into()).unwrap())
+      .set_meter_value(1, MeterReading::new(measurand, value).unwrap())
       .unwrap();
   }
   simulator
@@ -348,10 +339,7 @@ fn apply_generic_update(
     panic!("expected a measurement update");
   };
   simulator.handle_common_command(
-    Command::UpdateMeterValue {
-      connector,
-      update: MeterInput::Terminal(update),
-    },
+    Command::UpdateMeterValue { connector, update },
     false,
   )
 }
@@ -542,25 +530,21 @@ fn generic_adjustments_use_the_same_result_validation_as_absolute_values() {
 
 #[cfg(feature = "terminal")]
 #[test]
-fn terminal_zero_adjustments_check_the_range_of_api_readings() {
+fn zero_adjustments_preserve_the_value_across_input_paths() {
   let power = Measurand::PowerActiveImport;
-  for (text, accepted) in [
-    ("170141183460469231731687303715884105728", false),
-    ("-170141183460469231731687303715884105729", false),
-    ("18446744073709551615", true),
-    ("-9223372036854775808", true),
-    ("1.25", true),
-    ("1e40", true),
+  for value in [
+    MeterValue::from(u64::MAX),
+    i64::MIN.into(),
+    1.25.into(),
+    1e40.into(),
   ] {
     let mut simulator = simulator_for_tests();
-    let reading = MeterReading::new(power, text.parse().unwrap()).unwrap();
+    let reading = MeterReading::new(power, value).unwrap();
     for update in [
       MeterUpdate::Set(reading.clone()),
       MeterUpdate::Adjust(power, 0.into()),
     ] {
-      simulator
-        .update_meter_value(1, MeterInput::Api(update))
-        .unwrap();
+      simulator.update_meter_value(1, update).unwrap();
     }
 
     let local = apply_generic_update(
@@ -572,9 +556,9 @@ fn terminal_zero_adjustments_check_the_range_of_api_readings() {
       "send-measurand 1 Power.Active.Import -=0.0",
       true,
     );
-    assert_eq!(local.is_ok(), accepted, "{text}");
-    assert_eq!(send.is_ok(), accepted, "{text}");
-    assert_eq!(simulator.queue.len(), usize::from(accepted), "{text}");
+    local.unwrap();
+    send.unwrap();
+    assert_eq!(simulator.queue.len(), 1);
     assert_eq!(
       simulator.connectors[&1].meter_values.get(power),
       Some(&reading)
@@ -669,9 +653,7 @@ fn mixed_adjustments_accept_large_integers_when_conversion_is_exact() {
 fn public_adjusted_applies_signed_deltas_without_mutation() {
   let mut readings = MeterReadings::default();
   readings
-    .set(
-      MeterReading::new(Measurand::EnergyActiveNet, u64::MAX.into()).unwrap(),
-    )
+    .set(MeterReading::new(Measurand::EnergyActiveNet, u64::MAX).unwrap())
     .unwrap();
   let adjusted = readings
     .adjusted(
@@ -702,13 +684,7 @@ fn public_adjusted_applies_signed_deltas_without_mutation() {
   );
 
   readings
-    .set(
-      MeterReading::new(
-        Measurand::EnergyActiveNet,
-        serde_json::Number::from_f64(2_f64.powi(63)).unwrap(),
-      )
-      .unwrap(),
-    )
+    .set(MeterReading::new(Measurand::EnergyActiveNet, 2_f64.powi(63)).unwrap())
     .unwrap();
   let adjusted = readings
     .adjusted(
@@ -727,9 +703,7 @@ fn invalid_signed_deltas_and_negation_overflow_are_rejected() {
 
   let mut readings = MeterReadings::default();
   readings
-    .set(
-      MeterReading::new(Measurand::EnergyActiveNet, u64::MAX.into()).unwrap(),
-    )
+    .set(MeterReading::new(Measurand::EnergyActiveNet, u64::MAX).unwrap())
     .unwrap();
   let before = readings.snapshot();
   for delta in [
@@ -766,7 +740,7 @@ fn send_generic_reading(
     Command::SendMeterValue {
       connector,
       measurand,
-      update: update.map(MeterInput::Terminal),
+      update,
     },
     connected,
   )
@@ -954,80 +928,65 @@ fn send_measurand_invalid_updates_cancel_sending_without_mutation() {
 }
 
 #[test]
-fn json_meter_deltas_preserve_integers_and_reject_out_of_range_numbers() {
-  use serde_json::Number;
+fn adjustments_check_the_stored_float_before_replacing_a_reading() {
+  let mut readings = MeterReadings::default();
+  // The next representable value above 99 is also above the safe starting
+  // point for a one percentage point increase.
+  let reading = MeterReading::soc(99.0_f64.next_up()).unwrap();
+  readings.set(reading.clone()).unwrap();
+  assert!(readings.adjusted(Measurand::Soc, &1.into()).is_err());
+  assert_eq!(readings.get(Measurand::Soc), Some(&reading));
 
-  assert_eq!(
-    MeterDelta::try_from(Number::from(u64::MAX)).unwrap(),
-    MeterDelta::Integer(i128::from(u64::MAX))
-  );
-  assert_eq!(
-    MeterDelta::try_from(Number::from_f64(0.5).unwrap()).unwrap(),
-    MeterDelta::Float(0.5)
-  );
-  let wide = Number::from_i128(i128::MAX).unwrap();
-  assert_eq!(
-    MeterDelta::try_from(wide).unwrap(),
-    MeterDelta::Integer(i128::MAX)
-  );
-  for text in [
-    "1e400",
-    "1e-400",
-    "-1e-400",
-    "340282366920938463463374607431768211456",
-  ] {
-    let number = text.parse::<Number>().unwrap();
-    assert_eq!(
-      MeterDelta::try_from(number),
-      Err(MeterError::DeltaOutOfRange)
-    );
-  }
+  let rounded =
+    MeterReading::soc("99.00000000000000001".parse().unwrap()).unwrap();
+  assert_eq!(rounded.value(), MeterValue::Float(99.0));
+  readings.set(rounded).unwrap();
+  let adjusted = readings.adjusted(Measurand::Soc, &1.into()).unwrap();
+  assert_eq!(adjusted.value(), MeterValue::Float(100.0));
 }
 
 #[test]
-fn oversized_meter_values_cannot_replace_a_stored_reading() {
+fn invalid_meter_values_cannot_replace_a_stored_reading() {
   let mut readings = MeterReadings::default();
   let measurand = Measurand::Voltage;
-  let text = format!("1.{}1", "0".repeat(77));
-  let reading = MeterReading::new(measurand, text.parse().unwrap()).unwrap();
-  assert_eq!(reading.value().as_str(), text);
+  let reading = MeterReading::new(measurand, 230.5).unwrap();
   readings.set(reading.clone()).unwrap();
 
-  let number = format!("{text}1").parse::<serde_json::Number>().unwrap();
-  assert_eq!(
-    MeterReading::new(measurand, number.clone()),
-    Err(MeterError::ValueTooLong)
-  );
-  let mut oversized = reading.clone();
-  oversized.value = number;
-  assert_eq!(readings.set(oversized), Err(MeterError::ValueTooLong));
-  assert_eq!(readings.get(measurand), Some(&reading));
+  for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+    let value = MeterValue::Float(number);
+    assert_eq!(
+      MeterReading::new(measurand, value),
+      Err(MeterError::NonFinite)
+    );
+    let mut invalid = reading.clone();
+    invalid.value = value;
+    assert_eq!(readings.set(invalid), Err(MeterError::NonFinite));
+    assert_eq!(readings.get(measurand), Some(&reading));
+  }
 }
 
 #[test]
-fn meter_bounds_apply_to_the_stored_decimal() {
-  use serde_json::Number;
-
-  for (measurand, text) in [
-    (Measurand::Soc, "100.0"),
-    (Measurand::Soc, "99.99999999999999999"),
-    (Measurand::Soc, "1e-400"),
-    (Measurand::PowerFactor, "-0.99999999999999999"),
-    (Measurand::DisplayChargingComplete, "-0.0e10"),
-    (Measurand::DisplayChargingComplete, "100e-2"),
+fn meter_bounds_apply_to_the_stored_float() {
+  for (measurand, value) in [
+    (Measurand::Soc, 100.0),
+    (Measurand::Soc, 100.0_f64.next_down()),
+    (Measurand::Soc, 0.0_f64.next_up()),
+    (Measurand::PowerFactor, (-1.0_f64).next_up()),
+    (Measurand::DisplayChargingComplete, -0.0),
+    (Measurand::DisplayChargingComplete, 1.0),
   ] {
-    let value = text.parse::<Number>().unwrap();
-    let reading = MeterReading::new(measurand, value.clone()).unwrap();
-    assert_eq!(reading.value, value);
+    let reading = MeterReading::new(measurand, value).unwrap();
+    assert_eq!(reading.value(), MeterValue::Float(value));
   }
 
-  for (measurand, text) in [
-    (Measurand::Soc, "100.0000000000000001"),
-    (Measurand::Soc, "-1e-400"),
-    (Measurand::PowerFactor, "-100000000000000001e-17"),
-    (Measurand::DisplayChargingComplete, "0.99999999999999999"),
-    (Measurand::DisplayChargingComplete, "1e-400"),
+  for (measurand, value) in [
+    (Measurand::Soc, 100.0_f64.next_up()),
+    (Measurand::Soc, 0.0_f64.next_down()),
+    (Measurand::PowerFactor, (-1.0_f64).next_down()),
+    (Measurand::DisplayChargingComplete, 1.0_f64.next_down()),
+    (Measurand::DisplayChargingComplete, 0.0_f64.next_up()),
+    (Measurand::EnergyActiveImportRegister, 1.0),
   ] {
-    assert!(MeterReading::new(measurand, text.parse().unwrap()).is_err());
+    assert!(MeterReading::new(measurand, value).is_err());
   }
 }

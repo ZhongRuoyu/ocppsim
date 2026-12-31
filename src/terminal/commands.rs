@@ -2,9 +2,7 @@
 
 use std::ops::RangeBounds;
 
-use serde_json::Number;
-
-use crate::metering::{MeterDelta, MeterReading, MeterUpdate};
+use crate::metering::{MeterDelta, MeterReading, MeterUpdate, MeterValue};
 use crate::ocpp::{
   ConfigurationKey, Measurand, OCPP_V1_6_SUPPORTED_ACTIONS,
   OCPP_V2_X_COMMON_SUPPORTED_ACTIONS, OcppVersion, validate_heartbeat_interval,
@@ -616,11 +614,11 @@ fn parse_measurand_update(
     .strip_prefix("+=")
     .or_else(|| value.strip_prefix("-="))
   {
-    let delta = MeterDelta::try_from(parse_measurement_number(operand)?);
+    let delta = MeterDelta::from(parse_measurement_number(operand)?);
     let delta = if value.starts_with("-=") {
-      delta.and_then(MeterDelta::negated)
+      delta.negated()
     } else {
-      delta
+      Ok(delta)
     };
     delta.map(|delta| MeterUpdate::Adjust(measurand, delta))
   } else {
@@ -631,7 +629,7 @@ fn parse_measurand_update(
 }
 
 /// Parses literal numeric values while keeping integer readings exact.
-fn parse_measurement_number(raw: &str) -> Result<Number, String> {
+fn parse_measurement_number(raw: &str) -> Result<MeterValue, String> {
   if let Ok(value) = raw.parse::<i64>() {
     return Ok(value.into());
   }
@@ -647,7 +645,10 @@ fn parse_measurement_number(raw: &str) -> Result<Number, String> {
   }
   let invalid = || "Measurand value must be a finite number.".to_string();
   let value = raw.parse::<f64>().map_err(|_| invalid())?;
-  Number::from_f64(value).ok_or_else(invalid)
+  value
+    .is_finite()
+    .then_some(value.into())
+    .ok_or_else(invalid)
 }
 
 /// Parses one-shot and periodic heartbeats and checks the timer interval.
@@ -938,8 +939,7 @@ mod tests {
         "send-measurand 1 Power.Active.Setpoint -7200",
         Measurand::PowerActiveSetpoint,
         Some(MeterUpdate::Set(
-          MeterReading::new(Measurand::PowerActiveSetpoint, (-7200).into())
-            .unwrap(),
+          MeterReading::new(Measurand::PowerActiveSetpoint, -7200).unwrap(),
         )),
       ),
       (
@@ -1038,7 +1038,7 @@ mod tests {
           update: MeterUpdate::Set(reading),
         } => {
           assert_eq!(reading.measurand, measurand);
-          assert_eq!(serde_json::Value::Number(reading.value), value);
+          assert_eq!(serde_json::json!(reading.value), value);
         }
         other => panic!("unexpected command: {other:?}"),
       }

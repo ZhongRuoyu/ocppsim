@@ -2,7 +2,6 @@
 
 use serde_json::{Number, Value};
 
-use crate::metering::MAX_NUMBER_BYTES;
 use crate::ocpp::{BootReason, OcppVersion, StopReason};
 use crate::sensitive::{
   REDACTED_VALUE, redact_text_secrets, redact_transfer_location,
@@ -308,6 +307,9 @@ fn project_object(
   Ok(Value::Object(fields))
 }
 
+/// Maximum length of a projected number, including sign and exponent.
+const MAX_NUMBER_BYTES: usize = 80;
+
 /// Checks numeric size before copying any arbitrary-precision digits.
 /// An oversized number invalidates the whole projection.
 fn project_scalar(
@@ -315,21 +317,29 @@ fn project_scalar(
   key: &str,
   value: &Value,
 ) -> Result<Option<Value>, ()> {
-  let text = match (key, value) {
+  use std::io::Write;
+
+  match (key, value) {
     (
       "connectorId" | "evseId" | "id" | "interval" | "seqNo" | "remoteStartId"
       | "transactionId" | "meterStart" | "meterStop" | "multiplier" | "value",
       Value::Number(number),
-    ) => number.as_str(),
+    ) => {
+      // A host can enable arbitrary precision. Bound formatting before
+      // cloning the number, without allocating a second copy of its digits.
+      let mut buffer = [0; MAX_NUMBER_BYTES];
+      write!(&mut buffer[..], "{number}").map_err(|_| ())?;
+    }
     // OCPP 1.6 encodes sampled values as decimal strings.
-    ("value", Value::String(text)) => text.as_str(),
+    ("value", Value::String(text)) => {
+      if text.len() > MAX_NUMBER_BYTES {
+        return Err(());
+      }
+      if text.parse::<Number>().is_err() {
+        return Ok(None);
+      }
+    }
     _ => return Ok(project_text(protocol, key, value)),
-  };
-  if text.len() > MAX_NUMBER_BYTES {
-    return Err(());
-  }
-  if value.is_string() && text.parse::<Number>().is_err() {
-    return Ok(None);
   }
   Ok(Some(value.clone()))
 }
@@ -394,7 +404,8 @@ mod tests {
 
   #[test]
   fn oversized_numbers_omit_only_projections_that_would_copy_them() {
-    let number = "1".repeat(MAX_NUMBER_BYTES + 1).parse::<Number>().unwrap();
+    let text = "1".repeat(MAX_NUMBER_BYTES + 1);
+    let number = text.parse::<Number>().unwrap();
     let project = |body: Value| {
       observed_payload(OcppVersion::V2_1, "TransactionEvent", &body)
     };
@@ -406,10 +417,15 @@ mod tests {
         {"value": 1}, {"value": number}
       ]}]}),
     ] {
-      assert_eq!(project(body), None);
+      // Without arbitrary precision the stored number has already been
+      // shortened to a float, which fits in the projection.
+      assert_eq!(
+        project(body).is_some(),
+        number.to_string().len() <= MAX_NUMBER_BYTES
+      );
     }
     let v1 = json!({"meterValue": [{"sampledValue": [
-      {"value": number.as_str()}
+      {"value": text}
     ]}]});
     assert_eq!(
       observed_payload(OcppVersion::V1_6, "MeterValues", &v1),

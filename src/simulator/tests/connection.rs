@@ -130,7 +130,7 @@ async fn pending_handshake_keeps_commands_and_shutdown_responsive() {
     runtime.send(Command::Connect(None));
     runtime.send(Command::UpdateMeterValue {
       connector: 1,
-      update: MeterInput::Api(MeterUpdate::Set(MeterReading::energy(42))),
+      update: MeterUpdate::Set(MeterReading::energy(42)),
     });
     runtime.send(Command::Status);
     runtime.wait_for_log("Connection already in progress").await;

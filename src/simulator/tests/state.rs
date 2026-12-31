@@ -561,7 +561,7 @@ fn meter_adjustments_use_the_latest_reading_online_and_offline() {
         .handle_common_command(
           Command::UpdateMeterValue {
             connector: 1,
-            update: MeterInput::Api(update),
+            update,
           },
           connected,
         )
@@ -573,11 +573,8 @@ fn meter_adjustments_use_the_latest_reading_online_and_offline() {
   }
 }
 
-fn energy_adjustment(delta: i64) -> MeterInput {
-  MeterInput::Api(MeterUpdate::Adjust(
-    Measurand::EnergyActiveImportRegister,
-    delta.into(),
-  ))
+fn energy_adjustment(delta: i64) -> MeterUpdate {
+  MeterUpdate::Adjust(Measurand::EnergyActiveImportRegister, delta.into())
 }
 
 #[test]
