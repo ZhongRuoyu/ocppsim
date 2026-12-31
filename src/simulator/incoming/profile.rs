@@ -1,7 +1,5 @@
 //! Validates a charging profile before any installation or remote start.
 
-use std::cmp::Ordering;
-
 use anyhow::anyhow;
 use chrono::{DateTime, FixedOffset};
 use serde_json::Value;
@@ -10,6 +8,9 @@ use super::super::types::{ProfileScope, StoredChargingProfile};
 use super::super::{ChargingRateUnit, OcppVersion};
 use super::request::{optional_i64_field, optional_string_field};
 use ProfileError::Rejected;
+
+/// Keeps the sum of whole tenths exact even with 65,535 connectors.
+const MAX_CHARGING_LIMIT: f64 = 1_000_000_000.0;
 
 /// Distinguishes malformed input from a negative charging profile decision.
 #[derive(Debug)]
@@ -80,11 +81,10 @@ pub(super) fn parse_profile(
   Ok(StoredChargingProfile {
     target,
     id,
+    limit,
     unit,
     scope,
     stack_level,
-    limit: limit.value,
-    tenths: limit.whole_tenths(),
   })
 }
 
@@ -167,7 +167,7 @@ fn validate_schedule(
   schedule: &Value,
   kind: Option<&str>,
   scope: ProfileScope,
-) -> ProfileResult<(ChargingRateUnit, Decimal)> {
+) -> ProfileResult<(ChargingRateUnit, f64)> {
   if protocol == OcppVersion::V2_1 {
     check_schedule_options(schedule)?;
   }
@@ -195,7 +195,7 @@ fn validate_schedule(
   };
   for field in ["minChargingRate", "powerTolerance"] {
     if let Some(value) = schedule.get(field)
-      && Decimal::parse(value)?.negative()
+      && decimal(value)? < 0.0
     {
       return Err(Rejected("InvalidSchedule"));
     }
@@ -219,9 +219,10 @@ fn validate_schedule(
     }
     previous = Some(offset);
     let limit = validate_period(protocol, period, kind.is_none())?;
-    if limit.negative()
-      && (protocol == OcppVersion::V2_1
-        || scope == ProfileScope::StationMaximum)
+    if limit.abs() > MAX_CHARGING_LIMIT
+      || (limit < 0.0
+        && (protocol == OcppVersion::V2_1
+          || scope == ProfileScope::StationMaximum))
     {
       return Err(Rejected("InvalidSchedule"));
     }
@@ -235,7 +236,7 @@ fn validate_period(
   protocol: OcppVersion,
   period: &Value,
   shorthand: bool,
-) -> ProfileResult<Decimal> {
+) -> ProfileResult<f64> {
   if protocol == OcppVersion::V2_1 {
     if period
       .get("operationMode")
@@ -273,29 +274,21 @@ fn validate_period(
   // OCPP 2.1 makes limit optional in the schema, but ChargingOnly
   // requires it. A shorthand period without a limit is still malformed.
   let limit = match period.get("limit") {
-    Some(value) => Decimal::parse(value)?,
+    Some(value) => decimal(value)?,
     None if protocol == OcppVersion::V2_1 && !shorthand => {
       return Err(Rejected("InvalidSchedule"));
     }
     None => return Err(anyhow!("Missing charging limit.").into()),
   };
   if protocol == OcppVersion::V2_1 {
-    let discharge = period
-      .get("dischargeLimit")
-      .map(Decimal::parse)
-      .transpose()?;
-    let setpoint = period.get("setpoint").map(Decimal::parse).transpose()?;
+    let discharge = period.get("dischargeLimit").map(decimal).transpose()?;
+    let setpoint = period.get("setpoint").map(decimal).transpose()?;
     if let Some(reactive) = period.get("setpointReactive") {
-      Decimal::parse(reactive)?;
+      decimal(reactive)?;
     }
-    // V2X.05 compares the supplied decimals, including at the boundaries.
-    if discharge
-      .as_ref()
-      .is_some_and(|d| !d.negative() && !d.digits.is_empty())
-      || setpoint.is_some_and(|s| {
-        s.compare(&limit).is_gt()
-          || discharge.as_ref().is_some_and(|d| s.compare(d).is_lt())
-      })
+    // V2X.05 bounds active power by the charge and discharge limits.
+    if discharge.is_some_and(|d| d > 0.0)
+      || setpoint.is_some_and(|s| s > limit || discharge.is_some_and(|d| s < d))
     {
       return Err(Rejected("InvalidSchedule"));
     }
@@ -303,87 +296,11 @@ fn validate_period(
   Ok(limit)
 }
 
-/// Keeps decimal digits for comparisons and flooring before wire rounding.
-struct Decimal {
-  /// Finite approximation used by the simulator.
-  value: f64,
-  /// Unsigned significant digits without leading or trailing zeroes.
-  digits: String,
-  /// Decimal point position relative to the first significant digit.
-  point: i64,
-}
-
-impl Decimal {
-  /// Parses a JSON number or a permissive numeric string without expanding
-  /// exponent notation. Only an exact zero loses its sign.
-  fn parse(value: &Value) -> anyhow::Result<Self> {
-    let text = value
-      .as_number()
-      .map(serde_json::Number::as_str)
-      .or_else(|| value.as_str())
-      .ok_or_else(|| anyhow!("Expected a decimal."))?;
-    let value = text
-      .parse::<f64>()
-      .ok()
-      .filter(|v| v.is_finite())
-      .ok_or_else(|| anyhow!("Expected a finite decimal."))?;
-    let (coefficient, exponent) =
-      text.split_once(['e', 'E']).unwrap_or((text, "0"));
-    let coefficient = coefficient.trim_start_matches(['-', '+']);
-    let (integer, fraction) =
-      coefficient.split_once('.').unwrap_or((coefficient, ""));
-    let raw = format!("{integer}{fraction}");
-    let significant = raw.trim_start_matches('0');
-    if significant.is_empty() {
-      return Ok(Self {
-        value: 0.0,
-        digits: String::new(),
-        point: 0,
-      });
-    }
-    let leading = raw.len() - significant.len();
-    let point = exponent
-      .parse::<i64>()?
-      .checked_add(i64::try_from(integer.len())? - i64::try_from(leading)?)
-      .ok_or_else(|| anyhow!("Decimal exponent out of range."))?;
-    Ok(Self {
-      value,
-      digits: significant.trim_end_matches('0').to_owned(),
-      point,
-    })
-  }
-
-  /// Includes negative values too small to distinguish from zero as floats.
-  fn negative(&self) -> bool {
-    self.value.is_sign_negative()
-  }
-
-  /// Compares signed magnitudes, including equal values in different scales.
-  fn compare(&self, other: &Self) -> Ordering {
-    let magnitude = |v: &Self| (!v.digits.is_empty(), v.point);
-    let order = magnitude(self)
-      .cmp(&magnitude(other))
-      .then_with(|| self.digits.cmp(&other.digits));
-    match (self.negative(), other.negative()) {
-      (true, false) => Ordering::Less,
-      (false, true) => Ordering::Greater,
-      (true, true) => order.reverse(),
-      (false, false) => order,
-    }
-  }
-
-  /// Floors to tenths before a share can round up across a cutoff.
-  fn whole_tenths(&self) -> f64 {
-    let keep = usize::try_from(self.point.saturating_add(1)).unwrap_or(0);
-    if keep >= self.digits.len() {
-      return (self.value * 10.0).round();
-    }
-    let whole = if keep == 0 {
-      0.0
-    } else {
-      self.digits[..keep].parse::<f64>().expect("decimal digits")
-    };
-    // The normalized digits always end with a nonzero digit.
-    if self.negative() { -whole - 1.0 } else { whole }
-  }
+/// Accepts finite JSON numbers and, in permissive mode, numeric strings.
+fn decimal(value: &Value) -> anyhow::Result<f64> {
+  value
+    .as_f64()
+    .or_else(|| value.as_str()?.parse().ok())
+    .filter(|v| v.is_finite())
+    .ok_or_else(|| anyhow!("Expected a finite decimal."))
 }

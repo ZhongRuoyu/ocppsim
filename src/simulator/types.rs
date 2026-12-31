@@ -517,8 +517,6 @@ pub(in crate::simulator) struct StoredChargingProfile {
   pub(in crate::simulator) id: Option<i64>,
   /// First supported limit in the profile's own rate unit.
   pub(in crate::simulator) limit: f64,
-  /// Whole tenths determined before the input decimal can round up.
-  pub(in crate::simulator) tenths: f64,
   /// Rate unit used by the composite schedule.
   pub(in crate::simulator) unit: ChargingRateUnit,
   /// Effective purpose, independent of the installing dialect's spelling.

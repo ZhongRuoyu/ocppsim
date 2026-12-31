@@ -551,26 +551,20 @@ impl Engine {
       {
         return None;
       }
-      // Connector allocations already fit the wire precision. Sum their
-      // tenths as whole numbers so 0.1 + 0.2 is reported as 0.3.
-      if self.config.protocol != OcppVersion::V2_1 && limit.fract() != 0.0 {
-        tenths += (limit * 10.0).round();
+      // Sum whole tenths exactly, including station shares in 2.1.
+      // Preserve finer 2.1 limits that cannot round-trip through tenths.
+      let scaled = whole_tenths(limit);
+      if (scaled / 10.0).total_cmp(&limit).is_eq() {
+        tenths += scaled;
       } else {
         total += limit;
       }
     }
-    if tenths != 0.0 {
-      let scaled = total * 10.0;
-      total = if scaled.is_finite() {
-        (scaled + tenths) / 10.0
-      } else {
-        total + tenths / 10.0
-      };
-    }
+    total += tenths / 10.0;
     if let Some(cap) = &self.station_max_profile {
       total = total.min(self.wire_charging_limit(cap));
     }
-    total.is_finite().then_some((total, unit?))
+    Some((total, unit?))
   }
 
   /// Combines the connector limit with its reserved share of the maximum.
@@ -586,13 +580,8 @@ impl Engine {
       .map(|profile| (self.wire_charging_limit(profile), profile.unit));
     if let Some(cap) = &self.station_max_profile {
       let count = f64::from(self.config.connectors);
-      // Reserve an equal share per physical connector. Round down to a
-      // tenth for wire schedules; very large floats already have no fraction.
-      let share = if cap.tenths.is_finite() {
-        (cap.tenths / count).floor() / 10.0
-      } else {
-        cap.limit / count
-      };
+      // Divide in whole tenths so 0.3 split three ways yields 0.1.
+      let share = (whole_tenths(cap.limit) / count).floor() / 10.0;
       Some((local.map_or(share, |(limit, _)| limit.min(share)), cap.unit))
     } else {
       local
@@ -600,15 +589,23 @@ impl Engine {
   }
 
   /// Rounds down to the active protocol's precision without changing the
-  /// stored profile. Integral values can be too large to scale by ten.
+  /// stored profile.
   fn wire_charging_limit(&self, profile: &StoredChargingProfile) -> f64 {
     if self.config.protocol == OcppVersion::V2_1 {
       // A retained negative legacy limit represents suspended charging.
       return profile.limit.max(0.0);
     }
-    if !profile.tenths.is_finite() {
-      return profile.limit;
-    }
-    profile.tenths / 10.0
+    whole_tenths(profile.limit) / 10.0
+  }
+}
+
+/// Floors a validated charging limit to whole tenths.
+fn whole_tenths(limit: f64) -> f64 {
+  let tenths = (limit * 10.0).floor();
+  // Scaling can round up across a cutoff, e.g. the float just below 1.8.
+  if tenths / 10.0 > limit {
+    tenths - 1.0
+  } else {
+    tenths
   }
 }

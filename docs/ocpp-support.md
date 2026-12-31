@@ -791,8 +791,9 @@ Install `ChargePointMaxProfile` (1.6) or `ChargingStationMaxProfile` (2.x)
 at target zero.
 The simulator splits this nonnegative maximum equally among all configured
 connectors and rounds each share down to a tenth of a watt or ampere.
-Rounding uses the supplied decimal digits so a value just below a cutoff
-cannot cross it during floating-point conversion.
+Rounding uses the stored floating-point limit.
+Inputs closer together than the available precision can produce the same
+limit, including at a cutoff.
 Unused shares remain reserved for their connectors.
 The smaller of the connector's share and its own profile limit determines
 its composite schedule and charging state.
@@ -829,7 +830,7 @@ relative schedules must omit it, and station maxima cannot be relative.
 An explicit `phaseToUse` requires a single phase.
 
 In OCPP 2.1, setpoints are checked against the supplied charging and
-discharging limits using the exact decimal values.
+discharging limits using finite `f64` values.
 The simulator rejects dynamic profiles and their update fields, local-time
 schedules, positive randomized delays, `limitAtSoC`, and EVSE sleep.
 It supports only the default `ChargingOnly` operation mode and a single
@@ -840,15 +841,22 @@ A connector with neither a profile nor a station maximum returns
 `Rejected` for composite schedule requests.
 A composite schedule at target zero sums the effective allocations of all
 configured connectors, including defaults on idle connectors.
-The grid query returns `Rejected` if any connector lacks a schedule, units
-differ, or the total cannot be represented.
+The simulator sums allocations that fit whole tenths exactly and adds
+any finer OCPP 2.1 limits at their stored precision.
+The grid query returns `Rejected` if any connector lacks a schedule or
+the units differ.
 Composite schedules retain the effective profile's `A` or `W` unit.
 Requests for a different unit return `Rejected`; voltage and phase assumptions
 for conversion are not modeled.
 Minimal non-strict profiles that omit the unit retain the simulator's `W`
 default.
 Non-strict mode accepts numeric strings for the effective limit.
-The limit must be finite, including when supplied with a remote start.
+Each period's `limit` must be finite and have a magnitude of at most
+1,000,000,000 W or A, including in profiles supplied with remote starts.
+This simulator limit keeps whole tenths exact even when summed over
+65,535 connectors.
+A finite value outside this range causes the simulator to reject the
+profile before changing any charging limits.
 OCPP 2.1 rejects negative charging limits.
 In 1.6 and 2.0.1, a negative connector limit suspends charging and contributes
 zero to the grid total because the simulator does not model discharge.

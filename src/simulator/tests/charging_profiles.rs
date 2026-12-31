@@ -665,8 +665,10 @@ fn non_finite_limits_cannot_replace_a_suspending_profile() {
       json!("inf"),
       json!("-Infinity"),
       json!("1e999"),
-      serde_json::from_str("1e999").unwrap(),
-    ] {
+    ]
+    .into_iter()
+    .chain(serde_json::from_str::<Value>("1e999").ok())
+    {
       *profile.pointer_mut(path).unwrap() = limit;
       assert!(station.apply_set_charging_profile(0, &profile).is_err());
       assert_eq!(station.connector_profile(1), Some(&stored));
@@ -1645,8 +1647,7 @@ fn grid_schedules_sum_the_effective_limits_in_one_unit() {
     assert!(composite_schedule(&station, 0, Some("W")).is_none());
     let grid = composite_schedule(&station, 0, None).unwrap();
     assert_eq!(grid["chargingRateUnit"], "A");
-    let limit = grid["chargingSchedulePeriod"][0]["limit"].as_f64().unwrap();
-    assert!((limit - 0.3).abs() < 1e-12);
+    assert_eq!(grid["chargingSchedulePeriod"][0]["limit"], 0.3);
   }
 }
 
@@ -1685,7 +1686,7 @@ fn suspended_legacy_limits_do_not_offset_grid_consumption() {
 }
 
 #[test]
-fn station_shares_round_down_from_the_supplied_decimal() {
+fn station_shares_round_down_from_the_stored_limit() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     let mut station = simulator_for_tests_with_protocol(protocol);
     station
@@ -1704,12 +1705,15 @@ fn station_shares_round_down_from_the_supplied_decimal() {
       "/chargingSchedule/0/chargingSchedulePeriod/0/limit"
     };
     for (text, share) in [
-      ("0.199999999999999999", 0.0),
+      ("0.19999999999999998", 0.0),
+      ("0.199999999999999999", 0.1),
       ("0.2", 0.1),
-      ("1.3999999999999999", 0.6),
-      ("0.99999999999999999", 0.4),
+      ("1.3999999999999997", 0.6),
+      ("1.7999999999999998", 0.8),
+      ("1.8", 0.9),
+      ("0.9999999999999999", 0.4),
       ("14e-1", 0.7),
-      ("199999999999999999e-18", 0.0),
+      ("199999999999999980e-18", 0.0),
       ("2.000000000000000001e-1", 0.1),
     ] {
       for value in [serde_json::from_str(text).unwrap(), json!(text)] {
@@ -1731,6 +1735,88 @@ fn station_shares_round_down_from_the_supplied_decimal() {
         );
       }
     }
+  }
+}
+
+#[test]
+fn station_shares_round_down_in_wire_tenths_at_the_supported_bound() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    for (count, limit, expected_share, expected_grid) in [
+      // Dividing before scaling would lose a tenth on every connector.
+      (3, 0.3, "0.1", "0.3"),
+      (9, 1_000_000_000.0, "111111111.1", "999999999.9"),
+    ] {
+      station.apply_connection_config(resized_station(protocol, count));
+      let cap = profile_with_limit(
+        protocol,
+        protocol.station_maximum_purpose(),
+        1,
+        "W",
+        limit,
+      );
+      assert_eq!(
+        station.apply_set_charging_profile(0, &cap).unwrap(),
+        ResponseStatus::Accepted
+      );
+      for id in 0..=count {
+        let schedule = composite_schedule(&station, id, Some("W")).unwrap();
+        let expected = if id == 0 {
+          expected_grid
+        } else {
+          expected_share
+        };
+        let reported = &schedule["chargingSchedulePeriod"][0]["limit"];
+        assert_eq!(reported.to_string(), expected);
+      }
+    }
+  }
+}
+
+#[test]
+fn oversized_limits_cannot_replace_a_profile_or_start_a_transaction() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    let cap = profile_with_limit(
+      protocol,
+      protocol.station_maximum_purpose(),
+      1,
+      "A",
+      0.0,
+    );
+    station.apply_set_charging_profile(0, &cap).unwrap();
+    let installed = station.station_max_profile.clone();
+    let path = if protocol == OcppVersion::V1_6 {
+      "/chargingSchedule/chargingSchedulePeriod/0/limit"
+    } else {
+      "/chargingSchedule/0/chargingSchedulePeriod/0/limit"
+    };
+    let mut remote = profile_with_limit(protocol, "TxProfile", 2, "A", 1.0);
+    assert!(station.remote_start_profile(1, Some(&remote)).is_ok());
+    for value in [
+      json!(1_000_000_000.0_f64.next_up()),
+      json!(4_503_599_627_370_506_i64),
+      json!("1000000000000001.07"),
+      json!(f64::MAX),
+    ] {
+      let mut replacement = cap.clone();
+      *replacement.pointer_mut(path).unwrap() = value.clone();
+      assert_eq!(
+        station.apply_set_charging_profile(0, &replacement).unwrap(),
+        ResponseStatus::Rejected
+      );
+      *remote.pointer_mut(path).unwrap() = value;
+      assert!(station.remote_start_profile(1, Some(&remote)).is_err());
+      assert_eq!(station.station_max_profile, installed);
+    }
+    let mut local =
+      profile_with_limit(protocol, "TxDefaultProfile", 1, "A", 0.0);
+    *local.pointer_mut(path).unwrap() = json!("-1000000000.1");
+    assert_eq!(
+      station.apply_set_charging_profile(1, &local).unwrap(),
+      ResponseStatus::Rejected
+    );
+    assert_eq!(station.station_max_profile, installed);
   }
 }
 
@@ -1769,8 +1855,10 @@ fn v2_1_rejects_negative_limits_before_changing_the_schedule() {
   // Keep the remote ID distinct so ownership cannot mask a sign error.
   let mut remote = profile_with_limit(protocol, "TxProfile", 2, "W", 0.0);
   for (limit, valid) in [
-    (serde_json::from_str("-1e-400").unwrap(), false),
-    (json!("-1e-400"), false),
+    (serde_json::from_str("-1e-300").unwrap(), false),
+    (json!("-1e-300"), false),
+    (serde_json::from_str("-1e-400").unwrap(), true),
+    (json!("-1e-400"), true),
     (json!("-0.000e-400"), true),
   ] {
     remote["chargingSchedule"][0]["chargingSchedulePeriod"][0]["limit"] = limit;
@@ -2397,8 +2485,9 @@ async fn later_limits_and_setpoints_protect_other_evses() {
   let mut cases = vec![(missing, "InvalidSchedule")];
   for (key, number, reason) in [
     ("limit", "-1", "InvalidSchedule"),
-    ("setpoint", "5.000000000000000001", "InvalidSchedule"),
-    ("setpoint", "-5000000000000000001e-18", "InvalidSchedule"),
+    ("limit", "1000000000.1", "InvalidSchedule"),
+    ("setpoint", "5.000000000000001", "InvalidSchedule"),
+    ("setpoint", "-5000000000000001e-15", "InvalidSchedule"),
     ("dischargeLimit_L2", "-2", "PhaseConflict"),
     ("setpoint_L3", "1", "PhaseConflict"),
     ("setpointReactive_L2", "1", "PhaseConflict"),
