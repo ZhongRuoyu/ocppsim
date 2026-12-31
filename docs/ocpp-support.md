@@ -510,7 +510,7 @@ finite `f64` values.
 A nonzero adjustment too small to change the stored value is rejected.
 
 OCPP 1.6 encodes values as strings and OCPP 2.x uses JSON numbers.
-The terminal and Rust API use the same numeric ranges.
+The terminal and Rust API use the same numeric ranges for stored readings.
 `MeterReading::new` accepts primitive numbers and returns a validated reading.
 `MeterReading::value` returns a `MeterValue` containing an `i64`, `u64`, or
 finite `f64`.
