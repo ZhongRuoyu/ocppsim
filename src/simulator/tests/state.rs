@@ -1401,6 +1401,135 @@ fn controller_outage_reveals_the_phase_behind_each_reservation() {
 }
 
 #[test]
+fn cancellation_reports_the_release_once_and_only_for_the_assigned_target() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for phase in [
+      "Available",
+      "Preparing",
+      "Occupied",
+      "Charging",
+      "SuspendedEV",
+      "SuspendedEVSE",
+      "Finishing",
+    ] {
+      let mut station = simulator_for_tests_with_protocol(protocol);
+      station.reserve_connector(1, 41).unwrap();
+      // Automatic selection binds the second booking to connector 2.
+      assert_eq!(
+        station.reserve_connector(0, 42).unwrap(),
+        ResponseStatus::Accepted
+      );
+      station.set_connector_status(2, phase, false).unwrap();
+      station.queue.clear();
+      assert_eq!(
+        station.cancel_reservation(42).unwrap(),
+        ResponseStatus::Accepted
+      );
+      assert_eq!(station.connectors[&1].reservation_id(), Some(41));
+      assert_eq!(station.connectors[&2].status().as_str(), phase);
+      if protocol == OcppVersion::V1_6 {
+        assert_eq!(queued_status_connector_ids(&station), [2]);
+        let expected = if phase == "Occupied" {
+          "Charging"
+        } else {
+          phase
+        };
+        assert_eq!(station.queue[0].payload["status"], expected);
+      } else {
+        assert_eq!(station.queue[0].payload["connectorStatus"], "Available");
+        if phase == "Available" {
+          assert_eq!(queued_status_evse_ids(&station), [2]);
+        } else {
+          assert_eq!(queued_status_evse_ids(&station), [2, 2]);
+          assert_eq!(station.queue[1].payload["connectorStatus"], "Occupied");
+        }
+      }
+    }
+  }
+}
+
+#[test]
+fn a_new_outage_follows_a_deferred_reservation_release() {
+  for_each_v2_x_simulator(|_, mut station| {
+    station.config.outbound_queue_limit = 1;
+    station.reserve_connector(1, 42).unwrap();
+    station.set_connector_status(1, "Preparing", false).unwrap();
+    station.cancel_reservation(42).unwrap();
+    station.set_connector_status(1, "Faulted", true).unwrap();
+    assert_eq!(
+      station.queue.pop_front().unwrap().payload["connectorStatus"],
+      "Reserved"
+    );
+    station.enqueue_deferred_status_notifications();
+    assert_eq!(
+      station.queue.pop_front().unwrap().payload["connectorStatus"],
+      "Available"
+    );
+    station.enqueue_deferred_status_notifications();
+    assert_eq!(station.queue[0].payload["connectorStatus"], "Faulted");
+    assert!(station.deferred_statuses.is_empty());
+  });
+}
+
+#[test]
+fn pending_releases_belong_to_one_station_protocol_and_connector() {
+  let protocol = OcppVersion::V2_1;
+  let original = connection_config_for_state_tests(protocol);
+  let mut firmware = original.clone();
+  firmware.firmware = "updated".into();
+  let mut endpoint = original.clone();
+  endpoint.ws_url = "ws://localhost:9001/ocpp".into();
+  let mut identity = original.clone();
+  identity.cp_id = "OTHER".into();
+  let mut resized = original.clone();
+  resized.connectors = 1;
+  let alternate = connection_config_for_state_tests(OcppVersion::V2_0_1);
+  for (target, expected) in [
+    (firmware, &["Available", "Occupied"][..]),
+    (endpoint, &["Occupied"]),
+    (identity, &["Occupied"]),
+    (alternate, &["Occupied"]),
+    (resized, &["Available"]),
+  ] {
+    let mut station = simulator_for_tests_with_protocol(protocol);
+    station.reserve_connector(2, 42).unwrap();
+    station.set_connector_status(2, "Preparing", false).unwrap();
+    station.cancel_reservation(42).unwrap();
+    station.handle_disconnect("release never sent");
+    let removed = target.connectors == 1;
+    station.apply_connection_config(target);
+    if removed {
+      station.apply_connection_config(original.clone());
+    }
+    station.boot_registration_status = BootRegistrationStatus::Accepted;
+    station.enqueue_all_status_notifications().unwrap();
+    let reports: Vec<_> = station
+      .queue
+      .iter()
+      .filter(|call| call.payload["evseId"] == 2)
+      .map(|call| call.payload["connectorStatus"].as_str().unwrap())
+      .collect();
+    assert_eq!(reports, expected);
+  }
+}
+
+#[test]
+fn an_offline_unplug_does_not_fulfill_an_unsent_release() {
+  for_each_v2_x_simulator(|_, mut station| {
+    station.reserve_connector(1, 42).unwrap();
+    station.set_connector_status(1, "Preparing", false).unwrap();
+    station.cancel_reservation(42).unwrap();
+    station.handle_disconnect("unsent release");
+    station.set_connector_status(1, "Available", false).unwrap();
+    station.set_connector_status(1, "Preparing", false).unwrap();
+    station.enqueue_all_status_notifications().unwrap();
+    assert_eq!(queued_status_evse_ids(&station), [1, 1, 2]);
+    assert_eq!(station.queue[0].payload["connectorStatus"], "Available");
+    assert_eq!(station.queue[1].payload["connectorStatus"], "Occupied");
+  });
+}
+
+#[test]
 fn an_operator_release_preserves_a_real_reservation() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     let mut station = simulator_for_tests_with_protocol(protocol);

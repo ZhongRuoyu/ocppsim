@@ -205,6 +205,31 @@ impl Csms {
     assert_eq!(self.frame().await, json!([3, id, {"status":"Accepted"}]));
   }
 
+  /// Plugs an EV into connector 1 without presenting a reservation token.
+  async fn occupy_reserved_connector(&mut self) {
+    self.expect_reservation("Accepted").await;
+    self.expect_status_report("Reserved").await;
+    let mut plug = self
+      .handle
+      .set_connector_phase(1, ocppsim::ConnectorPhase::Occupied)
+      .unwrap();
+    self.expect_status_report("Reserved").await;
+    wait_operation(&mut plug).await.unwrap();
+  }
+
+  /// Requests an independent live sample of the first OCPP 2.x connector.
+  async fn trigger_connector_status(&mut self) {
+    self
+      .send(json!([2, "status", "TriggerMessage", {
+        "requestedMessage":"StatusNotification","evse":{"id":1,"connectorId":1}
+      }]))
+      .await;
+    assert_eq!(
+      self.frame().await,
+      json!([3,"status",{"status":"Accepted"}])
+    );
+  }
+
   /// Checks for unexpected reports before the next explicit request.
   async fn expect_heartbeat_next(&mut self) {
     let mut beat = self.handle.heartbeat().unwrap();
@@ -1691,6 +1716,26 @@ async fn only_the_status_at_reconnect_can_settle_an_offline_correction() {
   }
 }
 
+/// Requires fresh registration at the same CSMS after a firmware change.
+async fn reconnect_with_new_firmware(
+  peer: &mut Csms,
+  settings: SimulatorSettingsBuilder,
+) -> Value {
+  let address = peer.listener.local_addr().unwrap();
+  let settings = settings
+    .connection(format!("ws://{address}/ocpp"), "CP-TEST")
+    .identity("Vendor", "Model", "new-firmware")
+    .build()
+    .unwrap();
+  let protocol = settings.protocol();
+  let mut connect = peer.handle.connect_with(settings).unwrap();
+  peer.socket = Csms::accept(&peer.listener, protocol).await;
+  wait_operation(&mut connect).await.unwrap();
+  let boot = peer.frame().await;
+  assert_eq!(boot[2], "BootNotification");
+  boot
+}
+
 #[tokio::test]
 async fn a_fresh_boot_checks_corrections_before_registration() {
   use ocppsim::ConnectorStatus::{Available, Faulted, Unavailable};
@@ -1711,17 +1756,7 @@ async fn a_fresh_boot_checks_corrections_before_registration() {
     let mut change = peer.handle.set_connector_status(1, on_connect).unwrap();
     wait_operation(&mut change).await.unwrap();
 
-    let address = peer.listener.local_addr().unwrap();
-    let settings = settings
-      .connection(format!("ws://{address}/ocpp"), "CP-TEST")
-      .identity("Vendor", "Model", "new-firmware")
-      .build()
-      .unwrap();
-    let mut connect = peer.handle.connect_with(settings).unwrap();
-    peer.socket = Csms::accept(&peer.listener, OcppVersion::V2_1).await;
-    wait_operation(&mut connect).await.unwrap();
-    let boot = peer.frame().await;
-    assert_eq!(boot[2], "BootNotification");
+    let boot = reconnect_with_new_firmware(&mut peer, settings).await;
     // Change the target during registration and interrupt its baseline
     // behind a different EVSE's earlier report.
     for id in [2, 1] {
@@ -2424,12 +2459,360 @@ async fn plugging_in_without_a_token_keeps_the_reservation_until_canceled() {
       .send(json!([2, "cancel", "CancelReservation", {"reservationId":42}]))
       .await;
     assert_eq!(peer.response("cancel").await["status"], "Accepted");
+    peer
+      .expect_connector_status("Available", ConnectorStatus::Occupied)
+      .await;
     peer.expect_status_report("Occupied").await;
+    peer.expect_heartbeat_next().await;
     let snapshot = peer.handle.observations().snapshot();
     assert!(snapshot.connectors[&1].reservation_id.is_none());
     assert_eq!(snapshot.connectors[&1].status, ConnectorStatus::Occupied);
     peer.finish().await;
   }
+}
+
+#[tokio::test]
+async fn a_replacement_booking_cannot_acknowledge_an_unsent_release() {
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for disconnect in [false, true] {
+      let mut peer = Csms::connect(protocol, 1).await;
+      peer.expect_reservation("Accepted").await;
+      peer.expect_status_report("Reserved").await;
+      let mut hold = peer.handle.heartbeat().unwrap();
+      let first = peer.frame().await;
+      let mut block = peer.handle.heartbeat().unwrap();
+      peer.wait_queued(block.id()).await;
+      peer.cancel_reservation().await;
+      peer
+        .send(json!([2, "new", "ReserveNow", {
+          "evseId": 1, "id": 8, "expiryDateTime": "2035-01-01T00:00:00Z",
+          "idToken": {"type": "Central", "idToken": "new"}
+        }]))
+        .await;
+      assert_eq!(peer.frame().await, json!([3, "new", {"status":"Accepted"}]));
+      if disconnect {
+        peer.handle.disconnect().unwrap().wait().await.unwrap();
+        wait_operation(&mut hold).await.unwrap_err();
+        wait_operation(&mut block).await.unwrap_err();
+        reconnect(&mut peer).await;
+      } else {
+        peer.reply_background(&first).await;
+        wait_operation(&mut hold).await.unwrap();
+        let second = peer.frame().await;
+        peer.reply_background(&second).await;
+        wait_operation(&mut block).await.unwrap();
+      }
+      peer.expect_status_report("Available").await;
+      peer.expect_status_report("Reserved").await;
+      peer.expect_heartbeat_next().await;
+      peer.finish().await;
+    }
+  }
+}
+
+#[tokio::test]
+async fn cancellation_reports_survive_a_full_single_slot_queue() {
+  use ocppsim::{ConnectorPhase, ConnectorStatus};
+
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 1).await;
+    peer.expect_reservation("Accepted").await;
+    let reserved = peer.frame().await;
+    assert_eq!(reserved[3]["connectorStatus"], "Reserved");
+    let mut plug = peer
+      .handle
+      .set_connector_phase(1, ConnectorPhase::Preparing)
+      .unwrap();
+    peer.wait_queued(plug.id()).await;
+    for (id, expected) in [("cancel", "Accepted"), ("retry", "Rejected")] {
+      peer
+        .send(json!([2, id, "CancelReservation", {"reservationId":7}]))
+        .await;
+      assert_eq!(peer.frame().await, json!([3, id, {"status":expected}]));
+      let snapshot = peer.handle.observations().snapshot();
+      assert_eq!(snapshot.queue_depth, 1);
+      assert_eq!(snapshot.connectors[&1].status, ConnectorStatus::Preparing);
+      assert_eq!(snapshot.connectors[&1].reservation_id, None);
+    }
+    peer.acknowledge_status(&reserved).await;
+    peer.expect_status_report("Reserved").await;
+    wait_operation(&mut plug).await.unwrap();
+    peer.expect_status_report("Available").await;
+    peer.expect_status_report("Occupied").await;
+    // Preparing permits a new driver to start once the booking is gone.
+    let mut start = peer.handle.start_transaction(1, "new-driver").unwrap();
+    let frame = peer.frame().await;
+    assert_eq!(frame[2], "TransactionEvent");
+    peer.reply(&frame, accepted_start_response(protocol)).await;
+    start.wait_for(DEADLINE).await.unwrap().unwrap();
+    peer.finish().await;
+  }
+}
+
+#[tokio::test]
+async fn reconnect_finishes_an_interrupted_reservation_release() {
+  use ocppsim::ConnectorPhase;
+
+  for (protocol, long) in [
+    (OcppVersion::V2_0_1, false),
+    (OcppVersion::V2_0_1, true),
+    (OcppVersion::V2_1, false),
+  ] {
+    let mut peer = Csms::connect(protocol, 1).await;
+    if long {
+      set_offline_threshold(&mut peer, "30").await;
+    }
+    peer.expect_reservation("Accepted").await;
+    peer.expect_status_report("Reserved").await;
+    let mut plug = peer
+      .handle
+      .set_connector_phase(1, ConnectorPhase::Occupied)
+      .unwrap();
+    let held = peer.frame().await;
+    assert_eq!(held[3]["connectorStatus"], "Reserved");
+    peer.cancel_reservation().await;
+    // Available was queued behind the held plug-in report but never sent.
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    wait_operation(&mut plug).await.unwrap_err();
+    if long {
+      advance_offline_time(31).await;
+    }
+    reconnect(&mut peer).await;
+    let release = peer.frame().await;
+    assert_eq!(release[3]["connectorStatus"], "Available");
+    // Lose the first reply and then the correction's reply as well.
+    for acknowledge in [false, true] {
+      peer.handle.disconnect().unwrap().wait().await.unwrap();
+      reconnect(&mut peer).await;
+      let beat = peer.handle.heartbeat().unwrap();
+      let current = peer.frame().await;
+      assert_eq!(current[2], "StatusNotification");
+      assert_eq!(current[3]["connectorStatus"], "Occupied");
+      if acknowledge {
+        peer.acknowledge_status(&current).await;
+        peer
+          .exchange(beat, "Heartbeat", json!({"currentTime": NOW}))
+          .await;
+      }
+    }
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    reconnect(&mut peer).await;
+    peer.expect_heartbeat_next().await;
+    peer.finish().await;
+  }
+}
+
+#[tokio::test]
+async fn an_admitted_offline_change_survives_a_release_and_repair() {
+  use ocppsim::ConnectorStatus::{Available, Faulted, Preparing, Unavailable};
+
+  for (written, boot) in [(false, false), (true, false), (false, true)] {
+    for (change, expected) in [
+      (Faulted, "Faulted"),
+      (Preparing, "Occupied"),
+      (Unavailable, "Unavailable"),
+    ] {
+      let settings = SimulatorSettings::builder()
+        .protocol(OcppVersion::V2_0_1)
+        .connectors(if written { 2 } else { 1 });
+      let mut peer = Csms::connect_with(settings, 3).await;
+      if written {
+        let second = peer.frame().await;
+        assert_eq!(second[3]["evseId"], 2);
+        peer.acknowledge_status(&second).await;
+      }
+      peer.expect_reservation("Accepted").await;
+      peer.expect_status_report("Reserved").await;
+      if !written {
+        let _hold = peer.handle.heartbeat().unwrap();
+        assert_eq!(peer.frame().await[2], "Heartbeat");
+      }
+      peer.cancel_reservation().await;
+      if written {
+        assert_eq!(peer.frame().await[3]["connectorStatus"], "Available");
+      }
+      peer.handle.disconnect().unwrap().wait().await.unwrap();
+
+      // Either the release or an earlier change on EVSE 2 holds the
+      // writer while the independent B04 report is already admitted.
+      if written {
+        let mut fault = peer.handle.set_connector_status(2, Faulted).unwrap();
+        wait_operation(&mut fault).await.unwrap();
+      }
+      let mut offline = peer.handle.set_connector_status(1, change).unwrap();
+      wait_operation(&mut offline).await.unwrap();
+      reconnect(&mut peer).await;
+      let first = peer.frame().await;
+      if written {
+        assert_eq!(first[3]["evseId"], 2);
+        assert_eq!(first[3]["connectorStatus"], "Faulted");
+      } else {
+        assert_eq!(first[3]["connectorStatus"], "Available");
+      }
+      let mut repair = peer.handle.set_connector_status(1, Available).unwrap();
+      peer.wait_queued(repair.id()).await;
+      // A new baseline cannot discard an admitted offline change either.
+      if boot {
+        let mut request = peer.handle.boot().unwrap();
+        peer.wait_queued(request.id()).await;
+        peer.acknowledge_status(&first).await;
+        accept_queued_boot(&mut peer, &mut request).await;
+      } else {
+        peer.acknowledge_status(&first).await;
+      }
+      peer.expect_status_report(expected).await;
+      peer.expect_status_report("Available").await;
+      wait_operation(&mut repair).await.unwrap();
+      peer.expect_heartbeat_next().await;
+      peer.finish().await;
+    }
+  }
+}
+
+#[tokio::test]
+async fn an_offline_unplug_is_independent_of_an_unsent_release() {
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 1).await;
+    peer.occupy_reserved_connector().await;
+    let mut held = peer.handle.heartbeat().unwrap();
+    assert_eq!(peer.frame().await[2], "Heartbeat");
+    peer.cancel_reservation().await;
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    wait_operation(&mut held).await.unwrap_err();
+    peer
+      .handle
+      .set_connector_phase(1, ocppsim::ConnectorPhase::Available)
+      .unwrap()
+      .wait()
+      .await
+      .unwrap();
+    reconnect(&mut peer).await;
+    peer.expect_status_report("Available").await;
+    // Only 2.0.1 also reports the later offline change under B04.
+    if protocol == OcppVersion::V2_0_1 {
+      peer.expect_status_report("Available").await;
+    }
+    peer.expect_heartbeat_next().await;
+    peer.finish().await;
+  }
+}
+
+#[tokio::test]
+async fn an_earlier_release_cannot_confirm_a_later_offline_unplug() {
+  use ocppsim::ConnectorStatus::{Available, Faulted};
+
+  for limit in [1, 4] {
+    for (acknowledge, outage) in
+      [(true, false), (false, false), (true, true), (false, true)]
+    {
+      let settings = SimulatorSettings::builder()
+        .protocol(OcppVersion::V2_0_1)
+        .connectors(2);
+      let mut peer = Csms::connect_with(settings, limit).await;
+      let second = peer.frame().await;
+      assert_eq!(second[3]["evseId"], 2);
+      peer.acknowledge_status(&second).await;
+      peer.occupy_reserved_connector().await;
+      let _held = peer.handle.heartbeat().unwrap();
+      assert_eq!(peer.frame().await[2], "Heartbeat");
+      peer.cancel_reservation().await;
+      peer.handle.disconnect().unwrap().wait().await.unwrap();
+
+      // The fault separates two Available reports for EVSE 1 and
+      // interrupts delivery before the unplug reaches the wire.
+      for (id, status) in [(2, Faulted), (1, Available)] {
+        let mut change = peer.handle.set_connector_status(id, status).unwrap();
+        wait_operation(&mut change).await.unwrap();
+      }
+      reconnect(&mut peer).await;
+      let release = peer.frame().await;
+      assert_eq!(release[3]["evseId"], 1);
+      assert_eq!(release[3]["connectorStatus"], "Available");
+      if acknowledge {
+        peer.acknowledge_status(&release).await;
+      } else {
+        peer
+          .send(json!([4, release[1], "GenericError", "", {}]))
+          .await;
+      }
+      assert_eq!(peer.frame().await[3]["evseId"], 2);
+      peer.handle.disconnect().unwrap().wait().await.unwrap();
+      reconnect(&mut peer).await;
+      let fault = peer.frame().await;
+      assert_eq!(fault[3]["evseId"], 2);
+      assert_eq!(fault[3]["connectorStatus"], "Faulted");
+      // Even after a failed release, the admitted unplug is independent
+      // of a later outage on EVSE 1.
+      if outage {
+        peer
+          .change_availability(
+            AvailabilityTarget::Connector,
+            "Inoperative",
+            "Accepted",
+          )
+          .await;
+      }
+      peer.acknowledge_status(&fault).await;
+      peer.expect_status_report("Available").await;
+      if outage {
+        peer.expect_status_report("Unavailable").await;
+      }
+      peer.expect_heartbeat_next().await;
+      peer.handle.disconnect().unwrap().wait().await.unwrap();
+      reconnect(&mut peer).await;
+      peer.expect_heartbeat_next().await;
+      peer.finish().await;
+    }
+  }
+}
+
+#[tokio::test]
+async fn a_previous_release_cannot_make_an_offline_unplug_replaceable() {
+  let mut peer = Csms::connect(OcppVersion::V2_0_1, 4).await;
+  peer.expect_reservation("Accepted").await;
+  peer.expect_status_report("Reserved").await;
+  peer.cancel_reservation().await;
+  let first = peer.frame().await;
+  assert_eq!(first[3]["connectorStatus"], "Available");
+
+  // Leave the first release unconfirmed and the second one unsent.
+  peer
+    .send(json!([2, "reserve", "ReserveNow", {
+      "evseId": 1, "id": 8, "expiryDateTime": "2035-01-01T00:00:00Z",
+      "idToken": {"type": "Central", "idToken": "new"}
+    }]))
+    .await;
+  assert_eq!(peer.response("reserve").await["status"], "Accepted");
+  let plug = peer
+    .handle
+    .set_connector_phase(1, ocppsim::ConnectorPhase::Occupied)
+    .unwrap();
+  peer.wait_queued(plug.id()).await;
+  peer
+    .send(json!([2, "cancel", "CancelReservation", {"reservationId":8}]))
+    .await;
+  assert_eq!(peer.response("cancel").await["status"], "Accepted");
+  peer.handle.disconnect().unwrap().wait().await.unwrap();
+  let mut unplug = peer
+    .handle
+    .set_connector_phase(1, ocppsim::ConnectorPhase::Available)
+    .unwrap();
+  wait_operation(&mut unplug).await.unwrap();
+  reconnect(&mut peer).await;
+  let second = peer.frame().await;
+  assert_eq!(second[3]["connectorStatus"], "Available");
+  peer
+    .change_availability(
+      AvailabilityTarget::Connector,
+      "Inoperative",
+      "Accepted",
+    )
+    .await;
+  peer.acknowledge_status(&second).await;
+  peer.expect_status_report("Available").await;
+  peer.expect_status_report("Unavailable").await;
+  peer.expect_heartbeat_next().await;
+  peer.finish().await;
 }
 
 /// Lets boot overtake the queued status, then disconnects at the
@@ -2462,16 +2845,25 @@ async fn unwritten_start_restores_only_post_boot_coverage() {
   use OcppVersion::{V1_6, V2_0_1};
   use ocppsim::ConnectorStatus::{Available, Preparing};
 
-  for protocol in [V1_6, V2_0_1] {
+  for (protocol, release) in [(V1_6, false), (V2_0_1, false), (V2_0_1, true)] {
     for after_boot in [true, false] {
       let mut peer = Csms::connect(protocol, 4).await;
-      let plug = peer.handle.set_connector_status(1, Preparing).unwrap();
-      peer.exchange(plug, "StatusNotification", json!({})).await;
+      if release {
+        peer.expect_reservation("Accepted").await;
+        peer.expect_status_report("Reserved").await;
+      } else {
+        let plug = peer.handle.set_connector_status(1, Preparing).unwrap();
+        peer.exchange(plug, "StatusNotification", json!({})).await;
+      }
       let _hold = peer.handle.heartbeat().unwrap();
       let mut beat = peer.frame().await;
       assert_eq!(beat[2], "Heartbeat");
-      let unplug = peer.handle.set_connector_status(1, Available).unwrap();
-      peer.wait_queued(unplug.id()).await;
+      if release {
+        peer.cancel_reservation().await;
+      } else {
+        let unplug = peer.handle.set_connector_status(1, Available).unwrap();
+        peer.wait_queued(unplug.id()).await;
+      }
       if !after_boot {
         peer.reply_background(&beat).await;
         peer.expect_status_report("Available").await;
@@ -2518,6 +2910,638 @@ async fn unwritten_stop_restores_post_boot_coverage() {
   assert_eq!(failure.delivery(), Delivery::NotSent);
   peer.expect_heartbeat_next().await;
   peer.finish().await;
+}
+
+#[tokio::test]
+async fn an_unsent_start_does_not_split_an_idle_release_from_its_baseline() {
+  use ocppsim::ConnectorStatus::{Available, Faulted};
+
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for (boot, offline_change) in [(false, false), (true, false), (false, true)]
+    {
+      let mut peer = Csms::connect(protocol, 3).await;
+      peer.expect_reservation("Accepted").await;
+      peer.expect_status_report("Reserved").await;
+      let _held = peer.handle.heartbeat().unwrap();
+      assert_eq!(peer.frame().await[2], "Heartbeat");
+      peer.cancel_reservation().await;
+      let mut start = peer.handle.start_transaction(1, "driver").unwrap();
+      peer.wait_queued(start.id()).await;
+      if boot {
+        let request = peer.handle.boot().unwrap();
+        peer.wait_queued(request.id()).await;
+      }
+      peer.handle.disconnect().unwrap().wait().await.unwrap();
+      let failure = start.wait_for(DEADLINE).await.unwrap().unwrap_err();
+      assert_eq!(failure.delivery(), Delivery::NotSent);
+      if offline_change {
+        for status in [Faulted, Available] {
+          let mut change = peer.handle.set_connector_status(1, status).unwrap();
+          wait_operation(&mut change).await.unwrap();
+        }
+      }
+      reconnect(&mut peer).await;
+      if boot {
+        let request = peer.frame().await;
+        assert_eq!(request[2], "BootNotification");
+        peer.reply(&request, boot_response()).await;
+        peer
+          .expect_registration(BootRegistrationStatus::Accepted)
+          .await;
+        peer.handle.stop_heartbeat().unwrap().wait().await.unwrap();
+      }
+      peer.expect_status_report("Available").await;
+      if offline_change && protocol == OcppVersion::V2_0_1 {
+        peer.expect_status_report("Available").await;
+      }
+      peer.expect_heartbeat_next().await;
+      peer.finish().await;
+    }
+  }
+}
+
+#[tokio::test]
+async fn a_trigger_queued_before_boot_acceptance_cannot_replace_a_release() {
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for limit in 1..=3 {
+      let mut peer = Csms::connect(protocol, limit).await;
+      peer.occupy_reserved_connector().await;
+      // Interrupt both the boot and the release queued behind it.
+      let mut boot = peer.handle.boot().unwrap();
+      assert_eq!(peer.frame().await[2], "BootNotification");
+      peer.cancel_reservation().await;
+      peer.handle.disconnect().unwrap().wait().await.unwrap();
+      wait_operation(&mut boot).await.unwrap_err();
+
+      reconnect(&mut peer).await;
+      let request = peer.frame().await;
+      assert_eq!(request[2], "BootNotification");
+      peer.trigger_connector_status().await;
+      peer.reply(&request, boot_response()).await;
+      peer
+        .expect_registration(BootRegistrationStatus::Accepted)
+        .await;
+      peer.handle.stop_heartbeat().unwrap().wait().await.unwrap();
+
+      peer.expect_status_report("Available").await;
+      peer.expect_status_report("Occupied").await;
+      peer.expect_status_report("Occupied").await;
+      peer.expect_heartbeat_next().await;
+      peer.handle.disconnect().unwrap().wait().await.unwrap();
+      reconnect(&mut peer).await;
+      peer.expect_heartbeat_next().await;
+      peer.finish().await;
+    }
+  }
+}
+
+#[tokio::test]
+async fn a_queued_trigger_yields_to_a_release_even_when_the_queue_is_full() {
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for (limit, fillers) in [(1, 0), (2, 0), (2, 1), (4, 2), (4, 3)] {
+      let mut peer = Csms::connect(protocol, limit).await;
+      peer.occupy_reserved_connector().await;
+      let mut held = peer.handle.heartbeat().unwrap();
+      let heartbeat = peer.frame().await;
+      peer.trigger_connector_status().await;
+      let mut queued = Vec::new();
+      for _ in 0..fillers {
+        let beat = peer.handle.heartbeat().unwrap();
+        peer.wait_queued(beat.id()).await;
+        queued.push(beat);
+      }
+      peer.cancel_reservation().await;
+      assert_eq!(peer.handle.observations().snapshot().queue_depth, limit);
+      peer.reply_background(&heartbeat).await;
+      wait_operation(&mut held).await.unwrap();
+
+      // Only the relative order of reports for this connector matters.
+      let mut statuses = Vec::new();
+      for _ in 0..(fillers + 3) {
+        let frame = peer.frame().await;
+        if frame[2] == "StatusNotification" {
+          statuses.push(frame[3]["connectorStatus"].clone());
+        }
+        peer.reply_background(&frame).await;
+      }
+      assert_eq!(statuses, ["Available", "Occupied", "Occupied"]);
+      for mut beat in queued {
+        wait_operation(&mut beat).await.unwrap();
+      }
+      peer.expect_heartbeat_next().await;
+      peer.finish().await;
+    }
+  }
+}
+
+#[tokio::test]
+async fn an_outage_supersedes_only_the_correction_for_a_release() {
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for limit in [1, 3] {
+      let mut peer = Csms::connect(protocol, limit).await;
+      peer.occupy_reserved_connector().await;
+      let mut held = peer.handle.heartbeat().unwrap();
+      let heartbeat = peer.frame().await;
+      peer.trigger_connector_status().await;
+      peer.cancel_reservation().await;
+      peer.reply_background(&heartbeat).await;
+      wait_operation(&mut held).await.unwrap();
+      expect_outage_after_release(peer, true).await;
+    }
+  }
+}
+
+#[tokio::test]
+async fn a_new_baseline_keeps_the_release_correction_replaceable() {
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for (limit, queued) in [(1, false), (3, false), (4, true)] {
+      let mut peer = Csms::connect(protocol, limit).await;
+      peer.occupy_reserved_connector().await;
+      // A release can already hold a slot when the boot gates traffic,
+      // or wait for registration before it can enter the queue.
+      let mut boot = if queued {
+        let mut held = peer.handle.heartbeat().unwrap();
+        let heartbeat = peer.frame().await;
+        peer.cancel_reservation().await;
+        let boot = peer.handle.boot().unwrap();
+        peer.wait_queued(boot.id()).await;
+        peer.reply_background(&heartbeat).await;
+        wait_operation(&mut held).await.unwrap();
+        boot
+      } else {
+        peer.handle.boot().unwrap()
+      };
+      let request = peer.frame().await;
+      assert_eq!(request[2], "BootNotification");
+      if !queued {
+        peer.cancel_reservation().await;
+      }
+      peer.trigger_connector_status().await;
+      peer.reply(&request, boot_response()).await;
+      wait_operation(&mut boot).await.unwrap();
+      peer.handle.stop_heartbeat().unwrap().wait().await.unwrap();
+      expect_outage_after_release(peer, true).await;
+    }
+  }
+}
+
+/// Checks which admitted samples survive an outage while the first
+/// report holds the writer. Only a pure correction should yield.
+async fn check_refresh_before_outage(
+  mut peer: Csms,
+  first: &Value,
+  expected: Option<&str>,
+) {
+  assert_eq!(first[2], "StatusNotification");
+  peer.handle.stop_heartbeat().unwrap().wait().await.unwrap();
+  assert_eq!(peer.handle.observations().snapshot().queue_depth, 1);
+  peer
+    .change_availability(
+      AvailabilityTarget::Connector,
+      "Inoperative",
+      "Accepted",
+    )
+    .await;
+  peer.acknowledge_status(first).await;
+  if let Some(status) = expected {
+    peer.expect_status_report(status).await;
+  }
+  peer.expect_status_report("Unavailable").await;
+  peer.expect_heartbeat_next().await;
+  peer.finish().await;
+}
+
+#[tokio::test]
+async fn a_release_write_preserves_the_boot_report_after_unplug() {
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for limit in [1, 2, 4] {
+      let mut peer = Csms::connect(protocol, limit).await;
+      peer.occupy_reserved_connector().await;
+      let _boot = peer.handle.boot().unwrap();
+      assert_eq!(peer.frame().await[2], "BootNotification");
+      peer.cancel_reservation().await;
+      peer.handle.disconnect().unwrap().wait().await.unwrap();
+      let mut unplug = peer
+        .handle
+        .set_connector_phase(1, ocppsim::ConnectorPhase::Available)
+        .unwrap();
+      wait_operation(&mut unplug).await.unwrap();
+      reconnect(&mut peer).await;
+      let request = peer.frame().await;
+      assert_eq!(request[2], "BootNotification");
+      peer.reply(&request, boot_response()).await;
+      // With one slot the refresh enters the queue after the write.
+      // With more slots it enters before the write.
+      let release = peer.frame().await;
+      assert_eq!(release[3]["connectorStatus"], "Available");
+      check_refresh_before_outage(peer, &release, Some("Available")).await;
+    }
+  }
+}
+
+/// Disconnects before the online repair or its preceding release is sent.
+async fn interrupt_online_repair(peer: &mut Csms) {
+  for status in ["Inoperative", "Operative"] {
+    peer
+      .change_availability(AvailabilityTarget::Connector, status, "Accepted")
+      .await;
+  }
+  peer.handle.disconnect().unwrap().wait().await.unwrap();
+  reconnect(peer).await;
+}
+
+#[tokio::test]
+async fn a_release_write_preserves_an_unacknowledged_repair_on_reconnect() {
+  for limit in [1, 2, 4] {
+    for confirm_reservation in [false, true] {
+      let mut peer = Csms::connect(OcppVersion::V2_0_1, limit).await;
+      if confirm_reservation {
+        peer.expect_reservation("Accepted").await;
+        peer.expect_status_report("Reserved").await;
+      }
+      let _hold = peer.handle.heartbeat().unwrap();
+      assert_eq!(peer.frame().await[2], "Heartbeat");
+      if !confirm_reservation {
+        // The last confirmed value is still Available from registration.
+        peer.expect_reservation("Accepted").await;
+      }
+      peer.cancel_reservation().await;
+      interrupt_online_repair(&mut peer).await;
+      let release = peer.frame().await;
+      assert_eq!(release[3]["connectorStatus"], "Available");
+      check_refresh_before_outage(peer, &release, Some("Available")).await;
+    }
+  }
+}
+
+#[tokio::test]
+async fn a_release_acknowledgment_cannot_erase_an_online_repair() {
+  for limit in [1, 4] {
+    let settings = SimulatorSettings::builder()
+      .protocol(OcppVersion::V2_0_1)
+      .connectors(2);
+    let mut peer = Csms::connect_with(settings, limit).await;
+    let second = peer.frame().await;
+    peer.acknowledge_status(&second).await;
+    peer.expect_reservation("Accepted").await;
+    peer.expect_status_report("Reserved").await;
+    let _hold = peer.handle.heartbeat().unwrap();
+    assert_eq!(peer.frame().await[2], "Heartbeat");
+    peer.cancel_reservation().await;
+    // EVSE 2 holds the writer between the two Available reports.
+    peer
+      .send(json!([2, "down", "ChangeAvailability", {
+        "evse":{"id":2}, "operationalStatus":"Inoperative"
+      }]))
+      .await;
+    assert_eq!(
+      peer.frame().await,
+      json!([3, "down", {"status":"Accepted"}])
+    );
+    interrupt_online_repair(&mut peer).await;
+    peer.expect_status_report("Available").await;
+    assert_eq!(peer.frame().await[3]["evseId"], 2);
+
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    reconnect(&mut peer).await;
+    let outage = peer.frame().await;
+    assert_eq!(outage[3]["evseId"], 2);
+    assert_eq!(outage[3]["connectorStatus"], "Unavailable");
+    check_refresh_before_outage(peer, &outage, Some("Available")).await;
+  }
+}
+
+#[tokio::test]
+async fn a_lost_release_reply_preserves_a_new_occurrence_at_boot() {
+  use ocppsim::ConnectorPhase::{Available, Occupied, Preparing};
+
+  for limit in [1, 4] {
+    for (initially_occupied, changes, expected) in [
+      (true, &[Available][..], Some("Available")),
+      (false, &[Occupied][..], Some("Occupied")),
+      (true, &[Available, Occupied][..], Some("Occupied")),
+      // Both phases map to Occupied. No independent change occurred.
+      (true, &[Preparing][..], None),
+    ] {
+      let settings = SimulatorSettings::builder()
+        .protocol(OcppVersion::V2_1)
+        .outbound_queue_limit(limit)
+        .connectors(2);
+      let mut peer = Csms::connect_with(settings.clone(), limit).await;
+      let second = peer.frame().await;
+      assert_eq!(second[3]["evseId"], 2);
+      peer.acknowledge_status(&second).await;
+      if initially_occupied {
+        peer.occupy_reserved_connector().await;
+      } else {
+        peer.expect_reservation("Accepted").await;
+        peer.expect_status_report("Reserved").await;
+      }
+      peer.cancel_reservation().await;
+      assert_eq!(peer.frame().await[3]["connectorStatus"], "Available");
+      peer.handle.disconnect().unwrap().wait().await.unwrap();
+      for &phase in changes {
+        let mut change = peer.handle.set_connector_phase(1, phase).unwrap();
+        wait_operation(&mut change).await.unwrap();
+      }
+
+      let request = reconnect_with_new_firmware(&mut peer, settings).await;
+      // Hold the writer on EVSE 2 after registration.
+      let mut fault = peer
+        .handle
+        .set_connector_status(2, ocppsim::ConnectorStatus::Faulted)
+        .unwrap();
+      wait_operation(&mut fault).await.unwrap();
+      peer.reply(&request, boot_response()).await;
+      let first = peer.frame().await;
+      assert_eq!(first[3]["evseId"], 2);
+      check_refresh_before_outage(peer, &first, expected).await;
+    }
+  }
+}
+
+#[tokio::test]
+async fn boot_preserves_a_written_release_only_until_correction() {
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for settled in [true, false] {
+      let mut peer = Csms::connect(protocol, 4).await;
+      peer.occupy_reserved_connector().await;
+      peer.cancel_reservation().await;
+      let mut report = peer.frame().await;
+      assert_eq!(report[3]["connectorStatus"], "Available");
+      if settled {
+        peer.acknowledge_status(&report).await;
+        report = peer.frame().await;
+        assert_eq!(report[3]["connectorStatus"], "Occupied");
+      }
+      // Boot takes priority over the heartbeat. The heartbeat then
+      // holds the writer while the new baseline is already admitted.
+      let mut hold = peer.handle.heartbeat().unwrap();
+      peer.wait_queued(hold.id()).await;
+      let mut boot = peer.handle.boot().unwrap();
+      peer.wait_queued(boot.id()).await;
+      peer.acknowledge_status(&report).await;
+      let request = peer.frame().await;
+      assert_eq!(request[2], "BootNotification");
+      peer.reply(&request, boot_response()).await;
+      wait_operation(&mut boot).await.unwrap();
+      peer.handle.stop_heartbeat().unwrap().wait().await.unwrap();
+      let beat = peer.frame().await;
+      assert_eq!(beat[2], "Heartbeat");
+      peer
+        .change_availability(
+          AvailabilityTarget::Connector,
+          "Inoperative",
+          "Accepted",
+        )
+        .await;
+      peer.reply_background(&beat).await;
+      wait_operation(&mut hold).await.unwrap();
+      if settled {
+        // An independent boot report keeps its admitted sample.
+        peer.expect_status_report("Occupied").await;
+      }
+      peer.expect_status_report("Unavailable").await;
+      peer.expect_heartbeat_next().await;
+      peer.finish().await;
+    }
+  }
+}
+
+/// Leaves an earlier correction on EVSE 2 to hold the writer on resume.
+async fn interrupt_second_evse_repair(peer: &mut Csms) {
+  use ocppsim::ConnectorStatus::{Available, Faulted};
+
+  let mut hold = peer.handle.heartbeat().unwrap();
+  let beat = peer.frame().await;
+  for status in [Faulted, Available] {
+    let change = peer.handle.set_connector_status(2, status).unwrap();
+    peer.wait_queued(change.id()).await;
+  }
+  peer.reply_background(&beat).await;
+  wait_operation(&mut hold).await.unwrap();
+  let fault = peer.frame().await;
+  assert_eq!(fault[3]["evseId"], 2);
+  assert_eq!(fault[3]["connectorStatus"], "Faulted");
+  peer.acknowledge_status(&fault).await;
+  let repair = peer.frame().await;
+  assert_eq!(repair[3]["connectorStatus"], "Available");
+  peer
+    .send(json!([4, repair[1], "GenericError", "", {}]))
+    .await;
+}
+
+#[tokio::test]
+async fn a_historical_fault_needs_its_own_correction_after_release() {
+  use ocppsim::ConnectorCondition::{Faulted, Normal};
+
+  for acknowledge in [false, true] {
+    let settings = SimulatorSettings::builder()
+      .protocol(OcppVersion::V2_1)
+      .connectors(2);
+    let mut peer = Csms::connect_with(settings, 4).await;
+    let second = peer.frame().await;
+    peer.acknowledge_status(&second).await;
+    peer.occupy_reserved_connector().await;
+    interrupt_second_evse_repair(&mut peer).await;
+    peer.cancel_reservation().await;
+    let release = peer.frame().await;
+    assert_eq!(release[3]["connectorStatus"], "Available");
+
+    // The fault is already historical when written. Disconnect before
+    // the independent return to Occupied can reach the CSMS.
+    let fault = peer.handle.set_connector_condition(1, Faulted).unwrap();
+    peer.wait_queued(fault.id()).await;
+    let hold = peer.handle.heartbeat().unwrap();
+    peer.wait_queued(hold.id()).await;
+    let repair = peer.handle.set_connector_condition(1, Normal).unwrap();
+    peer.wait_queued(repair.id()).await;
+    peer.acknowledge_status(&release).await;
+    let fault = peer.frame().await;
+    assert_eq!(fault[3]["connectorStatus"], "Faulted");
+    if acknowledge {
+      peer.acknowledge_status(&fault).await;
+      assert_eq!(peer.frame().await[2], "Heartbeat");
+    }
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    reconnect(&mut peer).await;
+    let first = peer.frame().await;
+    assert_eq!(first[3]["evseId"], 2);
+    check_refresh_before_outage(peer, &first, Some("Occupied")).await;
+  }
+}
+
+#[tokio::test]
+async fn reconnect_distinguishes_a_release_correction_from_offline_replay() {
+  use ocppsim::ConnectorStatus::Available;
+
+  for (protocol, unplug) in [
+    (OcppVersion::V2_0_1, false),
+    (OcppVersion::V2_1, false),
+    (OcppVersion::V2_0_1, true),
+    (OcppVersion::V2_1, true),
+  ] {
+    let settings = SimulatorSettings::builder()
+      .protocol(protocol)
+      .connectors(2);
+    let mut peer = Csms::connect_with(settings, 3).await;
+    let second = peer.frame().await;
+    assert_eq!(second[3]["evseId"], 2);
+    peer.acknowledge_status(&second).await;
+    if unplug {
+      peer.expect_reservation("Accepted").await;
+      peer.expect_status_report("Reserved").await;
+    } else {
+      peer.occupy_reserved_connector().await;
+    }
+
+    interrupt_second_evse_repair(&mut peer).await;
+    peer.cancel_reservation().await;
+    let release = peer.frame().await;
+    assert_eq!(release[3]["evseId"], 1);
+    assert_eq!(release[3]["connectorStatus"], "Available");
+    if unplug {
+      // Acknowledge Available while occupied. Disconnect before the
+      // occupancy report, then restore the confirmed state offline.
+      let gate = peer.handle.heartbeat().unwrap();
+      peer.wait_queued(gate.id()).await;
+      let plug = peer
+        .handle
+        .set_connector_phase(1, ocppsim::ConnectorPhase::Occupied)
+        .unwrap();
+      peer.wait_queued(plug.id()).await;
+      peer.acknowledge_status(&release).await;
+      assert_eq!(peer.frame().await[2], "Heartbeat");
+    }
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    if unplug {
+      let mut change = peer.handle.set_connector_status(1, Available).unwrap();
+      wait_operation(&mut change).await.unwrap();
+    }
+    reconnect(&mut peer).await;
+    let first = peer.frame().await;
+    assert_eq!(first[3]["evseId"], 2);
+    assert_eq!(first[3]["connectorStatus"], "Available");
+    peer
+      .change_availability(
+        AvailabilityTarget::Connector,
+        "Inoperative",
+        "Accepted",
+      )
+      .await;
+    peer.acknowledge_status(&first).await;
+    if unplug && protocol == OcppVersion::V2_0_1 {
+      // The correction settled. The admitted B04 report is independent.
+      peer.expect_status_report("Available").await;
+    }
+    peer.expect_status_report("Unavailable").await;
+    peer.expect_heartbeat_next().await;
+    peer.finish().await;
+  }
+}
+
+#[tokio::test]
+async fn a_release_correction_can_be_superseded_after_a_short_or_long_outage() {
+  for seconds in [0, 31] {
+    let mut peer = Csms::connect(OcppVersion::V2_0_1, 1).await;
+    set_offline_threshold(&mut peer, "30").await;
+    peer.occupy_reserved_connector().await;
+    let _held = peer.handle.heartbeat().unwrap();
+    assert_eq!(peer.frame().await[2], "Heartbeat");
+    peer.cancel_reservation().await;
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    advance_offline_time(seconds).await;
+    reconnect(&mut peer).await;
+    expect_outage_after_release(peer, false).await;
+  }
+}
+
+/// The outage replaces the correction. A live sample remains independent.
+async fn expect_outage_after_release(mut peer: Csms, triggered: bool) {
+  let release = peer.frame().await;
+  assert_eq!(release[3]["connectorStatus"], "Available");
+  peer
+    .change_availability(
+      AvailabilityTarget::Connector,
+      "Inoperative",
+      "Accepted",
+    )
+    .await;
+  peer.acknowledge_status(&release).await;
+  peer.expect_status_report("Unavailable").await;
+  if triggered {
+    peer.expect_status_report("Unavailable").await;
+  }
+  peer.expect_heartbeat_next().await;
+  peer.finish().await;
+}
+
+#[tokio::test]
+async fn an_earlier_available_report_cannot_confirm_a_later_cancellation() {
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 3).await;
+    let mut earlier = peer
+      .handle
+      .set_connector_phase(1, ocppsim::ConnectorPhase::Available)
+      .unwrap();
+    let report = peer.frame().await;
+    assert_eq!(report[3]["connectorStatus"], "Available");
+    let hold = peer.handle.heartbeat().unwrap();
+    peer.wait_queued(hold.id()).await;
+    peer.expect_reservation("Accepted").await;
+    peer.cancel_reservation().await;
+
+    // The reply arrives after cancellation but confirms an earlier snapshot.
+    peer.acknowledge_status(&report).await;
+    wait_operation(&mut earlier).await.unwrap();
+    assert_eq!(peer.frame().await[2], "Heartbeat");
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    reconnect(&mut peer).await;
+    peer.expect_status_report("Available").await;
+    peer.expect_heartbeat_next().await;
+    peer.finish().await;
+  }
+}
+
+#[tokio::test]
+async fn a_release_acknowledgement_cannot_clear_a_new_transaction() {
+  use ocppsim::ConnectorStatus;
+
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 2).await;
+    peer.expect_reservation("Accepted").await;
+    peer.expect_status_report("Reserved").await;
+    peer.cancel_reservation().await;
+    let release = peer.frame().await;
+    assert_eq!(release[3]["connectorStatus"], "Available");
+
+    let mut start = peer.handle.start_transaction(1, "driver").unwrap();
+    peer.wait_queued(start.id()).await;
+    assert_eq!(
+      peer.handle.observations().snapshot().connectors[&1].status,
+      ConnectorStatus::Occupied
+    );
+    // Hold the status report generated by the start response in the queue.
+    let hold = peer.handle.heartbeat().unwrap();
+    peer.wait_queued(hold.id()).await;
+    peer.acknowledge_status(&release).await;
+    let request = peer.frame().await;
+    assert_eq!(request[3]["eventType"], "Started");
+    peer
+      .reply(&request, accepted_start_response(protocol))
+      .await;
+    start.wait_for(DEADLINE).await.unwrap().unwrap();
+    assert_eq!(peer.frame().await[2], "Heartbeat");
+    assert_eq!(peer.handle.observations().snapshot().queue_depth, 1);
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    reconnect(&mut peer).await;
+    let beat = peer.handle.heartbeat().unwrap();
+    peer.expect_status_report("Occupied").await;
+    peer
+      .exchange(beat, "Heartbeat", json!({"currentTime": NOW}))
+      .await;
+    peer.finish().await;
+  }
 }
 
 #[tokio::test]

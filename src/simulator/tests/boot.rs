@@ -556,6 +556,7 @@ async fn check_status_order(
   };
   for report in reports {
     station.try_send_next(&mut write).await.unwrap();
+    assert!(station.pending.is_some(), "expected a write for {report:?}");
     let OcppFrame::Call {
       action,
       payload,
@@ -1281,6 +1282,35 @@ fn only_2_0_1_replays_an_unacknowledged_return_to_the_same_value() {
 }
 
 #[test]
+fn an_unsent_start_cannot_leave_the_baseline_ahead_of_the_restored_release() {
+  let mut station = registered_station_for(OcppVersion::V2_0_1);
+  station.resize_connectors(1);
+  station.reserve_connector(1, 42).unwrap();
+  station.begin_call_write("reserved".into());
+  station.handle_call_result("reserved", &json!({})).unwrap();
+  station.cancel_reservation(42).unwrap();
+  let release = station.queue[0].payload.clone();
+  station
+    .start_transaction(1, "driver".into(), false, None, true)
+    .unwrap();
+  // Registration selects the provisional occupancy before disconnect
+  // rolls it back. The original release now covers the baseline again.
+  station.enqueue_all_status_notifications().unwrap();
+  station.handle_disconnect("unsent start");
+  station.connected = true;
+  station.disconnected_at = None;
+  station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
+  assert_eq!(station.queue[0].payload, release);
+  station.begin_call_write("release".into());
+  station.handle_call_result("release", &json!({})).unwrap();
+  station.handle_disconnect("release confirmed");
+  station.connected = true;
+  station.disconnected_at = None;
+  station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
+  assert!(station.queue.is_empty());
+}
+
+#[test]
 fn rollback_checks_which_occurrence_was_acknowledged_after_boot() {
   let mut station = registered_station();
   station.resize_connectors(1);
@@ -1353,10 +1383,14 @@ fn rollback_cannot_restore_history_before_an_intervening_repair() {
 }
 
 #[test]
-fn offline_changes_become_fixed_at_admission() {
+fn offline_changes_become_fixed_at_admission_even_after_a_release() {
   for limit in [1, 2] {
     let mut station = registered_station_for(OcppVersion::V2_0_1);
-    station.handle_disconnect("offline");
+    station.reserve_connector(1, 42).unwrap();
+    station.begin_call_write("reserved".into());
+    station.handle_call_result("reserved", &json!({})).unwrap();
+    station.cancel_reservation(42).unwrap();
+    station.handle_disconnect("unsent release");
     station.set_connector_status(2, "Faulted", false).unwrap();
     station.set_connector_status(1, "Preparing", false).unwrap();
 
@@ -1364,6 +1398,8 @@ fn offline_changes_become_fixed_at_admission() {
     station.connected = true;
     station.disconnected_at = None;
     station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
+    station.begin_call_write("release".into());
+    station.enqueue_deferred_status_notifications();
     // EVSE 2 occupies the first slot. With only one slot the offline
     // occupancy is still deferred and the outage can replace it.
     station
@@ -1372,8 +1408,7 @@ fn offline_changes_become_fixed_at_admission() {
         "operationalStatus": "Inoperative"
       }))
       .unwrap();
-    // A fresh baseline must keep the admitted change before the outage.
-    station.enqueue_all_status_notifications().unwrap();
+    station.handle_call_result("release", &json!({})).unwrap();
     for status in ["Faulted", "Occupied", "Unavailable"] {
       if status == "Occupied" && limit == 1 {
         continue;
@@ -1619,6 +1654,37 @@ fn interrupt_registered_start(station: &mut Engine) {
   station.reconcile_reconnected_statuses();
   station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
   assert!(station.deferred_statuses.is_empty());
+}
+
+#[tokio::test]
+async fn a_withdrawn_live_occupancy_needs_its_own_correction_after_release() {
+  let mut station = registered_station_for(OcppVersion::V2_1);
+  station.reserve_connector(1, 42).unwrap();
+  station.begin_call_write("reserved".into());
+  station.handle_call_result("reserved", &json!({})).unwrap();
+  station.cancel_reservation(42).unwrap();
+  station.begin_call_write("release".into());
+  station
+    .start_transaction(1, "driver".into(), false, None, true)
+    .unwrap();
+  station.handle_call_result("release", &json!({})).unwrap();
+
+  // Registration allows a live sample before the start reaches the wire.
+  station.boot_registration_status = BootRegistrationStatus::Pending;
+  let occupied = sample_pending_status(&mut station, "Occupied").await;
+  station.handle_call_result(&occupied, &json!({})).unwrap();
+  interrupt_registered_start(&mut station);
+  station
+    .set_connector_status(1, "Unavailable", true)
+    .unwrap();
+  check_status_order(
+    &mut station,
+    [
+      Some((1, "Available", false)),
+      Some((1, "Unavailable", false)),
+    ],
+  )
+  .await;
 }
 
 #[tokio::test]

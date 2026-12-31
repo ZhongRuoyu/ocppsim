@@ -770,7 +770,7 @@ pub(in crate::simulator) enum PendingContext {
   StatusNotification {
     /// Connector whose status was reported.
     connector: u16,
-    /// Original sample, including the occurrence covered by its reply.
+    /// Original sample, including the timestamp of an unsent release.
     report: StatusReport,
     /// Distinguishes a replaceable baseline from a change or request.
     source: StatusSource,
@@ -1137,6 +1137,10 @@ pub(in crate::simulator) struct ConfigurationEntry {
 pub(in crate::simulator) enum StatusSource {
   /// A change that must keep its occurrence time and place in history.
   Transition,
+  /// An OCPP 2.x cancellation notice that survives until its first write.
+  Release,
+  /// A follow-up that a newer state can replace even after admission.
+  ReleaseCorrection,
   /// An independent boot or reconnect sample.
   Refresh,
   /// An OCPP 2.0.1 offline change that becomes fixed at admission.
@@ -1148,7 +1152,10 @@ pub(in crate::simulator) enum StatusSource {
 impl StatusSource {
   /// Identifies current-state reports that a new baseline can replace.
   pub(super) fn is_refresh(self) -> bool {
-    matches!(self, Self::Refresh | Self::OfflineRefresh)
+    matches!(
+      self,
+      Self::Refresh | Self::OfflineRefresh | Self::ReleaseCorrection
+    )
   }
 
   /// Preserves an admitted offline change across subsequent registrations.
@@ -1171,6 +1178,8 @@ pub(in crate::simulator) struct StatusReport {
   pub(in crate::simulator) status: ConnectorStatus,
   /// Sequence of the start this particular sample depends on, if any.
   pub(super) sampled_start: Option<u64>,
+  /// Cancellation that exposed this continuing occupancy, if any.
+  pub(super) exposed_by_release: Option<u64>,
 }
 
 /// Keeps the original report across transaction and admission delays.
@@ -1245,6 +1254,16 @@ impl PendingStatus {
   }
 }
 
+/// Identifies why the CSMS still needs confirmation of the actual state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StatusCorrection {
+  /// A historical write or withdrawn sample requires an independent
+  /// correction, even when it also corrects an earlier release.
+  Historical,
+  /// Only the cancellation that announced Available needs correction.
+  Release(u64),
+}
+
 /// Delivery evidence for one target, independent of its local history.
 #[derive(Debug, Default)]
 pub(super) struct StatusDelivery {
@@ -1256,8 +1275,10 @@ pub(super) struct StatusDelivery {
   pub(super) required_from: Option<u64>,
   /// Latest OCPP 2.0.1 offline change still awaiting confirmation.
   pub(super) offline_from: Option<u64>,
-  /// An outdated write needs confirmation of the actual status.
-  pub(super) needs_correction: bool,
+  /// Latest cancellation notice that has not reached the transport.
+  pub(super) unsent_release: Option<u64>,
+  /// Survives replacement of the report scheduled to correct the status.
+  pub(super) correction: Option<StatusCorrection>,
 }
 
 /// Mutable protocol state confined to one simulator task.

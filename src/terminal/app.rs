@@ -940,14 +940,12 @@ fn display_heartbeat(value: Option<u64>) -> String {
   value.map_or_else(|| "-".to_string(), |seconds| format!("{seconds}s"))
 }
 
-/// Checks for active transactions, a reconnect, or unfinished connected work.
+/// Includes unsent reservation releases retained across a disconnect.
 fn exit_requires_confirmation(state: &SimulatorRuntimeState) -> bool {
   state.active_transactions > 0
     || state.pending_reconnect
-    || (state.connected
-      && (state.queue_depth > 0
-        || state.deferred_statuses > 0
-        || state.pending.is_some()))
+    || state.deferred_statuses > 0
+    || (state.connected && (state.queue_depth > 0 || state.pending.is_some()))
 }
 
 /// Accepts an unmodified or shifted `y` as explicit confirmation.
@@ -1139,6 +1137,16 @@ mod tests {
 
     assert!(app.request_exit());
     assert!(app.prompt_shadow().is_none());
+  }
+
+  #[test]
+  fn unsent_releases_require_confirmation_even_while_disconnected() {
+    let mut app = TerminalApp::new(OcppVersion::V2_1);
+    app.apply(UiEvent::RuntimeState(SimulatorRuntimeState {
+      deferred_statuses: 1,
+      ..SimulatorRuntimeState::default()
+    }));
+    assert!(!app.request_exit());
   }
 
   #[test]

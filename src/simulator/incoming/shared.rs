@@ -163,7 +163,7 @@ impl Engine {
     };
 
     if self.connector_mut(connector)?.release_reservation() {
-      self.enqueue_status_notification(connector)?;
+      self.enqueue_reservation_release(connector)?;
     }
     self.emit_snapshot();
     Ok(ResponseStatus::Accepted)

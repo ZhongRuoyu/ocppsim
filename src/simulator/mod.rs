@@ -1196,6 +1196,8 @@ impl Engine {
     if !config.matches_target(&self.config, None) {
       self.security.signing_requests.clear();
       self.status_delivery.clear();
+      self.deferred_statuses.clear();
+      self.unwritten_statuses.clear();
     }
     self.config.ocpp_configs = config.ocpp_configs;
     self.config.config_warnings = config.config_warnings;
@@ -1563,9 +1565,6 @@ impl Engine {
     self.activate_csms_root();
     self.pending = None;
     self.queue.clear();
-    self.deferred_statuses.clear();
-    self.unwritten_statuses.clear();
-    self.waiting_status_triggers.clear();
     self.incoming_message_ids.clear();
     self.log(
       LogLevel::Info,
@@ -1611,8 +1610,7 @@ impl Engine {
 
   /// Unwinds queued transaction changes before interrupting their receipts.
   fn take_interrupted_calls(&mut self) -> VecDeque<QueuedCall> {
-    self.deferred_statuses.clear();
-    self.unwritten_statuses.clear();
+    self.retain_unsent_releases();
     self.waiting_status_triggers.clear();
     let calls = std::mem::take(&mut self.queue);
     let mut queue = VecDeque::new();
@@ -1753,6 +1751,11 @@ impl Engine {
     let Some(mut call) = self.take_next_call() else {
       return Ok(NextSend::OnEvent);
     };
+    if self.superseded_release_correction(&call) {
+      self.admit_waiting_calls();
+      self.emit_runtime_state();
+      return Ok(NextSend::Immediate);
+    }
     if let Err(error) = self.prepare_transaction_write(&mut call) {
       self.admit_waiting_calls();
       self.emit_runtime_state();
@@ -1793,13 +1796,13 @@ impl Engine {
     if let PendingContext::StatusNotification {
       connector,
       ref report,
-      ..
+      source,
     } = call.context
     {
       if self.unwritten_statuses.get(&connector) == Some(&report.sequence) {
         self.unwritten_statuses.remove(&connector);
       }
-      self.record_status_write(connector, report);
+      self.record_status_write(connector, report, source);
     }
     self.pending = Some(PendingCall {
       message_id,

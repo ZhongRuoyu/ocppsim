@@ -338,7 +338,9 @@ the mouse and remain available after `ocppsim` exits.
 - `help`: show command help.
 - `exit`: exit the simulator. If active transactions, pending OCPP messages,
   or other active CSMS state exists, the input line asks for `[y/N]`
-  confirmation. Press `y` or `Y` to exit; any other non-control key cancels.
+  confirmation.
+  This includes unsent OCPP 2.x reservation releases while disconnected.
+  Press `y` or `Y` to exit. Any other non-control key cancels.
   Ctrl-C and Ctrl-D leave the confirmation active.
 
 Adjustment operators and their operands form one token, such as `-=2.5`.
@@ -512,6 +514,8 @@ updating local state if its report cannot be queued.
 During registration, the operation completes locally.
 On the same connection, the simulator retains reportable changes in
 occurrence order while registration or queue capacity blocks them.
+Unsent OCPP 2.x reservation releases also survive reconnects to the same
+station and CSMS using the same protocol.
 A later change can supersede a deferred boot or reconnect refresh.
 The simulator samples triggered `StatusNotification` reports just before
 transmission, after earlier changes for the same target.

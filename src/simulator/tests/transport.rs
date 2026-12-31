@@ -466,6 +466,45 @@ async fn a_trigger_shares_its_slot_with_an_earlier_deferred_change() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_release_survives_refusal_but_only_current_state_follows_a_write() {
+  for protocol in v2_x_protocols() {
+    for mut sink in [NotReady, FullOnSend, WriteError, StalledFlush] {
+      let mut station = super::boot::registered_station_for(protocol);
+      station.config.outbound_queue_limit = 1;
+      station.reserve_connector(1, 42).unwrap();
+      station.begin_call_write("reserved".into());
+      station.handle_call_result("reserved", &json!({})).unwrap();
+      station.set_connector_status(1, "Preparing", false).unwrap();
+      station.cancel_reservation(42).unwrap();
+      let release = station.queue[0].payload.clone();
+      assert_eq!(release["connectorStatus"], "Available");
+      let unsent = matches!(sink, NotReady | FullOnSend);
+      for _ in 0..2 {
+        assert!(station.send_next_or_disconnect(&mut sink).await.is_none());
+        assert_eq!(station.deferred_statuses.len(), usize::from(unsent));
+        station.connected = true;
+        station.disconnected_at = None;
+        station.reconcile_reconnected_statuses();
+        station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
+        if unsent {
+          assert_eq!(station.queue[0].payload, release);
+        }
+      }
+      if unsent {
+        station.begin_call_write("release".into());
+        station.handle_call_result("release", &json!({})).unwrap();
+        station.enqueue_deferred_status_notifications();
+      }
+      let actual = station.queue.pop_front().unwrap();
+      assert_eq!(actual.payload["evseId"], 1);
+      assert_eq!(actual.payload["connectorStatus"], "Occupied");
+      assert!(station.queue.is_empty());
+      assert!(station.deferred_statuses.is_empty());
+    }
+  }
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_a_possible_write_can_expose_an_outdated_status() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     for mut sink in [NotReady, FullOnSend, StalledFlush] {

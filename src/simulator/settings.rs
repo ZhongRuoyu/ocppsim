@@ -285,6 +285,8 @@ impl SimulatorSettingsBuilder {
   /// On the same connection, the simulator retains reportable status
   /// changes in occurrence order while registration or queue capacity
   /// blocks delivery. This includes multiple changes per connector.
+  /// Unsent OCPP 2.x reservation releases also survive reconnects to
+  /// the same station and CSMS using the same protocol.
   /// A later change can supersede a deferred boot or reconnect refresh.
   /// Deferred reports do not count toward this limit and can grow in
   /// memory while delivery is blocked.

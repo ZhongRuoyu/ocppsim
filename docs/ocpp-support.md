@@ -731,6 +731,16 @@ A fault or unavailability ends existing reservations on the affected connector,
 or on all connectors for a controller outage.
 A plug-in alone leaves the connector `Reserved`.
 Canceling a reservation reveals the underlying phase, including occupancy.
+In OCPP 2.x, the simulator assigns each accepted reservation to one EVSE,
+including when the station chooses it.
+On cancellation, it sends `Available` for that EVSE (H02.FR.04).
+If the EV remains plugged in, it then reports `Occupied` or a newer status
+without changing the physical phase.
+An unsent release retains its place and timestamp across reconnects to the
+same station and CSMS using the same protocol.
+If the release may have reached the CSMS but its reply is lost, the
+simulator recovers the current connector status.
+
 Reservation support is partial in every version: token ownership and expiry
 fields are checked for presence but are not retained or enforced.
 Reservations do not expire automatically, and even the reservation owner cannot
