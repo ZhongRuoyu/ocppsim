@@ -10,7 +10,7 @@ use super::super::payloads::{
   MeterValuesV1_6Request, SampledValue_V2_X, SampledValueV1_6, StatusPayload,
   TransactionEvent_V2_X_Request, TransactionInfoPayload, to_value,
 };
-use super::super::types::{StopState, TransactionIdV1_6, TransactionSample};
+use super::super::types::{RetryOrder, StopState, TransactionSample};
 use super::super::{
   BootReason, Engine, IdTokenType, LogLevel, OcppVersion, OutgoingAction,
   PendingContext, QueuedCall, ReadingContext, ResponseStatus, Result,
@@ -32,6 +32,17 @@ impl Engine {
       return false;
     }
 
+    self.enqueue_reserved_call(action, payload, context);
+    true
+  }
+
+  /// Uses capacity already checked by the caller or owned by a session.
+  pub(super) fn enqueue_reserved_call(
+    &mut self,
+    action: &str,
+    payload: Value,
+    context: PendingContext,
+  ) {
     let call = QueuedCall {
       operation_id: self.operation_origin(),
       operation: self
@@ -42,9 +53,9 @@ impl Engine {
       payload,
       context,
       triggered_by_csms: false,
+      remote_stop: false,
     };
     self.admit_call(call);
-    true
   }
 
   /// Consumes an available slot after the admission check.
@@ -55,7 +66,7 @@ impl Engine {
   /// Inserts a call at its delivery position after checking capacity.
   pub(super) fn admit_call_at(&mut self, index: usize, call: QueuedCall) {
     let limit = self.config.outbound_queue_limit;
-    self.queue.insert(index, call);
+    self.insert_queued_call(index, call);
     if limit != 0 && self.queue.len() == limit {
       self.log(
         LogLevel::Warn,
@@ -66,6 +77,53 @@ impl Engine {
       );
     }
     self.emit_diagnostic_work();
+  }
+
+  /// Accounts for queue membership, including a selected call returned
+  /// to the front while the transport waits for write readiness.
+  pub(super) fn insert_queued_call(&mut self, index: usize, call: QueuedCall) {
+    if let Some((id, _)) = call.context.stop_target() {
+      self.waiting_status_triggers.queue_stop(id);
+    }
+    // A later report in the queue ends the ordered batch. The next
+    // admission may need to precede it.
+    if let RetryOrder::Draining { limit, .. } = self.retry_order
+      && let PendingContext::StatusNotification { ref report, .. } =
+        call.context
+      && report.sequence >= limit
+    {
+      self.retry_order = RetryOrder::Unknown;
+    }
+    self.queued_status_count +=
+      usize::from(call.action == OutgoingAction::StatusNotification.as_str());
+    self.queue.insert(index, call);
+  }
+
+  /// Releases a slot even if the selected report is superseded before writing.
+  pub(in crate::simulator) fn remove_queued_call(
+    &mut self,
+    index: usize,
+  ) -> Option<QueuedCall> {
+    let call = self.queue.remove(index)?;
+    if let Some((id, _)) = call.context.stop_target() {
+      self.waiting_status_triggers.remove_stop(id);
+    }
+    self.queued_status_count -=
+      usize::from(call.action == OutgoingAction::StatusNotification.as_str());
+    Some(call)
+  }
+
+  /// Rejects new local work before it can grow the status backlog.
+  pub(in crate::simulator) fn ensure_status_capacity(
+    &mut self,
+    connector: Option<u16>,
+  ) -> Result<()> {
+    if !self.status_work_blocked(connector) {
+      return Ok(());
+    }
+    let message = "Earlier status reports must drain before this operation.";
+    self.reject_operation(crate::ErrorKind::QueueFull, message);
+    Err(anyhow!(message))
   }
 
   /// A submitted operation must reserve capacity before a local change that
@@ -125,8 +183,13 @@ impl Engine {
         PendingContext::RemoteStartAuthorizeV1_6 { .. }
       )
     });
-    limit == 0
-      || count <= limit.saturating_sub(self.queue.len() + usize::from(reserved))
+    // Registration keeps the retained prefix separate until status
+    // reconciliation. Its slots are still occupied during that time.
+    let mut used = self.queue.len() + usize::from(reserved);
+    if !self.post_boot_ocpp_requests_allowed() {
+      used += self.retained_calls.len();
+    }
+    limit == 0 || count <= limit.saturating_sub(used)
   }
 
   /// Returns the blocking capacity limit while allowing a necessary boot retry.
@@ -451,16 +514,12 @@ impl Engine {
       readings,
       ReadingContext::SamplePeriodic,
     );
-    let pending_start = transaction.and_then(|tx| {
-      (tx.v1_6_transaction_id == TransactionIdV1_6::Pending)
-        .then_some(tx.local_id)
-    });
     self.try_enqueue_call(
       OutgoingAction::MeterValues.as_str(),
       payload,
       PendingContext::MeterValues {
         connector,
-        pending_start,
+        local_tx_id: transaction.map(|tx| tx.local_id),
       },
     )
   }
@@ -512,11 +571,12 @@ impl Engine {
       // stop cannot admit any more updates before a retry.
       transaction.end_sample = Some(sample);
     }
-    self.try_enqueue_call(
+    self.enqueue_reserved_call(
       OutgoingAction::TransactionEvent.as_str(),
       payload,
       context,
-    )
+    );
+    Ok(())
   }
 
   /// Reserves a sequence number without sampling a triggered update.
@@ -551,9 +611,12 @@ impl Engine {
       local_tx_id,
       event_type,
     )?;
-    self.ensure_outbound_queue_capacity(
-      OutgoingAction::TransactionEvent.as_str(),
-    )?;
+    // Stop admission is decided before capturing the end sample.
+    if event_type != TxEventType::Ended {
+      self.ensure_outbound_queue_capacity(
+        OutgoingAction::TransactionEvent.as_str(),
+      )?;
+    }
     let transaction = self.transaction_mut(connector, local_tx_id)?;
     transaction.seq_no = transaction.seq_no.saturating_add(1);
     let context = PendingContext::TxEvent {

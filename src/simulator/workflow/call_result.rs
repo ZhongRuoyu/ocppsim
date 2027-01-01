@@ -143,6 +143,8 @@ impl Engine {
       }
     };
     if status == ResponseStatus::Accepted {
+      self.service.established_identity =
+        Some(self.config.boot_identity().map(str::to_owned));
       self.boot_retry_after = None;
       if let Some(seconds) = interval {
         self.apply_boot_heartbeat_interval(seconds);
@@ -350,7 +352,7 @@ impl Engine {
     if stop_queued {
       return Ok(None);
     }
-    if let Err(error) = self.stop_transaction(connector, None, false, true) {
+    if let Err(error) = self.enqueue_stop(connector, local_tx_id, None, false) {
       self.log(
         LogLevel::Warn,
         format!(

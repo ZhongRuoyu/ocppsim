@@ -76,6 +76,12 @@ pub(super) struct SimulatorConfig {
 }
 
 impl SimulatorConfig {
+  /// Identifies the station within one registration scope. Triggered and
+  /// automatic boots carry the same identity even when their reasons differ.
+  pub(super) fn boot_identity(&self) -> [&str; 3] {
+    [&self.vendor, &self.model, &self.firmware]
+  }
+
   /// Builds the final WebSocket URL, appending charge point ID when enabled.
   pub(super) fn connection_url(&self) -> Result<url::Url> {
     let ws_url = self
@@ -526,6 +532,18 @@ pub(in crate::simulator) struct StoredChargingProfile {
 }
 
 impl StoredChargingProfile {
+  /// Matches the previous installation at this scope and any other
+  /// owner of the same station-wide profile ID.
+  pub(in crate::simulator) fn replacements(
+    &self,
+  ) -> impl Fn(&Self) -> bool + use<> {
+    let (target, scope, id) = (self.target, self.scope, self.id);
+    move |stored| {
+      (id.is_some() && stored.id == id)
+        || (stored.target == target && stored.scope == scope)
+    }
+  }
+
   /// Checks the optional purpose and stack level of a clear request.
   pub(in crate::simulator) fn matches_criteria(
     &self,
@@ -558,6 +576,9 @@ impl StoredChargingProfile {
 pub(super) enum StopState {
   /// No stop is outstanding.
   Idle,
+  /// An accepted 1.6 stop will enter Finishing at submission so an
+  /// earlier live status request can observe the settled phase first.
+  Queued,
   /// At least one stop is queued or awaiting a response.
   Pending,
   /// The CSMS may already have ended this session.
@@ -651,6 +672,12 @@ pub(in crate::simulator) struct TransactionState {
 }
 
 impl TransactionState {
+  /// Counts provisional reports charged to ordinary admission.
+  pub(super) fn pending_status_count(&self) -> usize {
+    usize::from(self.start_status.is_some())
+      + usize::from(self.stop_status.as_ref().is_some_and(|s| !s.reserved))
+  }
+
   /// Checks whether the current remote start still needs its first write.
   pub(in crate::simulator) fn remote_start_queued(&self) -> bool {
     self.remote_start_id.is_some()
@@ -674,6 +701,8 @@ pub(in crate::simulator) struct QueuedCall {
   pub(in crate::simulator) context: PendingContext,
   /// Whether the CSMS explicitly requested this message.
   pub(in crate::simulator) triggered_by_csms: bool,
+  /// A remote stop can adopt a local end without changing its reason.
+  pub(in crate::simulator) remote_stop: bool,
 }
 
 impl QueuedCall {
@@ -786,8 +815,8 @@ pub(in crate::simulator) enum PendingContext {
   MeterValues {
     /// Connector supplying the samples.
     connector: u16,
-    /// Local ID of the OCPP 1.6 start that will supply the CSMS ID.
-    pending_start: Option<u64>,
+    /// OCPP 1.6 session that owned this sample, even after start confirmation.
+    local_tx_id: Option<u64>,
   },
   /// OCPP 2.x transaction event awaiting completion.
   TxEvent {
@@ -805,19 +834,34 @@ pub(in crate::simulator) enum PendingContext {
 }
 
 impl PendingContext {
-  /// Identifies the session targeted by a stop in either wire format.
-  pub(in crate::simulator) fn stop_target(&self) -> Option<(u16, u64)> {
+  /// Identifies the session that owns a retained transaction call.
+  pub(super) fn transaction_target(&self) -> Option<(u16, u64)> {
     match *self {
-      Self::StopTxV1_6 {
+      Self::MeterValues {
+        connector,
+        local_tx_id: Some(local_tx_id),
+      }
+      | Self::StopTxV1_6 {
         connector,
         local_tx_id,
       }
       | Self::TxEvent {
         connector,
         local_tx_id,
-        event_type: TxEventType::Ended,
         ..
       } => Some((connector, local_tx_id)),
+      _ => None,
+    }
+  }
+
+  /// Identifies the session targeted by a stop in either wire format.
+  pub(in crate::simulator) fn stop_target(&self) -> Option<(u16, u64)> {
+    match *self {
+      Self::StopTxV1_6 { .. }
+      | Self::TxEvent {
+        event_type: TxEventType::Ended,
+        ..
+      } => self.transaction_target(),
       _ => None,
     }
   }
@@ -1164,10 +1208,13 @@ pub(in crate::simulator) struct StatusReport {
   pub(in crate::simulator) timestamp: String,
   /// Local status before conversion to the active wire protocol.
   pub(in crate::simulator) status: ConnectorStatus,
+  /// Wire value without a temporary service restriction.
+  pub(super) underlying: ConnectorStatus,
   /// Sequence of the start this particular sample depends on, if any.
   pub(super) sampled_start: Option<u64>,
-  /// Cancellation that exposed this continuing occupancy, if any.
-  pub(super) exposed_by_release: Option<u64>,
+  /// Original cancellation for a release or its immediate correction.
+  /// Resampling changes the order but preserves this identity.
+  pub(super) release_origin: Option<u64>,
 }
 
 /// Keeps the original report across transaction and admission delays.
@@ -1190,6 +1237,8 @@ pub(super) struct DeferredStatus {
 pub(super) struct PendingStatus {
   /// Original report, including the operation that caused it.
   pub(super) change: DeferredStatus,
+  /// Uses the transaction's remote stop slot until the reply.
+  pub(super) reserved: bool,
   /// Occurrence to restore if the transaction request is never written.
   pub(super) previous: Option<StatusReport>,
   /// First wire value to replace the transaction-controlled phase.
@@ -1208,6 +1257,7 @@ impl PendingStatus {
   ) -> Self {
     Self {
       change,
+      reserved: false,
       previous,
       replaced_by: None,
       exposed: false,
@@ -1245,9 +1295,11 @@ impl PendingStatus {
 /// Identifies why the CSMS still needs confirmation of the actual state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StatusCorrection {
-  /// A historical write or withdrawn sample requires an independent
-  /// correction, even when it also corrects an earlier release.
-  Historical,
+  /// A stale report or a masked service change requires its own correction.
+  Independent,
+  /// A temporary outage reached the transport and can be masked by
+  /// another restriction until service resumes.
+  TemporaryOutage,
   /// Only the cancellation that announced Available needs correction.
   Release(u64),
 }
@@ -1255,8 +1307,10 @@ pub(super) enum StatusCorrection {
 /// Delivery evidence for one target, independent of its local history.
 #[derive(Debug, Default)]
 pub(super) struct StatusDelivery {
-  /// Wire value the CSMS is still known to have confirmed.
-  pub(super) confirmed: Option<ConnectorStatus>,
+  /// Most recent value that may have reached the CSMS.
+  pub(super) last_written: Option<ConnectorStatus>,
+  /// Whether this wire value is known to have been acknowledged.
+  pub(super) confirmed: bool,
   /// Latest occurrence acknowledged since the last full baseline.
   pub(super) acknowledged: Option<u64>,
   /// First occurrence eligible to cover a baseline or outstanding change.
@@ -1267,6 +1321,240 @@ pub(super) struct StatusDelivery {
   pub(super) unsent_release: Option<u64>,
   /// Survives replacement of the report scheduled to correct the status.
   pub(super) correction: Option<StatusCorrection>,
+}
+
+/// Tracks live requests across queue slots and waits for earlier reports.
+#[derive(Debug, Default)]
+pub(super) struct StatusTriggers {
+  /// Requests still waiting for a write on this connector.
+  pub(super) count: usize,
+  /// Progress of the next sample, shared by requests for the same target.
+  pub(super) progress: TriggerProgress,
+}
+
+/// Holds yielded samples in occurrence order. A queued stop selects its
+/// own target directly so a sample cannot rejoin the queue behind it.
+#[derive(Debug, Default)]
+pub(super) struct WaitingStatusTriggers {
+  /// Counts candidates examined during selection in scheduler tests.
+  #[cfg(test)]
+  pub(super) candidates: usize,
+  /// Counts queued calls inspected when matching a transaction end.
+  #[cfg(test)]
+  pub(super) stop_candidates: std::cell::Cell<usize>,
+  /// Waiting occurrences per target, including requests returned by boot.
+  targets: BTreeMap<u16, BTreeSet<u64>>,
+  /// Earliest occurrence per target until a stop claims its next sample.
+  first: BTreeSet<(u64, u16)>,
+  /// Multiple local OCPP 1.6 stops can address the same connector.
+  stops: BTreeMap<u16, usize>,
+  /// Total slots still owned by waiting requests.
+  len: usize,
+}
+
+impl WaitingStatusTriggers {
+  /// Counts all waiting requests, including repeated requests for a target.
+  pub(super) fn len(&self) -> usize {
+    self.len
+  }
+
+  /// Tracks a stop without moving samples that are already ahead of it.
+  pub(super) fn queue_stop(&mut self, id: u16) {
+    *self.stops.entry(id).or_default() += 1;
+  }
+
+  /// Checks for a queued stop before matching the exact transaction.
+  pub(super) fn has_stop(&self, id: u16) -> bool {
+    self.stops.contains_key(&id)
+  }
+
+  /// Restores ordinary selection even if the stop was withdrawn or its
+  /// sample was still blocked by an earlier transaction occurrence.
+  pub(super) fn remove_stop(&mut self, id: u16) {
+    let count = self.stops.get_mut(&id).expect("queued stop");
+    *count -= 1;
+    if *count == 0 {
+      self.stops.remove(&id);
+    }
+    self.resume(id);
+  }
+
+  /// Restores the earliest remaining request when either side of the
+  /// dependency has been served, even if more stops are already queued.
+  pub(super) fn resume(&mut self, id: u16) {
+    if let Some(&order) = self.targets.get(&id).and_then(BTreeSet::first) {
+      self.first.insert((order, id));
+    }
+  }
+
+  /// Returns the next waiting request in global order.
+  pub(super) fn front(&self) -> Option<&(u64, u16)> {
+    self.first.first()
+  }
+
+  /// Keeps a yielded sample indexed for its stop instead of putting it
+  /// behind the stop in the outbound queue. Other targets can still enter.
+  pub(super) fn reserve_for_stop(&mut self, id: u16, order: u64) -> bool {
+    if !self.has_stop(id) {
+      return false;
+    }
+    #[cfg(test)]
+    {
+      self.candidates += 1;
+    }
+    self.first.remove(&(order, id))
+  }
+
+  /// Restores the original order at boot or records a new yield.
+  pub(super) fn insert(&mut self, order: u64, id: u16) {
+    let target = self.targets.entry(id).or_default();
+    let previous = target.first().copied();
+    assert!(target.insert(order), "duplicate waiting trigger");
+    self.len += 1;
+    if previous.is_none_or(|old| order < old) {
+      if let Some(old) = previous {
+        self.first.remove(&(old, id));
+      }
+      self.first.insert((order, id));
+    }
+  }
+
+  /// Takes a target's earliest request and advances its global position.
+  pub(super) fn take_for(&mut self, id: u16) -> Option<u64> {
+    #[cfg(test)]
+    {
+      self.candidates += 1;
+    }
+    let target = self.targets.get_mut(&id)?;
+    let order = target.pop_first().expect("nonempty waiting target");
+    self.first.remove(&(order, id));
+    self.len -= 1;
+    if let Some(&next) = target.first() {
+      self.first.insert((next, id));
+    } else {
+      self.targets.remove(&id);
+    }
+    Some(order)
+  }
+
+  /// Drops targets removed by a connector configuration change.
+  pub(super) fn retain_connectors(&mut self, count: u16) {
+    self.targets.retain(|&id, _| id <= count);
+    self.first.retain(|&(_, id)| id <= count);
+    self.len = self.targets.values().map(BTreeSet::len).sum();
+  }
+
+  /// Reports whether all waiting requests have left the scheduler.
+  #[cfg(test)]
+  pub(super) fn is_empty(&self) -> bool {
+    self.targets.is_empty()
+  }
+
+  /// Checks the global index and visits every target's waiting requests.
+  #[cfg(test)]
+  pub(super) fn checked_orders(
+    &self,
+    station: &Engine,
+  ) -> impl Iterator<Item = (u64, u16)> {
+    let mut stops = BTreeMap::new();
+    for call in &station.queue {
+      if let Some((id, _)) = call.context.stop_target() {
+        *stops.entry(id).or_insert(0) += 1;
+      }
+    }
+    assert_eq!(self.stops, stops);
+    for (&id, orders) in &self.targets {
+      let head = (*orders.first().unwrap(), id);
+      assert!(
+        self.first.contains(&head)
+          || (stops.contains_key(&id) && station.status_trigger_waiting(id))
+      );
+    }
+    for &(order, id) in &self.first {
+      assert_eq!(self.targets[&id].first(), Some(&order));
+    }
+    assert_eq!(
+      self.len,
+      self.targets.values().map(BTreeSet::len).sum::<usize>()
+    );
+    self
+      .targets
+      .iter()
+      .flat_map(|(&id, orders)| orders.iter().map(move |&order| (order, id)))
+  }
+}
+
+/// Only a new report overtaking a waiting sample warrants backpressure.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TriggerProgress {
+  /// No sample has had to give way to earlier work.
+  #[default]
+  Queued,
+  /// Order assigned when this target first yielded.
+  Yielded(u64),
+  /// Hold new work until one current sample reaches the transport.
+  Protected,
+  /// A released connector must also wait before reopening for bookings.
+  Releasing,
+}
+
+/// Records what the last queue search established about a retry.
+#[derive(Default)]
+pub(super) enum RetryOrder {
+  /// The queue needs to be checked before a report can pass a retry.
+  #[default]
+  Unknown,
+  /// An unresolved change prevents the retry from yielding its turn.
+  Blocked {
+    /// Owner of the provisional change.
+    connector: u16,
+    /// Occurrence that must settle before the next report.
+    sequence: u64,
+  },
+  /// Deferred reports before the next queued or provisional occurrence
+  /// can pass the retry in order.
+  DeferredBefore(u64),
+  /// No captured report remains behind the retry. Admissions from the
+  /// same deferred prefix can append until the writer returns to it.
+  Draining {
+    /// Stop at the first unresolved occurrence or just after the outcome.
+    limit: u64,
+    /// Calls already checked, excluding reports moved ahead of the retry.
+    checked: usize,
+  },
+}
+
+impl RetryOrder {
+  /// Only reports through the retry's own outcome can pass it.
+  pub(super) fn draining(checked: usize, barrier: u64, outcome: u64) -> Self {
+    Self::Draining {
+      limit: barrier.min(outcome.saturating_add(1)),
+      checked,
+    }
+  }
+
+  /// Rechecks the queue if an earlier occurrence changes ownership.
+  pub(super) fn reconsider(&mut self, sequence: u64) {
+    let limit = match *self {
+      Self::Unknown => return,
+      Self::Blocked { sequence, .. } => sequence,
+      Self::DeferredBefore(limit) | Self::Draining { limit, .. } => limit,
+    };
+    if sequence < limit {
+      *self = Self::Unknown;
+    }
+  }
+}
+
+/// Tracks registration and capacity independently during a repeat boot.
+#[derive(Default)]
+pub(super) struct StationService {
+  /// Only an accepted boot establishes service for this identity.
+  pub(super) established_identity: Option<[String; 3]>,
+  /// Suspends new service until there is room to report its restoration.
+  pub(super) suspended: bool,
+  /// Last trigger target that would change on restoration, if still valid.
+  pub(super) recovery_blocker: Option<u16>,
 }
 
 /// Mutable protocol state confined to one simulator task.
@@ -1314,20 +1602,39 @@ pub(in crate::simulator) struct Engine {
   pub(in crate::simulator) security: SecurityState,
   /// Version reported for the simulated local authorization list.
   pub(in crate::simulator) local_auth_list_version: i64,
-  /// Unsent remote start updates retained across a lost connection.
-  pub(in crate::simulator) retained_remote_starts: VecDeque<QueuedCall>,
+  /// Unwritten remote commitments and their predecessors in queue order.
+  pub(in crate::simulator) retained_calls: VecDeque<QueuedCall>,
   /// Outbound calls waiting for their turn on the wire.
   pub(in crate::simulator) queue: VecDeque<QueuedCall>,
+  /// Captured and live status calls occupying outbound slots.
+  pub(super) queued_status_count: usize,
+  /// Provisional indications charged to the ordinary status budget.
+  pub(super) provisional_status_count: usize,
+  /// Queue entries visited or shifted to admit and select captured reports.
+  #[cfg(test)]
+  pub(super) status_selection_work: usize,
+  /// One unwritten failed stop outcome per connector, by report sequence.
+  pub(super) unsent_stop_outcomes: BTreeMap<u16, u64>,
+  /// Ordering shared by successive selections from the same queue prefix.
+  pub(super) retry_order: RetryOrder,
   /// Latest status per target, including offline changes for replay.
   pub(in crate::simulator) latest_statuses: BTreeMap<u16, StatusReport>,
   /// Next local order number for a status change or independent report.
   pub(in crate::simulator) next_status_sequence: u64,
   /// Reports waiting for admission, in delivery order.
   pub(in crate::simulator) deferred_statuses: BTreeMap<u64, DeferredStatus>,
+  /// Live CSMS reservations that can still produce a release.
+  pub(super) active_reservations: usize,
+  /// Unwritten OCPP 2.x releases across the queue and deferred reports.
+  pub(super) unsent_release_count: usize,
+  /// Accepted status requests per target, including yielded requests.
+  pub(super) unsent_status_triggers: BTreeMap<u16, StatusTriggers>,
   /// Last unwritten report per target across admission, in delivery order.
   pub(super) unwritten_statuses: BTreeMap<u16, u64>,
   /// Accepted live requests yielding their slots to earlier work.
-  pub(super) waiting_status_triggers: VecDeque<(u64, u16)>,
+  pub(super) waiting_status_triggers: WaitingStatusTriggers,
+  /// Service advertised independently of physical connector state.
+  pub(super) service: StationService,
   /// Single outstanding call awaiting a response or timeout.
   pub(in crate::simulator) pending: Option<PendingCall>,
   /// Counter used to assign outgoing CALL identifiers.

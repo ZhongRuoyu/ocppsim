@@ -204,8 +204,9 @@ pub struct CliArgs {
   #[arg(long)]
   pub heartbeat_seconds: Option<u64>,
 
-  /// Maximum queued outbound OCPP CALL messages (0 disables the limit).
-  /// A boot retry can use one extra slot.
+  /// Maximum ordinary outbound OCPP CALLs queued (0 disables the limit).
+  /// Boot retries and remote stops can use extra slots, including for
+  /// retained starts, transaction samples and earlier status reports.
   #[arg(long, value_name = "COUNT")]
   pub outbound_queue_limit: Option<usize>,
 
@@ -714,6 +715,24 @@ id = "CP-DEMO"
     assert!(resolve_args(args).is_err());
 
     let _ = fs::remove_file(path);
+  }
+
+  #[test]
+  fn queue_limit_help_explains_reserved_capacity() {
+    let help = Cli::try_parse_from(["ocppsim", "--help"])
+      .unwrap_err()
+      .to_string();
+    let option = help
+      .split_once("--outbound-queue-limit")
+      .unwrap()
+      .1
+      .split("--")
+      .next()
+      .unwrap()
+      .to_ascii_lowercase();
+    assert!(option.contains("ordinary"));
+    assert!(option.contains("boot"));
+    assert!(option.contains("remote stop"));
   }
 
   #[test]

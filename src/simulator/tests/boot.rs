@@ -273,7 +273,11 @@ async fn send_trigger(
   payload
 }
 
-async fn trigger_status_for(station: &mut Engine, action: &str, id: u16) {
+pub(super) async fn trigger_status_for(
+  station: &mut Engine,
+  action: &str,
+  id: u16,
+) {
   let payload = if station.config.protocol == OcppVersion::V1_6 {
     json!({"requestedMessage":"StatusNotification","connectorId":id})
   } else {
@@ -421,6 +425,29 @@ async fn registered_station_rejects_boot_triggers_only_in_v2_x() {
       assert!(station.queue.is_empty());
       assert!(station.post_boot_ocpp_requests_allowed());
     }
+  }
+}
+
+#[tokio::test]
+async fn boot_triggers_preserve_pending_remote_authorization() {
+  for action in ["TriggerMessage", "ExtendedTriggerMessage"] {
+    let mut station = registered_station_for(OcppVersion::V1_6);
+    station
+      .enqueue_remote_start_authorize_v1_6(1, "driver".into(), None)
+      .unwrap();
+    for id in ["queued", "in-flight"] {
+      let response = trigger_boot(&mut station, action, id).await;
+      assert_eq!(response["status"], "Rejected");
+      assert!(station.post_boot_ocpp_requests_allowed());
+      if id == "queued" {
+        station.begin_call_write("auth".into());
+      }
+    }
+    station
+      .handle_call_result("auth", &json!({"idTagInfo":{"status":"Accepted"}}))
+      .unwrap();
+    assert_eq!(station.queue.len(), 1);
+    assert_eq!(station.queue[0].action, "StartTransaction");
   }
 }
 
@@ -919,7 +946,9 @@ fn yielding_status_triggers_preserves_interleaved_meter_requests() {
       station.queue.pop_front().unwrap().context,
       PendingContext::TriggeredMeterValues { connector } if connector == id
     ));
-    assert_eq!(station.waiting_status_triggers.pop_front().unwrap().1, id);
+    let &(order, target) = station.waiting_status_triggers.front().unwrap();
+    assert_eq!(target, id);
+    assert_eq!(station.waiting_status_triggers.take_for(id), Some(order));
   }
 }
 
@@ -1930,16 +1959,34 @@ pub(super) fn registered_station() -> Engine {
   registered_station_for(OcppVersion::V1_6)
 }
 
-/// Acknowledges every initial status for the selected version.
+/// Starts a registered station for the selected version.
 pub(super) fn registered_station_for(protocol: OcppVersion) -> Engine {
   let mut station = simulator_for_tests_with_protocol(protocol);
-  station.connected = true;
-  station.enqueue_all_status_notifications().unwrap();
+  register_station(&mut station);
+  station
+}
+
+/// Completes registration and acknowledges every initial status.
+pub(super) fn register_station(station: &mut Engine) {
+  accept_registration(station);
   while !station.queue.is_empty() {
     station.begin_call_write("initial".into());
     station.handle_call_result("initial", &json!({})).unwrap();
   }
+}
+
+/// Accepts registration and leaves the initial reports outstanding.
+pub(super) fn accept_registration(station: &mut Engine) {
+  station.begin_session().unwrap();
+  station.begin_call_write("registration".into());
   station
+    .handle_call_result(
+      "registration",
+      &json!({
+        "status":"Accepted", "interval":0, "currentTime":now_timestamp()
+      }),
+    )
+    .unwrap();
 }
 
 #[tokio::test]

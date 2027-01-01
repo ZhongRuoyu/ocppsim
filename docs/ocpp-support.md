@@ -223,6 +223,9 @@ OCPP 2.1 adds `SignV2G20Certificate` to the accepted trigger list and parses
 All supported versions reject a trigger if the outbound queue cannot hold
 all requested reports.
 No partial set of connector reports is queued.
+Waiting status triggers still count toward admission of new status triggers.
+During recovery, unsent 2.x cancellations keep their original order ahead
+of newly sampled current connector states.
 
 For OCPP 2.x, the simulator rejects the entire `TransactionEvent` trigger
 if any requested update depends on a `Started` event still queued or
@@ -655,9 +658,33 @@ transport settings clears cached registration state so the next connection
 sends `BootNotification` even when the boot payload is otherwise unchanged.
 Manual `boot` commands respect the retry interval and require any outstanding
 boot to finish first.
+After registration, the simulator declines optional repeat boots while
+an accepted status trigger still has reports to send.
 During `Pending` registration, boot triggers bypass the retry interval.
 They receive `Rejected` if a boot is already outstanding or cannot be queued.
 OCPP 2.x also rejects boot triggers while registration is accepted.
+OCPP 1.6 declines repeat boot triggers while a remote start awaits
+authorization, a transaction or reservation is active, or status
+backpressure restricts service.
+Idle connectors report `Unavailable` until initial registration succeeds.
+An explicit repeat boot preserves service for the last accepted station
+identity unless status or reservation capacity is exhausted.
+Existing reservations can still be canceled.
+When the status backlog fills, the station temporarily takes free connectors
+out of service, preserving faults.
+OCPP 2.x includes occupied connectors without a transaction or reservation.
+OCPP 1.6 preserves occupied phases and can decline a change that would
+interrupt one.
+When a transaction requires scheduling a station-wide change in OCPP 1.6,
+an occupied sibling under pressure can wait for the vehicle to leave
+before going out of service.
+Scheduled recovery on that sibling takes effect when pressure subsides
+and its condition and phase permit the transition.
+A scheduled outage prevents a new session on that connector.
+Under pressure, the station can decline new starts, requests to restore
+availability and OCPP 1.6 charging profile installations.
+Matching availability requests still succeed.
+The station continues to handle incoming calls while earlier reports drain.
 An OCPP 2.x boot requested by the CSMS carries the reason `Triggered`.
 The reason does not affect the station identity check on reconnect.
 A full queue still admits one boot retry when registration blocks traffic.
@@ -673,8 +700,21 @@ connection is still a duplicate after registration succeeds.
 In other registration states before acceptance, `RequestStartTransaction` and
 `RequestStopTransaction` receive a `Rejected` response.
 
-When the outbound queue is full, the simulator rejects a remote stop and
-keeps the transaction active so the CSMS can retry.
+After registration, a matching remote stop can use a slot reserved for
+the transaction even when the ordinary outbound queue is full.
+Repeated requests reuse the pending stop.
+An accepted stop that has not reached the transport survives reconnects,
+even if it reused a queued local stop.
+The simulator sends the original sample once registration permits it.
+It preserves earlier transaction samples, including OCPP 1.6
+`MeterValues` associated with that transaction.
+In OCPP 2.x, the `Started` event and earlier `Updated` events retain
+their original sequence numbers and precede the end.
+A pending triggered update uses the sample captured at the stop.
+The OCPP 2.x `offline` flag describes when the event occurred.
+Events captured online keep their original timestamp and omit the flag
+when delivered after a reconnect.
+If transmission may have begun, the simulator waits for an explicit retry.
 
 Stop confirmations undergo validation even in permissive mode.
 A malformed reply can arrive after the CSMS has already ended a transaction.

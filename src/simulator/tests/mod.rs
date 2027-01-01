@@ -14,6 +14,7 @@ use super::{
   sanitized_trace_frame_text, validate_websocket_response,
 };
 
+mod backlog;
 mod boot;
 mod charging_profiles;
 mod configuration;

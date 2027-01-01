@@ -146,7 +146,8 @@ async fn capture_inbound_call_response_with_events(
     in_memory_ws_pair().await;
   let (mut simulator, mut ui_rx) =
     simulator_for_tests_with_protocol_and_ui(protocol);
-  simulator.connected = true;
+  super::boot::register_station(&mut simulator);
+  while ui_rx.try_recv().is_ok() {}
   simulator.config.strict = strict;
   simulator
     .handle_incoming_call(&mut write, "test-message", action, payload)

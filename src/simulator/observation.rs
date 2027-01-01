@@ -113,12 +113,18 @@ impl Engine {
       changes.configuration.extend(self.configuration.keys());
     }
 
-    let connection = if self.connected {
-      ConnectionState::Connected
-    } else if snapshot.connection == ConnectionState::Connecting {
-      ConnectionState::Connecting
-    } else {
-      ConnectionState::Disconnected
+    // Recompute local service as soon as the transport goes away.
+    // Only a return to offline operation publishes Disconnected. During
+    // shutdown the publisher closes the stream after outstanding receipts.
+    if self.connected != (snapshot.connection == ConnectionState::Connected) {
+      changes.connectors.extend(self.connectors.keys());
+    }
+    let connection = match snapshot.connection {
+      _ if self.connected => ConnectionState::Connected,
+      ConnectionState::Connected if self.disconnected_at.is_some() => {
+        ConnectionState::Disconnected
+      }
+      previous => previous,
     };
     if snapshot.connection != connection {
       snapshot.connection = connection;
@@ -131,6 +137,7 @@ impl Engine {
       .as_ref()
       .map(|_| self.boot_registration_status);
     if snapshot.registration != registration {
+      changes.connectors.extend(self.connectors.keys());
       snapshot.registration = registration;
       if let Some(events) = &mut events {
         events.push(EventKind::RegistrationChanged(registration));
@@ -154,7 +161,7 @@ impl Engine {
     }
     for id in changes.connectors {
       let next = self.connectors.get(&id).map(|state| Connector {
-        status: state.status(),
+        status: self.service_status(id, state),
         phase: state.phase(),
         condition: state.condition(),
         reservation_id: state.reservation_id(),

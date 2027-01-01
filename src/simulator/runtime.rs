@@ -157,6 +157,10 @@ impl DisconnectAdmission {
 /// Vendor transfers return a [`DataTransferOperation`] with private reply data.
 /// An operation that requires an outbound queue slot reports
 /// [`ErrorKind::QueueFull`] on the receipt if no slot is available.
+/// Connected status changes, transaction commands and repeat boots can
+/// also report this error when the status backlog prevents admission.
+/// This includes work that would repeatedly delay a live status request
+/// for the same connector, or a repeat boot that would block its delivery.
 ///
 /// Physical connectors use one-based IDs from the [snapshot][crate::Snapshot].
 /// [`set_connector_status`](Self::set_connector_status) also accepts zero for
@@ -227,6 +231,9 @@ impl SimulatorHandle {
   /// Reducing the connector count requires every removed connector to be idle.
   /// An active transaction on a removed connector rejects the operation before
   /// any settings change, including when reconnecting to the same target.
+  /// Reconnecting to the same target must preserve unsent releases
+  /// and leave room for cancellations on the remaining connectors.
+  /// An incompatible change fails with [`ErrorKind::Unavailable`].
   /// A transaction reported to the CSMS must keep its charge point ID,
   /// protocol and effective URL. During an OCPP 1.6 security upgrade, both
   /// the configured URL and the last successfully negotiated URL are valid
@@ -411,15 +418,17 @@ impl SimulatorHandle {
   ///
   /// When connected and registered, the receipt covers the effective
   /// `StatusNotification`. Otherwise it completes locally.
-  /// During registration, the simulator retains reportable changes for
-  /// delivery on the same connection even when the outbound queue is full.
+  /// During registration, the simulator retains admitted changes for
+  /// delivery on the same connection. Idle connectors remain unavailable
+  /// for new bookings until initial registration succeeds.
   ///
   /// # Errors
   ///
   /// An unknown connector or invalid controller status prevents the change.
-  /// A full outbound queue prevents the change only when connected and
-  /// registered. A deauthorized transaction rejects `Charging` and
-  /// `Occupied` until it ends.
+  /// A full outbound queue prevents the change when registered. The
+  /// status backlog can also prevent admission during registration.
+  /// A deauthorized transaction rejects `Charging` and `Occupied` until
+  /// it ends.
   pub fn set_connector_status(
     &self,
     connector: u16,
@@ -442,8 +451,8 @@ impl SimulatorHandle {
   /// # Errors
   ///
   /// An unknown connector or controller zero prevents the change.
-  /// A full outbound queue prevents the change only when connected and
-  /// registered. A deauthorized transaction rejects `Charging` and `Occupied`.
+  /// Admission follows [`Self::set_connector_status`].
+  /// A deauthorized transaction rejects `Charging` and `Occupied`.
   pub fn set_connector_phase(
     &self,
     connector: u16,
@@ -465,8 +474,7 @@ impl SimulatorHandle {
   /// # Errors
   ///
   /// An unknown connector prevents the change.
-  /// A full outbound queue prevents the change only when connected and
-  /// registered.
+  /// Admission follows [`Self::set_connector_status`].
   pub fn set_connector_condition(
     &self,
     connector: u16,
@@ -504,6 +512,10 @@ impl SimulatorHandle {
   /// unless a stop has already been queued. Samples taken during a pending
   /// or uncertain stop omit the transaction ID.
   /// The receipt covers the response to that request.
+  /// If an accepted remote stop follows a queued transaction sample,
+  /// disconnecting interrupts the receipt with [`crate::Delivery::NotSent`].
+  /// The simulator still reports that sample before the remote stop
+  /// when registration permits delivery again.
   ///
   /// # Errors
   ///
@@ -574,7 +586,10 @@ impl SimulatorHandle {
   /// The [start receipt](StartTransactionOperation::wait) retains
   /// the transaction and its assigned IDs even after it ends.
   /// The local transaction can be visible before the response arrives.
-  /// Disconnecting discards a queued start and rolls back its local state.
+  /// Disconnecting rolls back an unwritten start unless an accepted
+  /// remote stop requires its OCPP 2.x `Started` event.
+  /// In that case the local receipt is interrupted and the simulator
+  /// reports the start before the end on reconnection.
   /// Once writing begins, a disconnect leaves the remote outcome uncertain.
   /// If the start rolls back, unsent requests that depend on it complete with
   /// [`ErrorKind::Interrupted`] and
@@ -630,7 +645,10 @@ impl SimulatorHandle {
   }
 
   /// Stops an active transaction.
-  /// Offline stops complete locally.
+  /// Offline stops complete locally unless an accepted remote stop is
+  /// awaiting reconnection. A remote request can reuse a queued local stop.
+  /// If the connection closes before transmission, the local receipt
+  /// reports [`crate::Delivery::NotSent`] and the remote stop remains due.
   /// An OCPP 2.x transaction started offline also stops locally after
   /// reconnecting, including when the new connection uses OCPP 1.6.
   /// A registered station reports any resulting connector status change
@@ -649,8 +667,9 @@ impl SimulatorHandle {
   ///
   /// The receipt reports a missing transaction, a reason unsupported by the
   /// selected protocol, or an unsuccessful OCPP exchange.
-  /// A second stop during an outstanding OCPP 2.x end reports
-  /// [`ErrorKind::Unavailable`].
+  /// The receipt reports [`ErrorKind::Unavailable`] for a second stop during
+  /// an outstanding OCPP 2.x end or an offline stop while a remote stop
+  /// awaits reconnection.
   pub fn stop_transaction(
     &self,
     connector: u16,

@@ -5,6 +5,7 @@ use super::super::security::validate_configured_connection;
 use super::super::types::{
   Authorization, DeferredStatus, SecurityProfileFallback,
   SecurityReconnectPlan, SimulatorConfig, StopState, TransactionIdV1_6,
+  TriggerProgress,
 };
 use super::super::{
   ConfigurationKey, ConfigurationOrigin, ConnectorState, ConnectorStatus,
@@ -339,6 +340,39 @@ impl Engine {
     }
   }
 
+  /// Applies a local or administrative service change. A service loss
+  /// can end a reservation, and a temporary restriction can hide the
+  /// change on the wire. Both still affect outstanding delivery work.
+  pub(in crate::simulator) fn update_service<T>(
+    &mut self,
+    connector: u16,
+    update: impl FnOnce(&mut ConnectorState) -> T,
+  ) -> Result<T> {
+    let effective = self.status_for_report(connector)?;
+    let state = self.connector_mut(connector)?;
+    let before = usize::from(state.reservation_id().is_some());
+    let previous = state.status();
+    let result = update(state);
+    // A repair can also set a simulated reservation. Resolve any pending
+    // recovery before deciding whether the final state cancels it.
+    self.resume_idle_service(connector);
+    let state = self.connector_mut(connector)?;
+    state.release_if_out_of_service();
+    let after = usize::from(state.reservation_id().is_some());
+    self.active_reservations = self.active_reservations - before + after;
+    // A release must succeed, but reopening immediately would allow a
+    // new booking to displace the same live sample indefinitely.
+    if before > after
+      && let Some(triggers) = self.unsent_status_triggers.get_mut(&connector)
+      && triggers.progress != TriggerProgress::Queued
+    {
+      triggers.progress = TriggerProgress::Releasing;
+    }
+    self.record_masked_service_change(connector, previous, effective);
+    self.reconcile_status(connector);
+    Ok(result)
+  }
+
   /// Looks up the connector that owns a CSMS reservation.
   pub(in crate::simulator) fn reservation_connector(
     &self,
@@ -365,11 +399,13 @@ impl Engine {
       .collect();
     held.sort_unstable();
     for (_, id) in held {
-      let state = self.connector_mut(id).expect("reserved connector exists");
-      if !state.release_reservation() {
+      let released = self
+        .update_service(id, ConnectorState::release_reservation)
+        .expect("reserved connector exists");
+      if !released {
         continue;
       }
-      let status = state.status();
+      let status = self.service_status(id, &self.connectors[&id]);
       if report {
         // The initiating operation owns only its controller report.
         self.defer_status_notification(id, status);
@@ -390,7 +426,9 @@ impl Engine {
   /// Finds the first connector currently eligible for a new transaction.
   pub(in crate::simulator) fn first_startable_connector(&self) -> Option<u16> {
     self.connectors.iter().find_map(|(connector, _)| {
-      if self.validate_start_connector(*connector).is_ok() {
+      if !self.trigger_protected(*connector)
+        && self.validate_start_connector(*connector).is_ok()
+      {
         Some(*connector)
       } else {
         None
@@ -432,6 +470,11 @@ impl Engine {
     if state.reservation_id().is_some() {
       return Err(anyhow!("Connector {connector} is reserved."));
     }
+    if state.outage_scheduled() {
+      return Err(anyhow!(
+        "Connector {connector} is scheduled to go out of service."
+      ));
+    }
     match state.status() {
       ConnectorStatus::Available | ConnectorStatus::Preparing => Ok(()),
       other => Err(anyhow!(
@@ -449,19 +492,25 @@ impl Engine {
     local_tx_id: u64,
     outcome: TransactionEnd,
   ) -> Result<Option<DeferredStatus>> {
-    if self
+    let Some(tx) = self
       .connector_ref(connector)?
       .transaction
       .as_ref()
-      .is_none_or(|tx| tx.local_id != local_tx_id)
-    {
+      .filter(|tx| tx.local_id == local_tx_id)
+    else {
       return Ok(None);
-    }
+    };
+    let remaining = tx.pending_status_count();
     let local_only = self.has_local_only_transaction(connector);
+    // A session can end offline before a reconnect frees a queue slot.
+    self.retained_calls.retain(|call| {
+      call.context.transaction_target() != Some((connector, local_tx_id))
+    });
     let state = self.connector_mut(connector)?;
     let previous = state.status();
     let scheduled = state.end(outcome);
-    let status = state.status();
+    self.provisional_status_count -= remaining;
+    let status = self.status_for_report(connector)?;
 
     let controller = self.controller.status();
     if self.controller.admin.has_pending()
@@ -550,6 +599,23 @@ impl Engine {
     Ok(tx)
   }
 
+  /// Charges only changes in provisional ownership. Replacing, settling
+  /// or rolling back a report follows the same accounting rule.
+  pub(super) fn update_transaction_statuses<T>(
+    &mut self,
+    connector: u16,
+    local_tx_id: u64,
+    update: impl FnOnce(&mut TransactionState) -> T,
+  ) -> Result<T> {
+    let tx = self.transaction_mut(connector, local_tx_id)?;
+    let before = tx.pending_status_count();
+    let result = update(tx);
+    let after = tx.pending_status_count();
+    self.provisional_status_count =
+      self.provisional_status_count - before + after;
+    Ok(result)
+  }
+
   /// Stores the transaction ID returned by OCPP 1.6 `StartTransaction`.
   pub(in crate::simulator) fn set_v1_6_transaction_id(
     &mut self,
@@ -563,13 +629,12 @@ impl Engine {
     for call in &mut self.queue {
       if let PendingContext::MeterValues {
         connector: target,
-        pending_start,
-      } = &mut call.context
-        && *target == connector
-        && *pending_start == Some(local_tx_id)
+        local_tx_id: Some(transaction),
+      } = call.context
+        && target == connector
+        && transaction == local_tx_id
       {
         call.payload["transactionId"] = transaction_id.into();
-        *pending_start = None;
       }
     }
     Ok(())
@@ -585,21 +650,11 @@ impl Engine {
     // Keep dependent receipts until callers can see the rollback.
     let mut canceled = Vec::new();
     self.queue.retain_mut(|call| {
-      let dependent = matches!(
-        call.context,
-        PendingContext::StopTxV1_6 {
-          connector: target,
-          local_tx_id: transaction,
-          ..
-        } | PendingContext::MeterValues {
-          connector: target,
-          pending_start: Some(transaction),
-        } | PendingContext::TxEvent {
-          connector: target,
-          local_tx_id: transaction,
-          ..
-        } if target == connector && transaction == local_tx_id
-      );
+      let dependent =
+        call.context.transaction_target() == Some((connector, local_tx_id));
+      if dependent && call.context.stop_target().is_some() {
+        self.waiting_status_triggers.remove_stop(connector);
+      }
       if dependent && let Some(operation) = call.operation.take() {
         canceled.push(operation);
       }
@@ -649,13 +704,15 @@ impl Engine {
       event_type: TxEventType::Started,
       ..
     } = *context
-      && let Ok(tx) = self.transaction_mut(connector, local_tx_id)
     {
-      let start = tx.start_status.take();
-      if matches!(context, PendingContext::StartTxV1_6 { .. }) {
-        tx.v1_6_transaction_id = TransactionIdV1_6::Unavailable;
-      }
-      if let Some(pending) = start {
+      let start =
+        self.update_transaction_statuses(connector, local_tx_id, |tx| {
+          if matches!(context, PendingContext::StartTxV1_6 { .. }) {
+            tx.v1_6_transaction_id = TransactionIdV1_6::Unavailable;
+          }
+          tx.start_status.take()
+        });
+      if let Ok(Some(pending)) = start {
         self.resolve_start_status(pending, true);
       }
     } else {
@@ -677,17 +734,14 @@ impl Engine {
     // A queued 1.6 retry keeps the first attempt's indication in effect.
     let retry = outcome == StopState::Idle
       && self.transaction_end_pending(connector, local_tx_id);
-    let Ok(state) = self.connector_mut(connector) else {
-      return [None, None];
-    };
-    let Some(tx) = state
-      .transaction
-      .as_mut()
-      .filter(|tx| tx.local_id == local_tx_id)
+    let Ok(pending) =
+      self.update_transaction_statuses(connector, local_tx_id, |tx| {
+        tx.stop_status.take()
+      })
     else {
       return [None, None];
     };
-    let pending = tx.stop_status.take();
+    let state = self.connector_mut(connector).expect("validated connector");
     let previous = state.status();
     if !retry {
       state.fail_stop(outcome);

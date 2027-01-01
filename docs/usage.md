@@ -501,7 +501,7 @@ until either alias is explicitly set locally or by the CSMS.
 ## Resource Limits
 
 `--outbound-queue-limit` and profile `outbound-queue-limit` cap the number of
-outbound OCPP CALL messages waiting behind the active pending request.
+ordinary outbound OCPP CALL messages waiting behind the active pending request.
 The default is `1000`.
 When the limit is reached, later ordinary messages are dropped with a warning
 until the CSMS responds and queue space becomes available.
@@ -511,7 +511,7 @@ Automatic status reports and terminal `connector-status` changes use the
 next available slots.
 When registered, the Rust API rejects a submitted status change before
 updating local state if its report cannot be queued.
-During registration, the operation completes locally.
+During registration, admitted changes complete locally.
 On the same connection, the simulator retains reportable changes in
 occurrence order while registration or queue capacity blocks them.
 Unsent OCPP 2.x reservation releases also survive reconnects to the same
@@ -521,12 +521,68 @@ The simulator samples triggered `StatusNotification` reports just before
 transmission, after earlier changes for the same target.
 If one request covers multiple targets, each ready target can report
 while the others wait.
+Once a trigger has waited for earlier changes, the simulator can briefly
+reject an `Operative` request that would reopen that target.
+If a station-wide request covers an active transaction, the idle target
+can instead wait to reopen until its live report is sent.
+If newer reports keep delaying a sample, the simulator temporarily
+declines new local changes, starts and OCPP 1.6 charging profiles that
+would add work for that target.
+Canceling a reservation still succeeds.
+If the target has already yielded to earlier reports, it waits to
+reopen for bookings until it sends one live sample.
+Other connectors can continue to accept work.
+The simulator still accepts matching remote stops.
+In OCPP 1.6, it can delay the provisional `Finishing` status until it sends
+`StopTransaction` so the trigger can report the settled status first.
 During `Pending` registration, explicit triggers can still pass while
 ordinary reports wait for acceptance.
-Deferred reports do not count toward the queue limit and can grow in
-memory while delivery is blocked.
+After registration, the simulator declines optional repeat boots until
+it sends all previously requested live status reports.
 One extra slot allows a boot retry to unblock calls waiting for registration.
-Set the value to `0` to disable this cap for deliberate stress tests.
+
+Deferred reports do not occupy outbound queue slots.
+The simulator tracks queued, deferred and provisional status reports,
+including waiting triggers, against a separate threshold.
+The status budget is the larger of the queue limit and 1,000.
+The suspension threshold adds one baseline report per status target.
+An update may cross the threshold, for example by affecting every connector.
+Above it, new local status and transaction changes fail before mutation.
+The simulator temporarily reports free connectors as `Unavailable`.
+OCPP 2.x also applies this restriction to occupied connectors without
+a transaction or reservation.
+OCPP 1.6 preserves occupied phases such as `Preparing` and `Finishing`.
+Faults and physical state are preserved in all versions.
+It continues to answer incoming calls, including cancellations and remote
+stops, while earlier reports drain.
+Each active transaction has room for a remote stop, its retained start
+if needed, and up to two earlier status reports.
+Each connector has separate capacity for a provisional remote stop
+status and one unwritten failed stop report.
+Older reports still count toward the status budget and keep their order.
+Reserving two slots for earlier reports lets the ordinary backlog drain
+even while many transactions retry together.
+If a live sample is waiting for the outcome of a failed stop, the simulator
+sends the earlier reports in order so the sample can precede the next retry.
+Repeated requests for the same pending stop reuse it.
+An accepted remote stop that has not yet been written survives a disconnect.
+Earlier samples for that transaction retain their order before the stop.
+An admitted status report also keeps its place before a later stop if
+the same occurrence is still due after reconnection.
+Reducing the queue limit preserves these commitments, so the queue can
+temporarily exceed the new limit until they drain.
+An offline stop cannot cancel it.
+If the write may already have reached the CSMS, the simulator waits
+for an explicit retry.
+
+OCPP 2.x counts active reservations and unsent releases against the larger
+of 1,000 and the number of EVSEs, including across reconnects.
+During suspension, the simulator waits for ordinary status work to fall
+to half the status budget or less and for all unsent releases to be written.
+Existing reservations can remain active.
+Before restoring service, it also sends accepted status triggers for
+connectors whose status will change on restoration.
+Set the queue limit to `0` to disable these limits for deliberate stress tests.
 
 `--security-event-limit` and profile `security-event-limit` cap retained
 security events used for `SecurityEventNotification` replay.

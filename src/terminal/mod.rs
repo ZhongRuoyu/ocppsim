@@ -739,9 +739,11 @@ mod tests {
       );
       assert!(app.request_exit());
 
+      // The idle physical connector is already unavailable until boot.
+      // Address the 1.6 controller so both changes are visible.
       for change in ["Inoperative", "Operative"] {
         let request = json!([2, change, "ChangeAvailability", {
-          "connectorId": 1, "type": change
+          "connectorId": 0, "type": change
         }]);
         peer.send(Message::text(request.to_string())).await.unwrap();
         let response = peer.next().await.unwrap().unwrap();

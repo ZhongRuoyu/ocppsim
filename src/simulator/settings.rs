@@ -277,10 +277,14 @@ impl SimulatorSettingsBuilder {
     self
   }
 
-  /// Limits queued outbound OCPP requests. The single request awaiting a
+  /// Limits ordinary queued OCPP requests. The single request awaiting a
   /// reply is counted separately. Zero disables this queue limit.
   /// A registration awaiting a retry has one extra slot for that boot request.
   /// OCPP 1.6 remote authorization holds a slot for the following start.
+  /// Each transaction can also admit its remote stop, any retained start
+  /// and up to two earlier status reports even when the queue is full.
+  /// Lowering the limit preserves already admitted reports that must
+  /// precede a remote stop. New ordinary calls still require capacity.
   ///
   /// On the same connection, the simulator retains reportable status
   /// changes in occurrence order while registration or queue capacity
@@ -288,8 +292,13 @@ impl SimulatorSettingsBuilder {
   /// Unsent OCPP 2.x reservation releases also survive reconnects to
   /// the same station and CSMS using the same protocol.
   /// A later change can supersede a deferred boot or reconnect refresh.
-  /// Deferred reports do not count toward this limit and can grow in
-  /// memory while delivery is blocked.
+  /// Deferred reports use a separate threshold of the larger of this
+  /// limit and 1,000, plus one baseline per status target. Above it, the
+  /// simulator refuses new local status work and temporarily suspends
+  /// new service while existing transactions and reservations can end.
+  /// A single update can generate multiple reports. OCPP 2.x also limits
+  /// active reservations and unsent releases together to the larger of
+  /// 1,000 and the EVSE count. Zero disables both limits.
   pub fn outbound_queue_limit(mut self, limit: usize) -> Self {
     self.outbound_queue_limit = Some(limit);
     self

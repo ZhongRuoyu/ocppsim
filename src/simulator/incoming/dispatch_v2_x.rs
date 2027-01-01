@@ -287,6 +287,11 @@ impl Engine {
         .await;
     }
 
+    if self.status_work_blocked(Some(connector)) {
+      return self
+        .send_status_response(write, message_id, ResponseStatus::Rejected)
+        .await;
+    }
     let RequestStartTransactionRequest_V2_X {
       connector: _,
       remote_start_id,

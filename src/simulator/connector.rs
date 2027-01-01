@@ -106,7 +106,7 @@ pub(super) enum AvailabilityScope {
 pub(super) struct Availability {
   /// Administrative state currently in effect.
   current: OperationalStatus,
-  /// Administrative state to apply when the transaction ends.
+  /// Administrative state to apply when the connector is released.
   pending: Option<OperationalStatus>,
 }
 
@@ -235,6 +235,38 @@ impl ConnectorState {
     self.service.condition
   }
 
+  /// An occupied connector can owe an outage before its next session.
+  pub(super) fn outage_scheduled(&self) -> bool {
+    [self.station, self.evse, self.service.admin]
+      .iter()
+      .any(|scope| scope.pending == Some(OperationalStatus::Inoperative))
+  }
+
+  /// A station request may have deferred recovery of an idle sibling.
+  /// In 1.6 a local outage or the forbidden Unavailable -> Finishing
+  /// transition can still prevent that recovery.
+  pub(super) fn idle_recovery_ready(&self, protocol: OcppVersion) -> bool {
+    self.transaction.is_none()
+      && (protocol != OcppVersion::V1_6
+        || (self.condition() == ConnectorCondition::Normal
+          && self.phase != ConnectorPhase::Finishing))
+      && [self.station, self.evse, self.service.admin]
+        .iter()
+        .any(|scope| scope.pending == Some(OperationalStatus::Operative))
+  }
+
+  /// Releases only the recovery decision. A scheduled outage can still
+  /// require the vehicle to leave before another session may begin.
+  pub(super) fn resume_idle_service(&mut self, protocol: OcppVersion) {
+    if self.idle_recovery_ready(protocol) {
+      for scope in self.scopes() {
+        if scope.pending == Some(OperationalStatus::Operative) {
+          scope.complete();
+        }
+      }
+    }
+  }
+
   /// Reports the state of the addressed target before a request.
   /// Independent parent and child restrictions affect the final report,
   /// but cannot turn a differing G03 request into a matching one.
@@ -359,7 +391,6 @@ impl ConnectorState {
         }
       }
     }
-    self.release_if_out_of_service();
   }
 
   /// Visits every administrative scope that can restrict this connector.
@@ -368,18 +399,44 @@ impl ConnectorState {
   }
 
   /// Ends a reservation when this physical connector loses service.
-  fn release_if_out_of_service(&mut self) {
+  pub(super) fn release_if_out_of_service(&mut self) {
     if self.status().out_of_service() {
       self.reservation = None;
     }
   }
 
-  /// Applies the operator's intent without changing unrelated state.
+  /// Checks the requested phase before reserving report capacity.
+  pub(super) fn validate_change(
+    &self,
+    change: ConnectorChange,
+  ) -> Result<(), OperationError> {
+    let status = match change {
+      ConnectorChange::Status(status) => status,
+      ConnectorChange::Phase(phase) => phase.status(),
+      ConnectorChange::Condition(_) => return Ok(()),
+    };
+    if matches!(
+      status,
+      ConnectorStatus::Charging | ConnectorStatus::Occupied
+    ) && self
+      .transaction
+      .as_ref()
+      .is_some_and(|tx| tx.authorization == Authorization::Denied)
+    {
+      return Err(OperationError::new(
+        ErrorKind::Unavailable,
+        "Cannot resume charging on a deauthorized transaction.",
+      ));
+    }
+    Ok(())
+  }
+
+  /// Applies a validated operator change without changing unrelated state.
   pub(super) fn operate(
     &mut self,
     change: ConnectorChange,
     protocol: OcppVersion,
-  ) -> Result<(), OperationError> {
+  ) {
     use ConnectorStatus as S;
 
     let previous = self.phase;
@@ -387,19 +444,18 @@ impl ConnectorState {
       ConnectorChange::Condition(condition) => {
         self.service.condition = condition;
       }
-      ConnectorChange::Phase(phase) => self.set_phase(phase)?,
+      ConnectorChange::Phase(phase) => self.phase = phase,
       ConnectorChange::Status(status) => {
-        // Validate the phase before applying any other part of the command.
-        match status {
-          S::Faulted | S::Unavailable | S::Reserved => {}
-          S::Available => self.set_phase(ConnectorPhase::Available)?,
-          S::Preparing => self.set_phase(ConnectorPhase::Preparing)?,
-          S::Occupied => self.set_phase(ConnectorPhase::Occupied)?,
-          S::Charging => self.set_phase(ConnectorPhase::Charging)?,
-          S::SuspendedEvse => self.set_phase(ConnectorPhase::SuspendedEvse)?,
-          S::SuspendedEv => self.set_phase(ConnectorPhase::SuspendedEv)?,
-          S::Finishing => self.set_phase(ConnectorPhase::Finishing)?,
-        }
+        self.phase = match status {
+          S::Faulted | S::Unavailable | S::Reserved => self.phase,
+          S::Available => ConnectorPhase::Available,
+          S::Preparing => ConnectorPhase::Preparing,
+          S::Occupied => ConnectorPhase::Occupied,
+          S::Charging => ConnectorPhase::Charging,
+          S::SuspendedEvse => ConnectorPhase::SuspendedEvse,
+          S::SuspendedEv => ConnectorPhase::SuspendedEv,
+          S::Finishing => ConnectorPhase::Finishing,
+        };
         self.service.set_local_status(status);
         if self.reservation_id().is_none() {
           self.reservation =
@@ -411,24 +467,25 @@ impl ConnectorState {
     // A stop still overlays an in-use phase until a physical release or
     // explicit Finishing. Later faults and reversals cannot change which
     // indication that first independent input established.
-    if previous != self.phase
-      && let Some(tx) = &mut self.transaction
-    {
-      let wire = self.phase.status().wire_status(protocol);
-      if let Some(start) = &mut tx.start_status {
-        start.replaced_by.get_or_insert(wire);
-      }
-      if !self.phase.in_use()
-        && let Some(stop) = &mut tx.stop_status
-      {
-        stop.replaced_by.get_or_insert(wire);
+    if previous != self.phase {
+      self.rollback_phase = None;
+      if let Some(tx) = &mut self.transaction {
+        let wire = self.phase.status().wire_status(protocol);
+        if let Some(start) = &mut tx.start_status {
+          start.replaced_by.get_or_insert(wire);
+        }
+        if !self.phase.in_use()
+          && let Some(stop) = &mut tx.stop_status
+        {
+          stop.replaced_by.get_or_insert(wire);
+        }
       }
     }
-    // G01.FR.05 applies at physical disconnection, even if the Ended
-    // exchange is still pending. A scheduled recovery must still wait.
-    if protocol != OcppVersion::V1_6
-      && previous != ConnectorPhase::Available
+    // Unplugging can settle an outage, even before Ended is confirmed
+    // in 2.x (G01.FR.05). Reopening also depends on the scheduler.
+    if previous != ConnectorPhase::Available
       && self.phase == ConnectorPhase::Available
+      && (self.transaction.is_none() || protocol != OcppVersion::V1_6)
     {
       for scope in self.scopes() {
         if scope.pending == Some(OperationalStatus::Inoperative) {
@@ -436,29 +493,6 @@ impl ConnectorState {
         }
       }
     }
-    self.release_if_out_of_service();
-    Ok(())
-  }
-
-  /// Records a physical change independently of transaction delivery.
-  fn set_phase(&mut self, phase: ConnectorPhase) -> Result<(), OperationError> {
-    if matches!(phase, ConnectorPhase::Charging | ConnectorPhase::Occupied)
-      && self
-        .transaction
-        .as_ref()
-        .is_some_and(|tx| tx.authorization == Authorization::Denied)
-    {
-      return Err(OperationError::new(
-        ErrorKind::Unavailable,
-        "Cannot resume charging on a deauthorized transaction.",
-      ));
-    }
-    if self.phase != phase {
-      // A genuine physical change supersedes the start's rollback point.
-      self.rollback_phase = None;
-      self.phase = phase;
-    }
-    Ok(())
   }
 
   /// Preserves the last physical input across transaction-driven changes.
@@ -478,7 +512,7 @@ impl ConnectorState {
   /// Marks delivery pending without changing the physical phase.
   pub(super) fn begin_stop(&mut self) {
     if let Some(tx) = &mut self.transaction
-      && tx.stop == StopState::Idle
+      && matches!(tx.stop, StopState::Idle | StopState::Queued)
     {
       tx.stop = StopState::Pending;
     }
@@ -487,7 +521,7 @@ impl ConnectorState {
   /// Keeps an earlier uncertain outcome across unsuccessful retries.
   pub(super) fn fail_stop(&mut self, outcome: StopState) {
     if let Some(tx) = &mut self.transaction
-      && tx.stop == StopState::Pending
+      && matches!(tx.stop, StopState::Pending | StopState::Queued)
     {
       tx.stop = outcome;
       tx.end_sample = None;

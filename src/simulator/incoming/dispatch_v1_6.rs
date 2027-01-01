@@ -285,7 +285,9 @@ impl Engine {
           .await;
       }
     };
-    if !self.post_boot_ocpp_requests_allowed() {
+    if !self.post_boot_ocpp_requests_allowed()
+      || !self.has_outbound_queue_capacity(1)
+    {
       return self
         .send_status_response(write, message_id, ResponseStatus::Rejected)
         .await;
@@ -300,6 +302,11 @@ impl Engine {
     else {
       return Ok(());
     };
+    if self.status_work_blocked(Some(connector)) {
+      return self
+        .send_status_response(write, message_id, ResponseStatus::Rejected)
+        .await;
+    }
     let RemoteStartTransactionRequestV1_6 {
       connector: _,
       id_token,

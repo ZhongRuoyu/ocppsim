@@ -1712,7 +1712,7 @@ fn scheduled_controller_outage_releases_reservations_when_it_takes_effect() {
   assert_eq!(station.connectors[&2].status(), ConnectorStatus::Available);
 }
 
-fn change_station_availability(
+pub(super) fn change_station_availability(
   station: &mut Engine,
   status: &str,
 ) -> ResponseStatus {
@@ -2489,9 +2489,7 @@ fn controller_recovery_keeps_reservations_blocked_until_the_last_stop() {
     station.apply_connection_config(connection_config_for_state_tests(
       OcppVersion::V1_6,
     ));
-    station.connected = true;
-    station.boot_registration_status = BootRegistrationStatus::Accepted;
-    station.queue.clear();
+    super::boot::register_station(&mut station);
     for _ in 0..2 {
       assert_eq!(
         change_station_availability(&mut station, "Operative"),

@@ -191,7 +191,7 @@ impl Engine {
       Utf8Bytes::from(build_call(&message_id, &call.action, &call.payload));
     // Keep the CALL in engine state across both waits. Disconnect and
     // task cancellation unwind queued and attempted calls differently.
-    self.queue.push_front(call);
+    self.insert_queued_call(0, call);
     self
       .finish_ws_write(async |engine| {
         std::future::poll_fn(|cx| write.poll_ready_unpin(cx)).await?;

@@ -16,9 +16,27 @@ enum ConnectorReport {
 }
 
 impl Engine {
+  /// An accepted remote start holds its connector even before authorization
+  /// creates a transaction. A repeat boot could block its follow-up call.
+  fn has_service_commitments(&self) -> bool {
+    self.active_reservations != 0
+      || self
+        .connectors
+        .values()
+        .any(|state| state.transaction.is_some())
+      || self.outstanding_calls().any(|call| {
+        matches!(
+          call.context,
+          PendingContext::RemoteStartAuthorizeV1_6 { .. }
+        )
+      })
+  }
+
   /// Bypasses the retry delay while keeping registration tied to one boot.
   fn trigger_boot_notification(&mut self) -> Result<ResponseStatus> {
     if self.boot_request_pending_or_queued()
+      || (self.post_boot_ocpp_requests_allowed()
+        && (self.status_work_blocked(None) || self.has_service_commitments()))
       || !self.queue_boot_with_registration_state()?
     {
       return Ok(ResponseStatus::Rejected);
@@ -182,7 +200,16 @@ impl Engine {
         self.connectors.keys().copied().collect()
       }
     };
-    if !self.has_outbound_queue_capacity(targets.len()) {
+    // A blocked trigger still owns its admission, even after yielding
+    // its queue slot to a report that must precede it.
+    let mut required = targets.len();
+    if matches!(report, ConnectorReport::Status) {
+      if self.post_boot_ocpp_requests_allowed() && self.status_backlog_full() {
+        return Ok(());
+      }
+      required += self.waiting_status_triggers.len();
+    }
+    if !self.has_outbound_queue_capacity(required) {
       return Ok(());
     }
     for id in targets {

@@ -451,6 +451,20 @@ impl Csms {
     );
   }
 
+  /// Leaves the station pending for a minute and checks the transition.
+  async fn defer_registration(&mut self, request: &Value) {
+    assert_eq!(request[2], "BootNotification");
+    self
+      .reply(
+        request,
+        json!({"status": "Pending", "currentTime": NOW, "interval": 60}),
+      )
+      .await;
+    self
+      .expect_registration(BootRegistrationStatus::Pending)
+      .await;
+  }
+
   /// Replies to a CALL and checks the receipt against its action and wire ID.
   async fn exchange(
     &mut self,
@@ -5667,6 +5681,178 @@ async fn check_trigger_behind_queued_start(protocol: OcppVersion) {
 }
 
 #[tokio::test]
+async fn failed_identity_change_preserves_established_service() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for already_pending in [true, false] {
+      let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let address = listener.local_addr().unwrap();
+      let settings = |firmware: &str| {
+        SimulatorSettings::builder()
+          .protocol(protocol)
+          .connection(format!("ws://{address}/ocpp"), "CP-TEST")
+          .identity("Vendor", "Model", firmware)
+      };
+      let mut peer = Csms::connect_on(listener, settings("A"), 2).await;
+      if already_pending {
+        let _boot = peer.handle.boot().unwrap();
+        let request = peer.frame().await;
+        peer.defer_registration(&request).await;
+      }
+      peer.handle.disconnect().unwrap().wait().await.unwrap();
+      let mut attempt = peer
+        .handle
+        .connect_with(settings("B").build().unwrap())
+        .unwrap();
+      let _socket = Csms::accept_with_extra_header(
+        &peer.listener,
+        protocol,
+        Some(SECOND_ACCEPT),
+      )
+      .await;
+      let failure = wait_operation(&mut attempt).await.unwrap_err();
+      assert_eq!(failure.kind(), ErrorKind::Protocol);
+      assert!(failure.was_applied());
+
+      let mut retry = peer
+        .handle
+        .connect_with(settings("A").build().unwrap())
+        .unwrap();
+      peer.socket = Csms::accept(&peer.listener, protocol).await;
+      wait_operation(&mut retry).await.unwrap();
+      if !already_pending {
+        assert_eq!(
+          peer.handle.observations().snapshot().registration,
+          Some(BootRegistrationStatus::Accepted)
+        );
+        let _boot = peer.handle.boot().unwrap();
+        let request = peer.frame().await;
+        peer.defer_registration(&request).await;
+      }
+      let snapshot = peer.handle.observations().snapshot();
+      assert_eq!(snapshot.registration, Some(BootRegistrationStatus::Pending));
+      peer.expect_reservation("Accepted").await;
+      assert_eq!(
+        snapshot.connectors[&1].status,
+        ocppsim::ConnectorStatus::Available
+      );
+      peer.finish().await;
+    }
+  }
+}
+
+#[tokio::test]
+async fn repeat_boot_service_is_independent_of_reconnect_timing() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for retry_due in [false, true] {
+      let mut peer = Csms::connect(protocol, 2).await;
+      let mut boot = peer.handle.boot().unwrap();
+      let request = peer.frame().await;
+      peer.defer_registration(&request).await;
+      let error = wait_operation(&mut boot).await.unwrap_err();
+      assert_eq!(error.rejection_status(), Some(RejectionStatus::Pending));
+      peer.handle.disconnect().unwrap().wait().await.unwrap();
+
+      // The retry can be scheduled by either the ticker or the handshake.
+      if !retry_due {
+        reconnect(&mut peer).await;
+        let waiting = peer.handle.observations().snapshot();
+        assert_eq!(waiting.registration, Some(BootRegistrationStatus::Pending));
+        assert_eq!(
+          waiting.connectors[&1].status,
+          ocppsim::ConnectorStatus::Available
+        );
+      }
+      tokio::time::pause();
+      tokio::time::advance(Duration::from_secs(61)).await;
+      tokio::time::resume();
+      if retry_due {
+        reconnect(&mut peer).await;
+      }
+      let retry = peer.frame().await;
+      peer.defer_registration(&retry).await;
+      peer.expect_reservation("Accepted").await;
+      peer.finish().await;
+    }
+  }
+}
+
+#[tokio::test]
+async fn interrupted_repeat_boot_preserves_service_for_the_same_identity() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for changed in [false, true] {
+      let mut peer = Csms::connect(protocol, 2).await;
+      let _boot = peer.handle.boot().unwrap();
+      peer.call("BootNotification").await;
+      peer.handle.disconnect().unwrap().wait().await.unwrap();
+      assert_eq!(peer.handle.observations().snapshot().registration, None);
+      let retry = if changed {
+        let settings = SimulatorSettings::builder().protocol(protocol);
+        reconnect_with_new_firmware(&mut peer, settings).await
+      } else {
+        reconnect(&mut peer).await;
+        peer.call("BootNotification").await
+      };
+      peer.defer_registration(&retry).await;
+      peer
+        .expect_reservation(if changed { "Unavailable" } else { "Accepted" })
+        .await;
+      peer.finish().await;
+    }
+  }
+}
+
+#[tokio::test]
+async fn shutdown_removes_the_initial_registration_restriction() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let settings = SimulatorSettings::builder().protocol(protocol);
+    let mut peer = Csms::open_on(listener, settings, 2).await;
+    let request = peer.frame().await;
+    peer.defer_registration(&request).await;
+    let observations = peer.handle.observations().clone();
+    assert_eq!(
+      observations.snapshot().connectors[&1].status,
+      ocppsim::ConnectorStatus::Unavailable
+    );
+    peer.finish().await;
+    assert_eq!(
+      observations.snapshot().connectors[&1].status,
+      ocppsim::ConnectorStatus::Available
+    );
+  }
+}
+
+#[tokio::test]
+async fn shutdown_during_a_repeat_boot_preserves_local_service() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 2).await;
+    let observations = peer.handle.observations().clone();
+    let mut boot = peer.handle.boot().unwrap();
+    peer.call("BootNotification").await;
+    let (before, sequence) = observations.snapshot_with_sequence();
+    assert_eq!(
+      before.connectors[&1].status,
+      ocppsim::ConnectorStatus::Available
+    );
+    let events = peer.finish().await;
+    assert_eq!(
+      wait_operation(&mut boot).await.unwrap_err().kind(),
+      ErrorKind::Interrupted
+    );
+    let after = observations.snapshot();
+    assert_eq!(after.connection, ConnectionState::Shutdown);
+    assert_eq!(after.registration, None);
+    assert_eq!(after.connectors, before.connectors);
+    assert!(!events.iter().any(|event| event.sequence > sequence
+      && matches!(
+        event.kind,
+        EventKind::ConnectorChanged { .. }
+          | EventKind::ConnectionChanged(ConnectionState::Disconnected)
+      )));
+  }
+}
+
+#[tokio::test]
 async fn an_interrupted_boot_clears_registration_until_the_next_attempt() {
   let protocol = OcppVersion::V2_0_1;
   let mut peer = Csms::connect(protocol, 100).await;
@@ -7045,7 +7231,7 @@ async fn an_uncertain_stop_allows_retry_but_no_later_transaction_updates() {
 }
 
 #[tokio::test]
-async fn remote_stops_can_be_retried_after_queue_pressure() {
+async fn remote_stops_keep_their_place_even_when_the_queue_is_full() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     let mut peer = Csms::connect(protocol, 1).await;
     let (_, start) = peer.start_local_transaction(protocol).await;
@@ -7059,23 +7245,16 @@ async fn remote_stops_can_be_retried_after_queue_pressure() {
       )
     };
     let stop = json!({"transactionId": id});
-    let before = peer.handle.observations().snapshot().connectors[&1].status;
     let status = peer.call("StatusNotification").await;
     let mut heartbeat = peer.handle.heartbeat().unwrap();
     peer.wait_queued(heartbeat.id()).await;
     peer.send(json!([2, "stop", action, stop])).await;
-    assert_eq!(peer.response("stop").await["status"], "Rejected");
-    assert_eq!(
-      peer.handle.observations().snapshot().connectors[&1].status,
-      before
-    );
+    assert_eq!(peer.response("stop").await["status"], "Accepted");
 
     peer.reply_background(&status).await;
     let request = peer.call("Heartbeat").await;
     peer.reply_background(&request).await;
     wait_operation(&mut heartbeat).await.unwrap();
-    peer.send(json!([2, "retry", action, stop])).await;
-    assert_eq!(peer.response("retry").await["status"], "Accepted");
     let ended = peer.call(report).await;
     if protocol == OcppVersion::V1_6 {
       assert_eq!(ended[3]["transactionId"], id);
@@ -7084,6 +7263,167 @@ async fn remote_stops_can_be_retried_after_queue_pressure() {
       assert_eq!(ended[3]["transactionInfo"]["transactionId"], id);
     }
     peer.reply(&ended, json!({})).await;
+    peer.finish().await;
+  }
+}
+
+#[tokio::test]
+async fn reconnect_preserves_an_accepted_stop_and_its_original_sample() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for shared in [false, true] {
+      let mut peer = Csms::connect(protocol, 1).await;
+      let (_, start) = peer.start_local_transaction(protocol).await;
+      let (action, id) = if protocol == OcppVersion::V1_6 {
+        ("RemoteStopTransaction", json!(42))
+      } else {
+        (
+          "RequestStopTransaction",
+          start[3]["transactionInfo"]["transactionId"].clone(),
+        )
+      };
+      let _blocked = peer.call("StatusNotification").await;
+      peer.update_energy(120).await;
+      let mut queued = if shared {
+        peer.handle.stop_transaction(1, None).unwrap()
+      } else {
+        peer.handle.heartbeat().unwrap()
+      };
+      peer.wait_queued(queued.id()).await;
+      for message in ["stop", "duplicate"] {
+        peer
+          .send(json!([2, message, action, {"transactionId":id}]))
+          .await;
+        assert_eq!(peer.response(message).await["status"], "Accepted");
+      }
+      peer.handle.disconnect().unwrap().wait().await.unwrap();
+      assert_eq!(
+        queued.wait().await.unwrap_err().delivery(),
+        Delivery::NotSent
+      );
+      let mut offline = peer.handle.stop_transaction(1, None).unwrap();
+      let error = offline.wait().await.unwrap_err();
+      assert_eq!(error.kind(), ErrorKind::Unavailable);
+      assert!(!error.was_applied());
+      peer.update_energy(240).await;
+      reconnect(&mut peer).await;
+      let end = peer.frame().await;
+      if protocol == OcppVersion::V1_6 {
+        assert_eq!(end[2], "StopTransaction");
+        assert_eq!(end[3]["transactionId"], id);
+        assert_eq!(end[3]["meterStop"], 120);
+        assert_eq!(end[3]["reason"], if shared { "Local" } else { "Remote" });
+      } else {
+        assert_eq!(end[2], "TransactionEvent");
+        assert_eq!(end[3]["eventType"], "Ended");
+        assert_eq!(end[3]["transactionInfo"]["transactionId"], id);
+        assert_eq!(end[3]["seqNo"], 2);
+        assert!(end[3].get("offline").is_none());
+        assert_eq!(end[3]["meterValue"][0]["sampledValue"][0]["value"], 120);
+        assert_eq!(
+          end[3]["triggerReason"],
+          if shared {
+            "StopAuthorized"
+          } else {
+            "RemoteStop"
+          }
+        );
+      }
+      peer.reply(&end, json!({})).await;
+      let status = if protocol == OcppVersion::V1_6 {
+        "Finishing"
+      } else {
+        "Occupied"
+      };
+      peer.expect_status_report(status).await;
+      assert!(
+        peer.handle.observations().snapshot().connectors[&1]
+          .transaction
+          .is_none()
+      );
+      peer.finish().await;
+    }
+  }
+}
+
+#[tokio::test]
+async fn reconnect_keeps_transaction_samples_before_an_accepted_stop() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let legacy = protocol == OcppVersion::V1_6;
+    let mut peer = Csms::connect(protocol, if legacy { 1 } else { 2 }).await;
+    let (_, start) = peer.start_local_transaction(protocol).await;
+    let _held = peer.call("StatusNotification").await;
+    peer.update_energy(110).await;
+    let mut meter = peer
+      .handle
+      .send_meter(1, Measurand::EnergyActiveImportRegister)
+      .unwrap();
+    peer.wait_queued(meter.id()).await;
+    let (action, id) = if legacy {
+      ("RemoteStopTransaction", json!(42))
+    } else {
+      peer
+        .send(json!([2, "sample", "TriggerMessage", {
+          "requestedMessage":"TransactionEvent", "evse":{"id":1}
+        }]))
+        .await;
+      assert_eq!(peer.response("sample").await["status"], "Accepted");
+      (
+        "RequestStopTransaction",
+        start[3]["transactionInfo"]["transactionId"].clone(),
+      )
+    };
+    peer.update_energy(120).await;
+    peer
+      .send(json!([2, "end", action, {"transactionId":id}]))
+      .await;
+    assert_eq!(peer.response("end").await["status"], "Accepted");
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    assert_eq!(
+      meter.wait().await.unwrap_err().delivery(),
+      Delivery::NotSent
+    );
+    peer.update_energy(240).await;
+    reconnect(&mut peer).await;
+
+    let sample = peer.frame().await;
+    let value = &sample[3]["meterValue"][0]["sampledValue"][0]["value"];
+    if legacy {
+      assert_eq!(sample[2], "MeterValues");
+      assert_eq!(sample[3]["transactionId"], id);
+      assert_eq!(value, "110");
+    } else {
+      assert_eq!(sample[3]["eventType"], "Updated");
+      assert_eq!(sample[3]["seqNo"], 2);
+      assert!(sample[3].get("offline").is_none());
+      assert_eq!(value, 110);
+    }
+    // A lost reply must not duplicate the attempted sample or erase
+    // its still unwritten successors.
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    reconnect(&mut peer).await;
+    if !legacy {
+      let trigger = peer.frame().await;
+      assert_eq!(trigger[3]["triggerReason"], "Trigger");
+      assert_eq!(trigger[3]["seqNo"], 3);
+      assert!(trigger[3].get("offline").is_none());
+      assert_eq!(trigger[3]["meterValue"][0]["sampledValue"][0]["value"], 120);
+      peer.reply(&trigger, json!({})).await;
+    }
+    let end = peer.frame().await;
+    if legacy {
+      assert_eq!(end[2], "StopTransaction");
+      assert_eq!(end[3]["transactionId"], id);
+      assert_eq!(end[3]["meterStop"], 120);
+    } else {
+      assert_eq!(end[3]["eventType"], "Ended");
+      assert_eq!(end[3]["seqNo"], 4);
+      assert!(end[3].get("offline").is_none());
+      assert_eq!(end[3]["transactionInfo"]["transactionId"], id);
+    }
+    peer.reply(&end, json!({})).await;
+    peer
+      .expect_status_report(if legacy { "Finishing" } else { "Occupied" })
+      .await;
     peer.finish().await;
   }
 }
@@ -8440,6 +8780,32 @@ async fn a_queued_end_closes_only_the_transaction_sample() {
     );
     peer.reply(&update, json!({})).await;
     peer.finish().await;
+  }
+}
+
+#[tokio::test]
+async fn duplicate_stops_keep_their_error_when_the_queue_is_full() {
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    for limit in [1, 2] {
+      let mut peer = Csms::connect(protocol, limit).await;
+      let _ = peer.start_local_transaction(protocol).await;
+      let held = peer.call("StatusNotification").await;
+      let mut stop = peer.handle.stop_transaction(1, None).unwrap();
+      peer.wait_queued(stop.id()).await;
+      let mut duplicate = peer.handle.stop_transaction(1, None).unwrap();
+      let error = wait_operation(&mut duplicate).await.unwrap_err();
+      assert_eq!(error.kind(), ErrorKind::Unavailable);
+      assert_eq!(error.delivery(), Delivery::NotSent);
+      assert!(!error.was_applied());
+      peer.acknowledge_status(&held).await;
+      let end = peer.frame().await;
+      assert_eq!(end[3]["eventType"], "Ended");
+      peer.reply(&end, json!({})).await;
+      wait_operation(&mut stop).await.unwrap();
+      peer.expect_status_report("Occupied").await;
+      peer.expect_heartbeat_next().await;
+      peer.finish().await;
+    }
   }
 }
 

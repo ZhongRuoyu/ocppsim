@@ -4,20 +4,21 @@ use super::super::connector::{AvailabilityScope, OperationalStatus};
 use super::super::support::payload_integer;
 use super::super::types::{ProfileScope, StoredChargingProfile};
 use super::super::{
-  ChargingRateUnit, ConnectorStatus, Engine, OcppVersion, PendingContext,
-  ResponseStatus, Result, Value, anyhow,
+  ChargingRateUnit, ConnectorPhase, ConnectorState, ConnectorStatus, Engine,
+  OcppVersion, PendingContext, ResponseStatus, Result, Value, anyhow,
 };
 use super::profile::{ProfileError, parse_profile};
 use super::request::{AvailabilityRequest, ConnectorTarget};
 
 impl Engine {
-  /// Rejects a stop that cannot be queued without closing the connection.
+  /// Accepts an online stop for a matching transaction.
   pub(super) fn request_remote_stop(
     &mut self,
     connector: Option<u16>,
   ) -> ResponseStatus {
     if self.post_boot_ocpp_requests_allowed()
       && let Some(connector) = connector
+      && !self.has_local_only_transaction(connector)
       && self.stop_transaction(connector, None, true, true).is_ok()
     {
       ResponseStatus::Accepted
@@ -35,54 +36,93 @@ impl Engine {
       return Ok(ResponseStatus::Rejected);
     };
     let (targets, scope) = match request.target {
-      ConnectorTarget::All => {
-        let scope = if self.config.protocol == OcppVersion::V1_6 {
-          if target_status == OperationalStatus::Operative {
-            self.station_availability = target_status;
-          }
+      ConnectorTarget::All => (
+        1..=self.config.connectors,
+        if self.config.protocol == OcppVersion::V1_6 {
           AvailabilityScope::All
         } else {
-          self.station_availability = target_status;
           AvailabilityScope::Station
-        };
-        (1..=self.config.connectors, scope)
-      }
+        },
+      ),
       ConnectorTarget::One(id, scope) if self.connectors.contains_key(&id) => {
         (id..=id, scope)
       }
       _ => return Ok(ResponseStatus::Rejected),
     };
 
-    // G04 considers the whole station operative if it can still charge.
+    // G04 considers service across all EVSEs, including temporary outages.
     // Decide before changing even the first idle EVSE.
     let inoperative = target_status == OperationalStatus::Inoperative;
+    let station = matches!(request.target, ConnectorTarget::All);
+    let controller = station && scope == AvailabilityScope::All;
     let station_down = (scope == AvailabilityScope::Station).then(|| {
       self
         .connectors
-        .values()
-        .all(|state| state.inoperative_at(scope))
+        .iter()
+        .all(|(&id, state)| self.service_status(id, state).out_of_service())
     });
-    let mut active = false;
+    let active = self
+      .connectors
+      .range(targets.clone())
+      .any(|(_, state)| state.transaction.is_some());
+    // In 1.6 suspension preserves occupied phases. A station request
+    // can schedule a change for an occupied sibling. Without a transaction
+    // to schedule against, decline a change that cannot take effect.
+    let full = self.status_backlog_full();
+    let occupied = |state: &ConnectorState| {
+      full
+        && scope == AvailabilityScope::All
+        && state.phase() != ConnectorPhase::Available
+        && state.status() != ConnectorStatus::Reserved
+    };
+    if !active {
+      let blocked = if inoperative {
+        full
+          && self
+            .connectors
+            .range(targets.clone())
+            .any(|(_, state)| occupied(state) && !state.inoperative_at(scope))
+      } else {
+        self.connectors.range(targets.clone()).any(|(&id, state)| {
+          (full || self.status_trigger_waiting(id))
+            && station_down.unwrap_or_else(|| state.inoperative_at(scope))
+        }) || (controller
+          && (full || self.status_trigger_waiting(0))
+          && self.controller.status().out_of_service())
+      };
+      if blocked {
+        return Ok(ResponseStatus::Rejected);
+      }
+    }
+    if station && (!controller || !inoperative) {
+      self.station_availability = target_status;
+    }
     let mut scheduled = false;
     let mut changed = Vec::new();
     for connector in targets {
-      let state = self.connector_mut(connector)?;
-      let busy = state.transaction.is_some();
-      active |= busy;
-      let down = station_down.unwrap_or_else(|| state.inoperative_at(scope));
-      let defer = busy && down != inoperative;
-      scheduled |= defer;
-      let previous = state.status();
-      state.request_availability(scope, target_status, defer);
-      if state.status() != previous {
+      let previous = self.status_for_report(connector)?;
+      // A station request can cover a busy sibling. Preserve its
+      // response while the idle target finishes its earlier sample.
+      let waiting =
+        active && !inoperative && self.status_trigger_waiting(connector);
+      self.update_service(connector, |state| {
+        let down = station_down.unwrap_or_else(|| state.inoperative_at(scope));
+        let defer = (state.transaction.is_some() || occupied(state))
+          && down != inoperative;
+        scheduled |= defer;
+        state.request_availability(
+          scope,
+          target_status,
+          defer || (waiting && state.transaction.is_none()),
+        );
+      })?;
+      if self.status_for_report(connector)? != previous {
         changed.push(connector);
       }
     }
 
     // A station-wide 2.x request never addresses the 1.6 main controller.
-    if self.config.protocol == OcppVersion::V1_6
-      && matches!(request.target, ConnectorTarget::All)
-    {
+    if controller {
       let previous = self.controller.status();
       let defer = active && previous.out_of_service() != inoperative;
       scheduled |= defer;
@@ -131,13 +171,13 @@ impl Engine {
     let mut refusal = None;
     for (&id, state) in self.connectors.range(targets) {
       // A connector can still be occupied after its transaction ends.
-      let reason = match state.status() {
+      let reason = match self.service_status(id, state) {
         ConnectorStatus::Faulted => ResponseStatus::Faulted,
         ConnectorStatus::Unavailable => ResponseStatus::Unavailable,
         ConnectorStatus::Available
           if state.transaction.is_none() && !self.remote_start_pending(id) =>
         {
-          self.connector_mut(id)?.reserve(reservation_id);
+          self.update_service(id, |state| state.reserve(reservation_id))?;
           self.enqueue_status_notification(id)?;
           self.emit_snapshot();
           return Ok(ResponseStatus::Accepted);
@@ -162,7 +202,7 @@ impl Engine {
       return Ok(ResponseStatus::Rejected);
     };
 
-    if self.connector_mut(connector)?.release_reservation() {
+    if self.update_service(connector, ConnectorState::release_reservation)? {
       self.enqueue_reservation_release(connector)?;
     }
     self.emit_snapshot();
@@ -267,6 +307,20 @@ impl Engine {
     } else if self.validate_connector_limit(&profile).is_err()
       || (scope == ProfileScope::Default
         && self.default_scope_conflicts(&profile))
+    {
+      return Ok(ResponseStatus::Rejected);
+    }
+    // Moving a 1.6 profile can also resume a session on its old target.
+    if self.config.protocol == OcppVersion::V1_6
+      && (self.status_backlog_full()
+        || self.unsent_status_triggers.keys().any(|&id| {
+          id != 0
+            && self.trigger_protected(id)
+            && self.connectors[&id].transaction.is_some()
+            && (requested_connector == 0
+              || requested_connector == id
+              || self.governing_profiles(id).any(profile.replacements()))
+        }))
     {
       return Ok(ResponseStatus::Rejected);
     }
@@ -392,12 +446,7 @@ impl Engine {
   ) {
     let connector = profile.target;
     let scope = profile.scope;
-    let profile_id = profile.id;
-    let replaces = |stored: &StoredChargingProfile| {
-      (profile_id.is_some() && stored.id == profile_id)
-        || (stored.target == connector && stored.scope == scope)
-    };
-    self.update_charging_limits(replaces, |station| {
+    self.update_charging_limits(profile.replacements(), |station| {
       if let Some(id) = profile.id {
         station.remove_profiles_matching(|existing| existing.id == Some(id));
       }
@@ -469,10 +518,8 @@ impl Engine {
     // A local override can leave the phase out of sync with the schedule.
     // Reapply an edited governing profile even if its replacement has the
     // same limit. Edits to hidden defaults leave the active phase alone.
-    let affected = |station: &Self, id| {
-      station.station_max_profile.as_ref().is_some_and(&touches)
-        || station.connector_profile(id).is_some_and(&touches)
-    };
+    let affected =
+      |station: &Self, id| station.governing_profiles(id).any(&touches);
     let previous: Vec<_> = self
       .connectors
       .iter()
@@ -498,6 +545,17 @@ impl Engine {
       self.emit_snapshot();
     }
     result
+  }
+
+  /// Returns the profiles currently governing this connector's limit.
+  fn governing_profiles(
+    &self,
+    connector: u16,
+  ) -> impl Iterator<Item = &StoredChargingProfile> {
+    self
+      .station_max_profile
+      .iter()
+      .chain(self.connector_profile(connector))
   }
 
   /// Resolves a transaction override or the highest applicable default.

@@ -8,11 +8,11 @@ use super::super::types::{
   Authorization, StopState, StoredChargingProfile, TransactionIdV1_6,
 };
 use super::super::{
-  ConnectorStatus, Engine, IdTokenType, LogLevel, OcppVersion, OutgoingAction,
-  PendingContext, QueuedCall, REDACTED_SENSITIVE_VALUE, Result, StopReason,
-  TransactionEventRequest, TransactionState, TransactionTriggerReason,
-  TxEventType, anyhow, map_stop_reason_v1_6, map_stop_reason_v2_x,
-  now_timestamp, validate_outbound_id_token,
+  ConnectorPhase, ConnectorStatus, Engine, IdTokenType, LogLevel, OcppVersion,
+  OutgoingAction, PendingContext, QueuedCall, REDACTED_SENSITIVE_VALUE, Result,
+  StopReason, TransactionEventRequest, TransactionState,
+  TransactionTriggerReason, TxEventType, anyhow, map_stop_reason_v1_6,
+  map_stop_reason_v2_x, now_timestamp, validate_outbound_id_token,
 };
 
 impl Engine {
@@ -68,9 +68,14 @@ impl Engine {
   ) -> Result<()> {
     self.validate_start_connector(connector)?;
     self.validate_transaction_id_token(&id_token)?;
+    if is_connected && !remote_start {
+      self.ensure_status_capacity(Some(connector))?;
+    }
 
     let start_protocol = self.config.protocol;
-    if is_connected {
+    // OCPP 1.6 reserves a remote start at request admission. An
+    // intervening remote stop must not consume the Authorize slot.
+    if is_connected && !(remote_start && start_protocol == OcppVersion::V1_6) {
       let action = match start_protocol {
         OcppVersion::V1_6 => OutgoingAction::StartTransaction.as_str(),
         OcppVersion::V2_0_1 | OcppVersion::V2_1 => {
@@ -176,14 +181,15 @@ impl Engine {
           meter_start,
           timestamp: &timestamp,
         });
-        self.try_enqueue_call(
+        self.enqueue_reserved_call(
           OutgoingAction::StartTransaction.as_str(),
           payload,
           PendingContext::StartTxV1_6 {
             connector,
             local_tx_id,
           },
-        )
+        );
+        Ok(())
       }
       OcppVersion::V2_0_1 | OcppVersion::V2_1 => {
         let trigger_reason = if remote_start {
@@ -203,29 +209,40 @@ impl Engine {
     }
   }
 
-  /// Restores an accepted remote start before later events can pass it.
-  ///
-  /// A reconnect can reduce the queue limit. Keep each original sample
-  /// and token until a slot opens, unless the session ended offline.
-  pub(in crate::simulator) fn restore_remote_starts(&mut self) {
-    while self.has_outbound_queue_capacity(1)
-      && let Some(call) = self.retained_remote_starts.pop_front()
-    {
-      let PendingContext::TxEvent {
-        connector,
-        local_tx_id,
-        seq_no,
-        ..
-      } = call.context
-      else {
-        unreachable!("retained remote start must be a transaction event");
-      };
-      if let Ok(tx) = self.transaction_mut(connector, local_tx_id) {
-        // A trigger may have passed the sample whose slot this update took.
-        // Keep the original payload without reissuing an attempted number.
-        tx.seq_no = tx.seq_no.max(tx.highest_attempted_seq_no).max(seq_no);
-        self.queue.push_back(call);
+  /// Reconciliation supplies the surviving reports. Restore their places
+  /// and transaction order ahead of work queued during registration.
+  pub(super) fn admit_recovered_calls(&mut self) {
+    let reserved = self
+      .retained_calls
+      .iter()
+      .rposition(|c| c.remote_stop)
+      .map_or(0, |last| last + 1);
+    let before = self.queue.len();
+    self.restore_retained_calls(reserved);
+    self.queue.rotate_right(self.queue.len() - before);
+    self.enqueue_deferred_status_notifications();
+  }
+
+  /// Restores unwritten calls in order, even after a queue limit reduction.
+  /// Only a reserved end and the prefix it depends on can bypass the limit.
+  pub(in crate::simulator) fn restore_retained_calls(
+    &mut self,
+    reserved: usize,
+  ) {
+    for index in 0..self.retained_calls.len() {
+      if index >= reserved && !self.has_outbound_queue_capacity(1) {
+        break;
       }
+      let mut call = self.retained_calls.pop_front().expect("retained call");
+      if let PendingContext::StatusNotification { report, .. } = call.context {
+        // A status slot survives only if the same occurrence is still
+        // due. A new offline state takes its own place in the backlog.
+        let Some(status) = self.admit_deferred_status(report.sequence) else {
+          continue;
+        };
+        call = status;
+      }
+      self.insert_queued_call(self.queue.len(), call);
     }
   }
 
@@ -298,25 +315,99 @@ impl Engine {
     connector: u16,
     reason: Option<&str>,
     remote_stop: bool,
-    is_connected: bool,
+    report: bool,
   ) -> Result<()> {
-    let state = self.connector_ref(connector)?;
-    let Some(transaction) = state.transaction.as_ref() else {
+    let Some(transaction) = self.connector_ref(connector)?.transaction.as_ref()
+    else {
       return Err(anyhow!("No active transaction on connector {connector}."));
     };
     let local_tx_id = transaction.local_id;
-    if !is_connected {
+    let target = Some((connector, local_tx_id));
+    if report {
+      // Share the first attempt. Only an unwritten end can be replayed,
+      // including when the CSMS adopts a stop queued by a local caller.
+      if remote_stop {
+        if self
+          .pending
+          .as_ref()
+          .is_some_and(|pending| pending.call.context.stop_target() == target)
+        {
+          return Ok(());
+        }
+        if let Some(index) = self.queued_stop_index(connector, local_tx_id) {
+          self.queue[index].remote_stop = true;
+          return Ok(());
+        }
+      }
+      if self.config.protocol == OcppVersion::V1_6 {
+        if transaction.v1_6_transaction_id == TransactionIdV1_6::Unavailable {
+          return Err(anyhow!(
+            "Transaction on connector {connector} has no CSMS transaction ID \
+             or pending StartTransaction request."
+          ));
+        }
+      } else {
+        self.ensure_transaction_can_queue_event(
+          connector,
+          local_tx_id,
+          TxEventType::Ended,
+        )?;
+      }
+    } else if self.transaction_end_pending(connector, local_tx_id) {
+      return Err(
+        crate::OperationError::new(
+          crate::ErrorKind::Unavailable,
+          "A remote stop is waiting for reconnection.",
+        )
+        .into(),
+      );
+    }
+    if report && remote_stop {
+      if transaction.remote_start_queued()
+        && let Some(index) = self
+          .retained_calls
+          .iter()
+          .position(|call| call.context.transaction_target() == target)
+      {
+        self.restore_retained_calls(index + 1);
+      }
+      // A failed end can replenish one report on every retry. Drain
+      // that much plus one whenever earlier work is waiting, including
+      // while the restoration itself still needs to reach the wire.
+      for _ in 0..2 {
+        self.admit_oldest_status();
+      }
+    } else if self.connected {
+      // Even a local-only stop can change status on a live connection.
+      self.ensure_status_capacity(Some(connector))?;
+    }
+    if !report {
       return self.stop_transaction_offline(connector, local_tx_id);
     }
-    let v1_6_tx_id = transaction.v1_6_transaction_id;
-    let token = transaction.id_token.clone();
+    self.enqueue_stop(connector, local_tx_id, reason, remote_stop)
+  }
 
+  /// Queues an eligible stop. A denial settles an existing start and
+  /// therefore needs no admission against the local status budget.
+  pub(super) fn enqueue_stop(
+    &mut self,
+    connector: u16,
+    local_tx_id: u64,
+    reason: Option<&str>,
+    remote_stop: bool,
+  ) -> Result<()> {
+    if !remote_stop {
+      let action = if self.config.protocol == OcppVersion::V1_6 {
+        OutgoingAction::StopTransaction
+      } else {
+        OutgoingAction::TransactionEvent
+      };
+      self.ensure_outbound_queue_capacity(action.as_str())?;
+    }
     match self.config.protocol {
       OcppVersion::V1_6 => self.stop_transaction_v1_6(
         connector,
         local_tx_id,
-        v1_6_tx_id,
-        token.as_str(),
         reason,
         remote_stop,
       )?,
@@ -327,17 +418,49 @@ impl Engine {
         remote_stop,
       )?,
     }
+    if remote_stop {
+      self.queue.back_mut().expect("queued stop").remote_stop = true;
+    }
+    // Accept and reserve a matching retry immediately. A 1.6 stop
+    // would otherwise hide the rollback behind another provisional
+    // Finishing before a waiting trigger could sample it.
+    if remote_stop
+      && self.config.protocol == OcppVersion::V1_6
+      && self.status_trigger_waiting(connector)
+    {
+      let tx = self.transaction_mut(connector, local_tx_id)?;
+      if tx.stop == StopState::Idle {
+        tx.stop = StopState::Queued;
+      }
+    } else {
+      self.begin_stop(connector, local_tx_id, remote_stop)?;
+    }
+    self.log_transaction_stopped(connector);
+    self.emit_runtime_state();
+    Ok(())
+  }
+
+  /// Applies the provisional indication at the point the stop takes effect.
+  fn begin_stop(
+    &mut self,
+    connector: u16,
+    local_tx_id: u64,
+    remote_stop: bool,
+  ) -> Result<()> {
     let state = self.connector_mut(connector)?;
     let previous = state.status();
     state.begin_stop();
     let status = state.status();
     if previous != status {
-      let stop = self.pending_status(connector, previous, status);
-      self.transaction_mut(connector, local_tx_id)?.stop_status = stop;
+      let mut stop = self.pending_status(connector, previous, status);
+      if let Some(pending) = &mut stop {
+        pending.reserved = remote_stop;
+      }
+      self.update_transaction_statuses(connector, local_tx_id, |tx| {
+        tx.stop_status = stop;
+      })?;
       self.reconcile_status(connector);
     }
-    self.log_transaction_stopped(connector);
-    self.emit_runtime_state();
     Ok(())
   }
 
@@ -359,60 +482,40 @@ impl Engine {
     &mut self,
     connector: u16,
     local_tx_id: u64,
-    v1_6_tx_id: TransactionIdV1_6,
-    token: &str,
     reason: Option<&str>,
     remote_stop: bool,
   ) -> Result<()> {
-    self.ensure_outbound_queue_capacity(
-      OutgoingAction::StopTransaction.as_str(),
-    )?;
     let connector_state = self.connector_ref(connector)?;
-    if v1_6_tx_id == TransactionIdV1_6::Unavailable {
-      return Err(anyhow!(
-        "Transaction on connector {connector} has no CSMS transaction ID \
-        or pending StartTransaction request."
-      ));
-    }
+    let transaction = connector_state
+      .transaction
+      .as_ref()
+      .expect("validated stop");
     // The queued snapshot preserves the stop time and meter reading. Its
     // temporary unknown ID is replaced before transmission after start ACK.
-    let tx_id = v1_6_tx_id.assigned().unwrap_or(-1);
+    let tx_id = transaction.v1_6_transaction_id.assigned().unwrap_or(-1);
     let timestamp = now_timestamp();
-    let stop_reason =
-      if connector_state
-        .transaction
-        .as_ref()
-        .is_some_and(|transaction| {
-          transaction.authorization == Authorization::Denied
-        })
-      {
-        StopReason::DeAuthorized
-      } else {
-        map_stop_reason_v1_6(reason, remote_stop)
-      };
+    let stop_reason = if transaction.authorization == Authorization::Denied {
+      StopReason::DeAuthorized
+    } else {
+      map_stop_reason_v1_6(reason, remote_stop)
+    };
     let reason_str =
       stop_reason.as_v1_6().unwrap_or(StopReason::Local.as_str());
     let payload = to_value(&StopTransactionV1_6Request {
       transaction_id: tx_id,
       timestamp: &timestamp,
       meter_stop: connector_state.meter_values.energy_wh(),
-      id_tag: token,
+      id_tag: &transaction.id_token,
       reason: reason_str,
     });
-    if !self.enqueue_call(
+    self.enqueue_reserved_call(
       OutgoingAction::StopTransaction.as_str(),
       payload,
       PendingContext::StopTxV1_6 {
         connector,
         local_tx_id,
       },
-    ) {
-      return Err(anyhow!(
-        "Outbound OCPP queue limit {} reached; cannot queue \
-        StopTransaction request.",
-        self.config.outbound_queue_limit
-      ));
-    }
+    );
     Ok(())
   }
 
@@ -442,15 +545,42 @@ impl Engine {
     })
   }
 
-  /// Includes both a queued end and one already awaiting its response.
+  /// Skips unrelated stops while still matching the exact session when
+  /// a connector has a queued end.
+  fn queued_stop_index(
+    &self,
+    connector: u16,
+    local_tx_id: u64,
+  ) -> Option<usize> {
+    if !self.waiting_status_triggers.has_stop(connector) {
+      return None;
+    }
+    self.queue.iter().position(|call| {
+      #[cfg(test)]
+      {
+        let count = &self.waiting_status_triggers.stop_candidates;
+        count.set(count.get() + 1);
+      }
+      call.context.stop_target() == Some((connector, local_tx_id))
+    })
+  }
+
+  /// Includes retained, queued and already submitted ends.
   pub(in crate::simulator) fn transaction_end_pending(
     &self,
     connector: u16,
     local_tx_id: u64,
   ) -> bool {
+    let target = Some((connector, local_tx_id));
     self
-      .outstanding_calls()
-      .any(|call| call.context.stop_target() == Some((connector, local_tx_id)))
+      .pending
+      .as_ref()
+      .is_some_and(|pending| pending.call.context.stop_target() == target)
+      || self.queued_stop_index(connector, local_tx_id).is_some()
+      || self
+        .retained_calls
+        .iter()
+        .any(|call| call.context.stop_target() == target)
   }
 
   /// Resolves transaction-dependent payloads and checks session identity.
@@ -484,11 +614,23 @@ impl Engine {
     Ok(())
   }
 
-  /// Retains sequence and credential evidence even if the flush fails.
+  /// Activates a deferred stop or records event evidence before flushing.
   pub(in crate::simulator) fn record_transaction_write(
     &mut self,
     context: &PendingContext,
   ) {
+    if let PendingContext::StopTxV1_6 {
+      connector,
+      local_tx_id,
+    } = *context
+      && self
+        .transaction_mut(connector, local_tx_id)
+        .is_ok_and(|tx| tx.stop == StopState::Queued)
+    {
+      self
+        .begin_stop(connector, local_tx_id, true)
+        .expect("session checked before submission");
+    }
     if let PendingContext::TxEvent {
       connector,
       local_tx_id,
@@ -586,23 +728,19 @@ impl Engine {
     change: ConnectorChange,
     is_connected: bool,
   ) -> Result<()> {
-    let registered = is_connected && self.post_boot_ocpp_requests_allowed();
-    if registered {
-      self.ensure_operation_capacity(
-        OutgoingAction::StatusNotification.as_str(),
-      )?;
-    }
     let previous = self.status_for_report(connector)?;
-    let status = if connector == 0 && self.config.protocol == OcppVersion::V1_6
-    {
+    let registered = is_connected && self.post_boot_ocpp_requests_allowed();
+    let protocol = self.config.protocol;
+    let controller = if connector == 0 && protocol == OcppVersion::V1_6 {
+      let mut controller = self.controller;
       match change {
         ConnectorChange::Status(status)
           if ConnectorStatus::CONTROLLER_V1_6.contains(&status) =>
         {
-          self.controller.set_local_status(status);
+          controller.set_local_status(status);
         }
         ConnectorChange::Condition(condition) => {
-          self.controller.condition = condition;
+          controller.condition = condition;
         }
         _ => {
           return Err(anyhow!(
@@ -610,12 +748,39 @@ impl Engine {
           ));
         }
       }
-      self.controller.status()
+      Some(controller)
     } else {
-      let protocol = self.config.protocol;
-      let state = self.connector_mut(connector)?;
-      state.operate(change, protocol)?;
-      state.status()
+      self.connector_ref(connector)?.validate_change(change)?;
+      None
+    };
+    if is_connected {
+      self.ensure_status_capacity(Some(connector))?;
+    }
+    if registered {
+      self.ensure_operation_capacity(
+        OutgoingAction::StatusNotification.as_str(),
+      )?;
+    }
+    let status = if let Some(controller) = controller {
+      self.controller = controller;
+      controller.status()
+    } else {
+      self
+        .update_service(connector, |state| state.operate(change, protocol))?;
+      let state = self.connector_ref(connector)?;
+      let status = self.service_status(connector, state);
+      // OCPP 1.6 section 4.9 permits Finishing to go directly out of
+      // service (F8). From Preparing, report the actual unplug (B1)
+      // before the scheduled outage takes effect (A8).
+      if is_connected
+        && protocol == OcppVersion::V1_6
+        && previous == ConnectorStatus::Preparing
+        && state.phase() == ConnectorPhase::Available
+        && status == ConnectorStatus::Unavailable
+      {
+        self.defer_status_notification(connector, ConnectorStatus::Available);
+      }
+      status
     };
     self.mark_operation_applied();
     self.log(
@@ -625,7 +790,6 @@ impl Engine {
     // A registered operation owns a report even for a repeated assignment.
     // During registration its receipt is local, but visible changes still
     // need reporting once ordinary traffic is allowed.
-    let protocol = self.config.protocol;
     if registered {
       self.report_operator_status(connector, status);
     } else if is_connected

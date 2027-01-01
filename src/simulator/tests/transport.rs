@@ -240,7 +240,7 @@ use BlockedSink::{
 };
 
 #[derive(Debug)]
-enum BlockedSink {
+pub(super) enum BlockedSink {
   NotReady,
   ClosedOnReady,
   ClosedOnSend,
@@ -412,6 +412,42 @@ async fn readiness_and_flush_share_a_deadline_before_the_response_timer() {
     let error = start.wait().await.unwrap_err();
     assert_eq!(error.kind(), crate::ErrorKind::Timeout);
     assert_eq!(error.delivery(), crate::Delivery::Uncertain);
+  }
+}
+
+#[tokio::test]
+async fn shutdown_restores_suspended_connectors_alongside_start_rollback() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut sink = NotReady;
+    let (mut owner, observations, mut start) =
+      queued_start(protocol, &mut sink).await;
+    owner.simulator.config.outbound_queue_limit = 1;
+    super::backlog::fill_backlog(&mut owner.simulator, 1);
+    {
+      let send = owner.simulator.send_next_or_disconnect(&mut sink);
+      tokio::pin!(send);
+      assert!(futures_util::poll!(&mut send).is_pending());
+    }
+    let suspended = observations.snapshot();
+    assert!(suspended.connectors[&1].transaction.is_some());
+    assert_eq!(
+      suspended.connectors[&2].status,
+      ConnectorStatus::Unavailable
+    );
+
+    // Only connector 1 has a transaction to roll back. Connector 2
+    // must recover in the same publication, before the receipt resolves.
+    let (_, rollback) =
+      snapshot_at_next_event(&observations, async { drop(owner) }).await;
+    let error = start.wait().await.unwrap_err();
+    assert_eq!(error.delivery(), crate::Delivery::NotSent);
+    let shutdown = observations.snapshot();
+    assert_eq!(shutdown.connection, crate::ConnectionState::Shutdown);
+    for id in [1, 2] {
+      assert!(shutdown.connectors[&id].transaction.is_none());
+      assert_eq!(shutdown.connectors[&id].status, ConnectorStatus::Available);
+      assert_eq!(rollback.connectors[&id], shutdown.connectors[&id]);
+    }
   }
 }
 
