@@ -602,10 +602,11 @@ impl SimulatorHandle {
   /// The [start receipt](StartTransactionOperation::wait) retains
   /// the transaction and its assigned IDs even after it ends.
   /// The local transaction can be visible before the response arrives.
-  /// Disconnecting rolls back an unwritten start unless an accepted
-  /// remote stop requires its OCPP 2.x `Started` event.
-  /// In that case the local receipt is interrupted and the simulator
-  /// reports the start before the end on reconnection.
+  /// Disconnecting rolls back an unwritten start unless the simulator
+  /// accepted an OCPP 2.x remote start or stop for that transaction.
+  /// In that case the local receipt reports [`crate::Delivery::NotSent`]
+  /// and the simulator retains the original `Started` event for replay
+  /// before any updates or end.
   /// Once writing begins, a disconnect leaves the remote outcome uncertain.
   /// If the start rolls back, unsent requests that depend on it complete with
   /// [`ErrorKind::Interrupted`] and

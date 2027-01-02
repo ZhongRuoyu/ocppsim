@@ -1823,6 +1823,8 @@ impl Engine {
         self.rollback_unsent_stop(&call.context);
       }
       match call.context {
+        // An accepted remote start commits its first event, whether
+        // the CSMS created the session or adopted a queued local start.
         PendingContext::StartTxV1_6 {
           connector,
           local_tx_id,
@@ -1832,7 +1834,7 @@ impl Engine {
           local_tx_id,
           event_type: TxEventType::Started,
           ..
-        } if !ending => {
+        } if !ending && !self.owes_remote_start(connector, local_tx_id) => {
           if let Err(error) = self.rollback_unsent_start(connector, local_tx_id)
           {
             self.log(
@@ -2065,6 +2067,16 @@ impl Engine {
     });
   }
 
+  /// Checks whether the next event for this session must report an
+  /// accepted remote start (F01.FR.19, F01.FR.25 and F02.FR.21).
+  fn owes_remote_start(&self, connector: u16, local_tx_id: u64) -> bool {
+    self
+      .connectors
+      .get(&connector)
+      .and_then(|state| state.transaction.as_ref())
+      .is_some_and(|tx| tx.local_id == local_tx_id && tx.remote_start_queued())
+  }
+
   /// Allows CSMS-triggered reports during Pending without releasing local work.
   fn queued_call_allowed(&self, call: &QueuedCall) -> bool {
     // A captured sample belongs to its original transaction. A connector
@@ -2102,12 +2114,7 @@ impl Engine {
         event_type: TxEventType::Updated,
         ..
       } = call.context
-      && let Some(tx) = self
-        .connectors
-        .get(&connector)
-        .and_then(|state| state.transaction.as_ref())
-      && tx.local_id == local_tx_id
-      && tx.remote_start_queued()
+      && self.owes_remote_start(connector, local_tx_id)
     {
       return false;
     }

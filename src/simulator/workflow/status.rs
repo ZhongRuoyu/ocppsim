@@ -200,10 +200,12 @@ impl StatusDelivery {
       {
         return None;
       }
-      // A retained stop can still announce an earlier physical release.
-      // The previous acknowledgement cannot cover a change after it.
-      if let Some(stop) = &tx.stop_status {
-        let earlier = &stop.change.report;
+      // A retained start or stop can still announce an earlier status.
+      // Its last transition can invalidate a previous acknowledgement.
+      if let Some(pending) =
+        tx.stop_status.as_ref().or(tx.start_status.as_ref())
+      {
+        let earlier = &pending.change.report;
         if earlier.sequence < report.sequence
           && earlier.status.wire_status(protocol)
             != report.status.wire_status(protocol)

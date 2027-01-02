@@ -573,12 +573,19 @@ async fn only_a_possible_write_can_expose_an_outdated_status() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_an_unsent_remote_start_update_is_retained_for_reconnect() {
+async fn only_an_unsent_remote_start_event_is_retained_for_reconnect() {
   for protocol in v2_x_protocols() {
-    for mut sink in [FullOnSend, StalledFlush] {
+    for (mut sink, existing) in [
+      (FullOnSend, false),
+      (StalledFlush, false),
+      (FullOnSend, true),
+      (StalledFlush, true),
+    ] {
       let (mut write, _read, _tx, _peer) = in_memory_ws_pair().await;
       let mut station = super::boot::registered_station_for(protocol);
-      super::boot::start_online_transaction(&mut station, &mut write).await;
+      if existing {
+        super::boot::start_online_transaction(&mut station, &mut write).await;
+      }
       station
         .handle_incoming_call(
           &mut write,
@@ -589,21 +596,28 @@ async fn only_an_unsent_remote_start_update_is_retained_for_reconnect() {
         )
         .await
         .unwrap();
-      let mut update = station.queue[0].payload.clone();
-      assert_eq!(update["transactionInfo"]["remoteStartId"], 42);
+      let mut event = station.queue[0].payload.clone();
+      assert_eq!(
+        event["eventType"],
+        if existing { "Updated" } else { "Started" }
+      );
+      assert_eq!(event["transactionInfo"]["remoteStartId"], 42);
       assert!(station.send_next_or_disconnect(&mut sink).await.is_none());
       let tx = station.connectors[&1].transaction.as_ref().unwrap();
       assert_eq!(tx.remote_start_queued(), matches!(sink, FullOnSend));
       station.connected = true;
       station.try_send_next(&mut write).await.unwrap();
       if matches!(sink, FullOnSend) {
-        update["offline"] = true.into();
-        assert_eq!(station.pending.as_ref().unwrap().call.payload, update);
+        event["offline"] = true.into();
+        assert_eq!(station.pending.as_ref().unwrap().call.payload, event);
       } else {
         assert!(station.pending.is_none());
       }
       station.stop_transaction(1, None, false, true).unwrap();
-      assert_eq!(station.queue[0].payload["seqNo"], 3);
+      assert_eq!(
+        station.queue[0].payload["seqNo"],
+        if existing { 3 } else { 2 }
+      );
     }
   }
 }

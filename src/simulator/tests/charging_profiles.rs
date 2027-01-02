@@ -1115,7 +1115,17 @@ async fn remote_start_limits_expire_on_cancellation_or_a_confirmed_stop() {
         ConnectorStatus::SuspendedEvse
       );
       match outcome {
-        "unsent" => station.handle_disconnect("before sending the start"),
+        "unsent" => {
+          station.handle_disconnect("before sending the start");
+          if protocol != OcppVersion::V1_6 {
+            // The accepted 2.x start still owns its transaction profile.
+            assert_eq!(
+              station.composite_schedule_limit(1, None),
+              Some((0.0, ChargingRateUnit::W))
+            );
+            station.stop_transaction(1, None, false, false).unwrap();
+          }
+        }
         "rejected" => {
           station.pending = Some(PendingCall {
             message_id: "start".into(),

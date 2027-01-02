@@ -4068,24 +4068,72 @@ async fn retained_remote_start(protocol: OcppVersion) -> Engine {
   station
 }
 
+/// Holds retained events outside the outbound queue during registration.
+fn reconnect_pending(station: &mut Engine) {
+  station.config.firmware = "changed".into();
+  resume_registration(station);
+  station.begin_call_write("boot".into());
+  station
+    .handle_call_result(
+      "boot",
+      &json!({
+        "status": "Pending", "interval": 10, "currentTime": now_timestamp()
+      }),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_retained_start_blocks_only_trigger_batches_that_include_it() {
+  use crate::ocpp::TriggerMessage_V2_X::TransactionEvent;
+
+  for protocol in v2_x_protocols() {
+    let mut station = charging_station(protocol, 1);
+    station.config.outbound_queue_limit = 8;
+    station
+      .set_connector_status(1, "SuspendedEV", true)
+      .unwrap();
+    station
+      .start_transaction(2, "remote".into(), true, Some(42), true)
+      .unwrap();
+    station
+      .set_connector_status(2, "SuspendedEV", true)
+      .unwrap();
+    station.handle_disconnect("before sending the remote start");
+    reconnect_pending(&mut station);
+    // EVSE 1 has only an update. EVSE 2 has a start and an update.
+    assert_eq!(station.retained_calls.len(), 3);
+    for target in [Some(2), None] {
+      assert_eq!(
+        station
+          .trigger_message_v2_x(TransactionEvent, target)
+          .unwrap(),
+        ResponseStatus::Rejected
+      );
+      assert!(station.queue.is_empty());
+    }
+    assert_eq!(
+      station
+        .trigger_message_v2_x(TransactionEvent, Some(1))
+        .unwrap(),
+      ResponseStatus::Accepted
+    );
+    let (_, mut trigger) = station.take_next_call().unwrap();
+    station.prepare_transaction_write(&mut trigger).unwrap();
+    assert_eq!(trigger.payload["evse"]["id"], 1);
+    assert_eq!(trigger.payload["seqNo"], 3);
+    assert_eq!(trigger.payload["triggerReason"], "Trigger");
+  }
+}
+
 #[tokio::test]
 async fn a_pending_trigger_preserves_the_retained_remote_start_order() {
   use crate::ocpp::TriggerMessage_V2_X;
 
   for protocol in v2_x_protocols() {
     let mut station = retained_remote_start(protocol).await;
-    station.config.firmware = "changed".into();
     station.config.outbound_queue_limit = 2;
-    resume_registration(&mut station);
-    station.begin_call_write("boot".into());
-    station
-      .handle_call_result(
-        "boot",
-        &json!({
-          "status": "Pending", "interval": 10, "currentTime": now_timestamp()
-        }),
-      )
-      .unwrap();
+    reconnect_pending(&mut station);
     for expected in [ResponseStatus::Accepted, ResponseStatus::Rejected] {
       assert_eq!(
         station
@@ -5911,6 +5959,54 @@ async fn recovery_checks_scale_with_waiting_trigger_targets() {
       "Recovery checks (last={last}) 1000 = {small:?}, 4000 = {large:?}"
     );
     assert!(large < small * 10);
+  }
+}
+
+#[test]
+#[ignore = "manual scaling check for targeted transaction triggers"]
+fn targeted_triggers_scale_independently_of_unrelated_history() {
+  use crate::ocpp::TriggerMessage_V2_X::TransactionEvent;
+
+  let results = v2_x_protocols().map(|protocol| {
+    let elapsed = |count: usize| {
+      let mut station = charging_fleet(protocol, 2);
+      station.config.outbound_queue_limit = 0;
+      station.handle_disconnect("offline");
+      for i in 0..count {
+        let status = if i % 2 == 0 {
+          "SuspendedEV"
+        } else {
+          "Charging"
+        };
+        station.set_connector_status(2, status, false).unwrap();
+      }
+      reconnect_pending(&mut station);
+      assert_eq!(station.retained_calls.len(), count);
+
+      // Keep the active queue empty between requests so the only
+      // difference is the retained history on the other EVSE.
+      let start = std::time::Instant::now();
+      for _ in 0..4000 {
+        assert_eq!(
+          station
+            .trigger_message_v2_x(TransactionEvent, Some(1))
+            .unwrap(),
+          ResponseStatus::Accepted
+        );
+        station.begin_call_write("trigger".into());
+        station.handle_call_result("trigger", &json!({})).unwrap();
+      }
+      let elapsed = start.elapsed();
+      assert_eq!(station.retained_calls.len(), count);
+      elapsed
+    };
+    let empty = elapsed(0);
+    let full = elapsed(16_000);
+    eprintln!("{protocol:?} targeted triggers (0/16k): {empty:?}/{full:?}");
+    (empty, full)
+  });
+  for (empty, full) in results {
+    assert!(full < empty * 5);
   }
 }
 

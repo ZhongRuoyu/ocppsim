@@ -149,7 +149,7 @@ A local sample taken during the start also retains its original reading and
 timestamp, and receives the CSMS transaction ID when the start is acknowledged.
 If the start rolls back, dependent stops and local samples are discarded.
 Accepted meter triggers can still report the connector's current readings.
-Disconnecting rolls back starts that were still in the outbound queue.
+Disconnecting rolls back queued OCPP 1.6 starts.
 An online stop requires an assigned CSMS transaction ID or an outstanding
 `StartTransaction` request.
 Transactions created only while offline are not synchronized to the CSMS.
@@ -175,6 +175,12 @@ After an uncertain stop only another end is allowed.
 New OCPP 1.6 meter reports omit the transaction ID during that uncertainty.
 The station rejects a `TransactionEvent` trigger if any targeted update would
 depend on a start that can still roll back.
+Disconnecting rolls back an unwritten OCPP 2.x start unless an accepted
+remote start or stop requires it.
+An accepted remote start can adopt a queued local start by replacing
+its credential.
+Disconnecting interrupts the local receipt but preserves the event and
+its dependent samples until registration permits replay.
 An unsubmitted local end can be withdrawn without consuming a number.
 Accepted remote stops and mandatory OCPP 2.x deauthorization ends remain due.
 An offline stop of an online OCPP 2.x transaction freezes its unwritten

@@ -758,11 +758,15 @@ impl Engine {
       self
         .sample_triggered_report(call)
         .expect("session still active");
-      if let PendingContext::TxEvent {
-        charging: ChargingReport::Trigger(Some(state)),
+      let PendingContext::TxEvent {
+        event_type,
+        charging,
         ..
       } = call.context
-      {
+      else {
+        unreachable!("only transaction events belong to an OCPP 2.x session");
+      };
+      if let ChargingReport::Trigger(Some(state)) = charging {
         self
           .transaction_mut(end.connector, end.local_tx_id)
           .expect("session still active")
@@ -770,7 +774,7 @@ impl Engine {
       }
       call.context = PendingContext::CompletedTxEvent {
         connector: end.connector,
-        event_type: TxEventType::Updated,
+        event_type,
         charging_change: call.context.is_charging_change(),
       };
     });

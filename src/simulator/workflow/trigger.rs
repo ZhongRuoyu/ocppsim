@@ -244,10 +244,16 @@ impl Engine {
     if targets.is_empty() || !self.has_outbound_queue_capacity(targets.len()) {
       return Ok(());
     }
+    // A retained start always precedes its session's updates. Look up
+    // only the first event for each target while registration blocks replay.
+    let first_retained = targets.iter().filter_map(|&target| {
+      let index = self.retained_calls.positions(target).next()?;
+      Some(&self.retained_calls[index])
+    });
     // A failed start cancels its updates. F06.FR.10 requires every
     // accepted report, so check the whole batch before admission.
     // The connector range yields targets in order.
-    if self.outstanding_calls().any(|call| {
+    if self.outstanding_calls().chain(first_retained).any(|call| {
       matches!(
         call.context,
         PendingContext::TxEvent {

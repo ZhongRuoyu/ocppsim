@@ -759,12 +759,18 @@ with those details ahead of other updates for that transaction.
 Only the event reporting the remote start carries its `remoteStartId`.
 The transaction snapshot retains the latest accepted ID, even when a new
 remote start overtakes samples queued under an earlier credential.
-The station retains an unsent update across reconnects while its transaction
-remains active.
-Once a write begins, the station cannot safely assume the update was lost.
+After accepting a remote start, the station retains its unwritten
+`Started` or `Updated` event across reconnects.
+This applies both to a new transaction and to an existing transaction
+that receives a replacement credential.
+If the request reused a queued local start, the local receipt reports
+`NotSent` on disconnect even though the event remains due.
+Once a write begins, the station cannot safely assume the event was lost.
 The station rejects a second remote start while the first is still queued.
-While registration is pending, a triggered transaction event waits behind
-any queued remote start update for that session.
+The station rejects a transaction trigger if the start is still queued,
+held for replay or awaiting a reply.
+While registration is pending, an accepted trigger waits behind any
+queued remote start update for that session.
 When a remote start omits a connector or EVSE, the first startable connector is
 chosen.
 
@@ -793,17 +799,25 @@ Subsequent automatic reports reflect the denial and the outcome of the stop.
 For a CSMS-triggered `StatusNotification`, the simulator samples the status
 and timestamp just before transmission.
 
-For OCPP 2.x, a `TransactionEvent` that includes an `idToken` requires
-`idTokenInfo.status` in the response, even when strict mode is disabled.
-If the status is missing from the response to a `Started` event, the simulator
-rolls back the local transaction and cancels unsent requests that depend on it.
+For OCPP 2.x, the CSMS must return `idTokenInfo.status` for each
+`TransactionEvent` that includes an `idToken` (E01.FR.12).
+The simulator reports a missing status as a validation failure even when
+strict mode is disabled.
+
+If the transaction ended offline, the simulator replays the remaining
+events with their original samples and stop reason even if the CSMS
+omits the status or denies authorization.
+
+If the transaction is still ongoing and the response to `Started` lacks
+the status, the simulator rolls back the transaction and cancels unsent
+requests that depend on it.
 An `Accepted` response authorizes only the credential supplied by that event.
 Replies to earlier credentials or events without an `idToken` cannot authorize
 a replacement token.
 
-A non-accepted `TransactionEventResponse.idTokenInfo.status`
-for a `Started` or `Updated` event deauthorizes the transaction before queueing
-an `Ended` event.
+A non-accepted `TransactionEventResponse.idTokenInfo.status` for a `Started`
+or `Updated` event deauthorizes an ongoing transaction and causes the
+simulator to queue an `Ended` event (E05.FR.10).
 If the start changed the connector status to `Occupied`, the simulator
 reports that transition even if the vehicle disconnected before the denial.
 A queued end is reused with its original sequence number, timestamp, and meter
