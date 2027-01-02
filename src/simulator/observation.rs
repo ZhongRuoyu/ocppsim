@@ -148,6 +148,7 @@ impl Engine {
       .as_ref()
       .map(|heartbeat| Duration::from_secs(heartbeat.seconds));
     snapshot.queue_depth = self.queue.len();
+    snapshot.retained_calls = self.retained_calls.transaction_calls;
     snapshot.pending = self.pending.as_ref().map(pending_request);
     snapshot.pending_reconnect = self.security.pending_reconnect.is_some();
     snapshot.requires_tls = self.security.requires_tls();
@@ -426,7 +427,9 @@ fn protocol_message(
       .and_then(OcppErrorCode::parse)
       .map(|code| code.as_str().to_owned()),
     payload: action.zip(payload).and_then(|(action, value)| {
-      super::redaction::observed_payload(protocol, action, value)
+      super::redaction::observed_payload(
+        protocol, direction, kind, action, value,
+      )
     }),
   }
 }

@@ -131,8 +131,17 @@ pub struct Snapshot {
   pub registration: Option<BootRegistrationStatus>,
   /// Interval of the active periodic heartbeat, when enabled.
   pub heartbeat_interval: Option<Duration>,
-  /// Number of queued outbound calls, excluding the pending request.
+  /// Number of outbound calls queued for the current connection.
+  /// Excludes [retained calls](Self::retained_calls) and the
+  /// [pending request](Self::pending).
   pub queue_depth: usize,
+  /// Number of transaction calls held for replay across a disconnect.
+  /// Includes unsent events for transactions that ended offline.
+  /// Excludes deferred status reports.
+  /// Calls leave this count when they enter the outbound queue, before
+  /// the CSMS acknowledges them.
+  /// Shutdown discards any remaining calls.
+  pub retained_calls: usize,
   /// Outbound call awaiting a response.
   pub pending: Option<PendingRequest>,
   /// Whether a security configuration change has scheduled a reconnect.
@@ -159,6 +168,7 @@ impl Snapshot {
       registration: None,
       heartbeat_interval: None,
       queue_depth: 0,
+      retained_calls: 0,
       pending: None,
       pending_reconnect: false,
       requires_tls: false,
@@ -232,6 +242,8 @@ pub enum MessageKind {
 /// Metadata and selected fields from one OCPP message.
 ///
 /// Payloads expose standard status, transaction, time, and metering fields.
+/// For outgoing OCPP 2.x `TransactionEvent` calls, the projection includes
+/// the `offline` boolean when present on the wire.
 /// Credentials, tokens, certificates, vendor data, unrecognized text, error
 /// details and free-form descriptions are withheld.
 /// The event retains its metadata but omits the whole payload if projection
@@ -708,6 +720,7 @@ impl Drop for Publisher {
       state.connection = ConnectionState::Shutdown;
       state.pending = None;
       state.queue_depth = 0;
+      state.retained_calls = 0;
       state.heartbeat_interval = None;
       state.pending_reconnect = false;
       events.push(EventKind::ConnectionChanged(ConnectionState::Shutdown));

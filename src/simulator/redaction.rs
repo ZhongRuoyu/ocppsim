@@ -8,8 +8,9 @@ use crate::sensitive::{
 };
 
 use super::{
-  OcppFrame, build_call, build_call_error, build_call_result,
-  build_call_result_error, json, normalize_identifier, parse_frame,
+  Direction, MessageKind, OcppFrame, build_call, build_call_error,
+  build_call_result, build_call_result_error, json, normalize_identifier,
+  parse_frame,
 };
 
 /// Parses a frame for tracing and omits the original text if parsing fails.
@@ -226,6 +227,8 @@ fn is_token_field(key: &str, value: &Value) -> bool {
 /// writes, certificates, tokens, and free-form error details are omitted.
 pub(super) fn observed_payload(
   protocol: OcppVersion,
+  direction: Direction,
+  kind: MessageKind,
   action: &str,
   payload: &Value,
 ) -> Option<Value> {
@@ -237,6 +240,16 @@ pub(super) fn observed_payload(
   }
   let mut projected =
     project_object(protocol, payload, false, &mut budget).ok()?;
+  // Replies share the action name. Only the station's request carries
+  // the offline flag, and absence is distinct from an explicit false.
+  if matches!(protocol, OcppVersion::V2_0_1 | OcppVersion::V2_1)
+    && action == "TransactionEvent"
+    && direction == Direction::Outgoing
+    && kind == MessageKind::Call
+    && let Some(offline) = payload["offline"].as_bool()
+  {
+    projected["offline"] = offline.into();
+  }
   // Reason fields use different wire enums and paths across the three calls.
   let reason = match (protocol, action) {
     (OcppVersion::V1_6, "StopTransaction") => payload["reason"]
@@ -406,13 +419,68 @@ fn project_text(
 mod tests {
   use super::*;
 
+  /// Projects a CALL sent by the station.
+  fn observed_call(
+    protocol: OcppVersion,
+    action: &str,
+    payload: &Value,
+  ) -> Option<Value> {
+    observed_payload(
+      protocol,
+      Direction::Outgoing,
+      MessageKind::Call,
+      action,
+      payload,
+    )
+  }
+
+  #[test]
+  fn offline_is_a_boolean_on_the_transaction_request_only() {
+    use Direction::{Incoming, Outgoing};
+    use MessageKind::{Call, CallResult};
+    use OcppVersion::{V1_6, V2_0_1, V2_1};
+
+    let action = "TransactionEvent";
+    for version in [V2_0_1, V2_1] {
+      for offline in [true, false] {
+        let body = json!({
+          "offline": offline,
+          "transactionInfo": {"offline": true},
+          "idToken": {"idToken": "private"}
+        });
+        assert_eq!(
+          observed_call(version, action, &body),
+          Some(json!({"offline": offline, "transactionInfo": {}}))
+        );
+      }
+      for invalid in [json!("true"), json!(1), json!(null), json!({"id": 1})] {
+        assert_eq!(
+          observed_call(version, action, &json!({"offline": invalid})),
+          Some(json!({}))
+        );
+      }
+    }
+    for (version, direction, kind, name) in [
+      (V1_6, Outgoing, Call, action),
+      (V2_0_1, Outgoing, Call, "MeterValues"),
+      (V2_1, Incoming, Call, action),
+      (V2_1, Incoming, CallResult, action),
+      (V2_1, Outgoing, CallResult, action),
+    ] {
+      let body = json!({"offline": true});
+      assert_eq!(
+        observed_payload(version, direction, kind, name, &body),
+        Some(json!({}))
+      );
+    }
+  }
+
   #[test]
   fn oversized_numbers_omit_only_projections_that_would_copy_them() {
     let text = "1".repeat(MAX_NUMBER_BYTES + 1);
     let number = text.parse::<Number>().unwrap();
-    let project = |body: Value| {
-      observed_payload(OcppVersion::V2_1, "TransactionEvent", &body)
-    };
+    let project =
+      |body: Value| observed_call(OcppVersion::V2_1, "TransactionEvent", &body);
     for body in [
       json!({"seqNo": number}),
       json!({"seqNo": 2, "evse": {"id": number}}),
@@ -431,10 +499,7 @@ mod tests {
     let v1 = json!({"meterValue": [{"sampledValue": [
       {"value": text}
     ]}]});
-    assert_eq!(
-      observed_payload(OcppVersion::V1_6, "MeterValues", &v1),
-      None
-    );
+    assert_eq!(observed_call(OcppVersion::V1_6, "MeterValues", &v1), None);
 
     // Values outside sampledValue and opaque data are never projected.
     assert_eq!(
@@ -471,7 +536,7 @@ mod tests {
       } else {
         (json!({"reason": reason}), "/reason")
       };
-      let projected = observed_payload(protocol, action, &payload).unwrap();
+      let projected = observed_call(protocol, action, &payload).unwrap();
       assert_eq!(
         projected.pointer(path).and_then(Value::as_str),
         retained.then_some(reason),
@@ -522,7 +587,7 @@ mod tests {
       "idTokenInfo": {"status": "Blocked", "idToken": "nested-secret"},
     });
     assert_eq!(
-      observed_payload(OcppVersion::V1_6, "MeterValues", &payload),
+      observed_call(OcppVersion::V1_6, "MeterValues", &payload),
       Some(json!({
         "status": "Accepted", "connectorId": 1,
         "meterValue": [{"sampledValue": [{"value": "12000", "unit": "Wh"}]}],
@@ -531,7 +596,7 @@ mod tests {
     );
     let oversized = json!({"meterValue": vec![json!({}); 300]});
     assert!(
-      observed_payload(OcppVersion::V1_6, "MeterValues", &oversized).is_none()
+      observed_call(OcppVersion::V1_6, "MeterValues", &oversized).is_none()
     );
   }
 }

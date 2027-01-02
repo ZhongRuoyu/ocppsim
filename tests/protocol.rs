@@ -6528,6 +6528,87 @@ async fn offline_faults_have_a_cause_even_when_already_suspended() {
 }
 
 #[tokio::test]
+async fn observations_follow_an_offline_stop_through_replay() {
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 2).await;
+    let observations = peer.handle.observations().clone();
+    let (start, started) = peer.start_local_transaction(protocol).await;
+    let live = peer.observed_request(start.id()).await;
+    assert!(started[3].get("offline").is_none());
+    assert!(live.get("offline").is_none());
+    peer.expect_status_report("Occupied").await;
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    assert_eq!(observations.snapshot().retained_calls, 0);
+
+    let mut pause = peer
+      .handle
+      .set_connector_phase(1, ocppsim::ConnectorPhase::SuspendedEv)
+      .unwrap();
+    assert_eq!(
+      wait_operation(&mut pause).await.unwrap(),
+      OperationOutcome::Local
+    );
+    assert_eq!(observations.snapshot().retained_calls, 1);
+    let mut stop = peer.handle.stop_transaction(1, None).unwrap();
+    assert_eq!(
+      wait_operation(&mut stop).await.unwrap(),
+      OperationOutcome::Local
+    );
+    let snapshot = observations.snapshot();
+    assert!(snapshot.connectors[&1].transaction.is_none());
+    assert_eq!(snapshot.queue_depth, 0);
+    assert!(snapshot.pending.is_none());
+    assert_eq!(snapshot.retained_calls, 2);
+
+    reconnect(&mut peer).await;
+    for (id, event, queued) in
+      [(pause.id(), "Updated", 1), (stop.id(), "Ended", 0)]
+    {
+      let frame = peer.frame().await;
+      assert_eq!(frame[2], "TransactionEvent");
+      assert_eq!(frame[3]["eventType"], event);
+      assert_eq!(frame[3]["offline"], true);
+      let observed = peer.observed_request(id).await;
+      assert_eq!(observed["offline"], frame[3]["offline"]);
+      assert_eq!(observed["seqNo"], frame[3]["seqNo"]);
+      let current = observations.snapshot();
+      assert_eq!(current.retained_calls, 0);
+      assert_eq!(current.queue_depth, queued);
+      assert_eq!(current.pending.unwrap().operation_id, Some(id));
+      peer.reply(&frame, json!({})).await;
+    }
+    peer.expect_heartbeat_next().await;
+    peer.finish().await;
+  }
+}
+
+#[tokio::test]
+async fn retained_calls_exclude_status_positions_and_clear_on_shutdown() {
+  let mut peer = Csms::connect(OcppVersion::V1_6, 1).await;
+  let observations = peer.handle.observations().clone();
+  let _ = peer.start_local_transaction(OcppVersion::V1_6).await;
+  peer.expect_status_report("Charging").await;
+  let _hold = peer.handle.heartbeat().unwrap();
+  assert_eq!(peer.frame().await[2], "Heartbeat");
+  // The stop preserves a position for the earlier status on reconnect.
+  let status = peer
+    .handle
+    .set_connector_status(1, ocppsim::ConnectorStatus::Charging)
+    .unwrap();
+  peer.wait_queued(status.id()).await;
+  peer
+    .send(json!([2, "stop", "RemoteStopTransaction", {"transactionId": 42}]))
+    .await;
+  assert_eq!(peer.response("stop").await["status"], "Accepted");
+  peer.handle.disconnect().unwrap().wait().await.unwrap();
+  assert_eq!(observations.snapshot().retained_calls, 1);
+  peer.finish().await;
+  let final_state = observations.snapshot();
+  assert_eq!(final_state.connection, ConnectionState::Shutdown);
+  assert_eq!(final_state.retained_calls, 0);
+}
+
+#[tokio::test]
 async fn offline_end_preserves_history_independently_of_the_connector() {
   use ocppsim::ConnectorPhase::{Available, SuspendedEv};
 
@@ -6741,6 +6822,10 @@ async fn reconnect_delivers_a_change_overtaken_by_a_pending_trigger() {
     peer.reply(&trigger, json!({})).await;
     peer.handle.disconnect().unwrap().wait().await.unwrap();
     reconnect(&mut peer).await;
+    // Registration still blocks replay after the socket reconnects.
+    let waiting = peer.handle.observations().snapshot();
+    assert_eq!(waiting.retained_calls, 1);
+    assert_eq!(waiting.queue_depth, 0);
     peer
       .send(json!([2, "retry", "TriggerMessage", {
         "requestedMessage":"BootNotification"
@@ -6757,6 +6842,7 @@ async fn reconnect_delivers_a_change_overtaken_by_a_pending_trigger() {
     let change = expect_charging_state(&mut peer, "SuspendedEVSE").await;
     assert_eq!(change[3]["seqNo"], 2);
     assert_eq!(change[3]["offline"], true);
+    assert_eq!(peer.handle.observations().snapshot().retained_calls, 0);
     peer.expect_status_report("Occupied").await;
     clear_profile(&mut peer).await;
     let resume = expect_charging_state(&mut peer, "Charging").await;
@@ -8317,11 +8403,9 @@ async fn rolling_back_an_unwritten_start_discards_its_meter_sample() {
     assert_eq!(error.delivery(), Delivery::NotSent);
     let error = wait_operation(&mut meter).await.unwrap_err();
     assert_eq!(error.delivery(), Delivery::NotSent);
-    assert!(
-      peer.handle.observations().snapshot().connectors[&1]
-        .transaction
-        .is_none()
-    );
+    let snapshot = peer.handle.observations().snapshot();
+    assert!(snapshot.connectors[&1].transaction.is_none());
+    assert_eq!(snapshot.retained_calls, 0);
     reconnect(&mut peer).await;
     peer.expect_heartbeat_next().await;
     peer.finish().await;
@@ -8365,6 +8449,11 @@ async fn reconnect_keeps_transaction_samples_before_an_accepted_stop() {
       meter.wait().await.unwrap_err().delivery(),
       Delivery::NotSent
     );
+    let retained = if legacy { 2 } else { 3 };
+    assert_eq!(
+      peer.handle.observations().snapshot().retained_calls,
+      retained
+    );
     peer.update_energy(240).await;
     reconnect(&mut peer).await;
 
@@ -8383,6 +8472,10 @@ async fn reconnect_keeps_transaction_samples_before_an_accepted_stop() {
     // A lost reply must not duplicate the attempted sample or erase
     // its still unwritten successors.
     peer.handle.disconnect().unwrap().wait().await.unwrap();
+    assert_eq!(
+      peer.handle.observations().snapshot().retained_calls,
+      retained - 1
+    );
     reconnect(&mut peer).await;
     if !legacy {
       let trigger = peer.frame().await;

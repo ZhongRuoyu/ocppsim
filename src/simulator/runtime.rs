@@ -86,6 +86,9 @@ impl Simulator {
   ///
   /// The task gets one second to shut down before cancellation.
   /// Outstanding receipts resolve even if no event receiver is being polled.
+  /// Shutdown discards unsent calls.
+  /// Check [`crate::Snapshot::retained_calls`] before stopping a
+  /// disconnected station.
   /// Cloned handles can still read the final snapshot.
   ///
   /// # Errors
