@@ -310,8 +310,7 @@ impl Engine {
     }
   }
 
-  /// Describes unfinished work without counting deferred reports as
-  /// occupied queue slots or scanning the backlog.
+  /// Describes unfinished work without scanning connectors or the backlog.
   fn diagnostic_work(&self) -> WorkState {
     let deferred_statuses =
       self.deferred_statuses.len() + self.waiting_status_triggers.len();
@@ -329,11 +328,7 @@ impl Engine {
         .pending
         .as_ref()
         .map(super::super::observation::pending_request),
-      active_transactions: self
-        .connectors
-        .values()
-        .filter(|connector| connector.transaction.is_some())
-        .count(),
+      active_transactions: self.active_transactions,
       pending_reconnect: self.security.pending_reconnect.is_some(),
     }
   }

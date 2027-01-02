@@ -1595,6 +1595,8 @@ pub(in crate::simulator) struct Engine {
   pub(super) station_availability: OperationalStatus,
   /// Physical connector state indexed by one-based ID.
   pub(in crate::simulator) connectors: BTreeMap<u16, ConnectorState>,
+  /// Counts sessions from local creation until completion or rollback.
+  pub(super) active_transactions: usize,
   /// Current OCPP values, access flags, and origins.
   pub(in crate::simulator) configuration:
     BTreeMap<ConfigurationKey, ConfigurationEntry>,

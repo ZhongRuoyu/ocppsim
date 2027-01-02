@@ -607,6 +607,7 @@ impl Engine {
       station_availability: OperationalStatus::Operative,
       status_delivery: BTreeMap::new(),
       connectors,
+      active_transactions: 0,
       configuration,
       security,
       dispatch: None,

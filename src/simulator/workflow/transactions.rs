@@ -122,6 +122,7 @@ impl Engine {
       },
       phase,
     );
+    self.active_transactions += 1;
     // The transaction's override becomes visible to the existing schedule
     // calculation only after the session owns it. Capture just the result.
     if has_override {

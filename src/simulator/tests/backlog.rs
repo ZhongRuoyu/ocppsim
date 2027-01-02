@@ -17,8 +17,10 @@ fn check_status_accounting(station: &Engine) {
     .count();
   let mut provisional = 0;
   let mut reservations = 0;
+  let mut transactions = 0;
   for state in station.connectors.values() {
     if let Some(tx) = &state.transaction {
+      transactions += 1;
       provisional += usize::from(tx.start_status.is_some());
       if let Some(stop) = &tx.stop_status {
         provisional += usize::from(!stop.reserved);
@@ -65,6 +67,7 @@ fn check_status_accounting(station: &Engine) {
     );
   }
   assert_eq!(station.active_reservations, reservations);
+  assert_eq!(station.active_transactions, transactions);
   assert_eq!(
     station.unsent_release_count,
     station.unsent_releases().count()
@@ -96,6 +99,42 @@ fn status_counts_follow_rollback_and_service_loss() {
       check_status_accounting(&station);
       assert_eq!(station.active_reservations, 0);
     }
+  }
+}
+
+#[test]
+fn terminal_work_counts_sessions_until_completion_or_rollback() {
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let (mut station, mut diagnostics) =
+      simulator_for_tests_with_protocol_and_ui(protocol);
+    let mut check = |expected| {
+      let mut updates = 0;
+      while let Ok(event) = diagnostics.try_recv() {
+        match event {
+          Diagnostic::RuntimeState(work) | Diagnostic::Snapshot(_, work) => {
+            assert_eq!(work.active_transactions, expected);
+            updates += 1;
+          }
+          Diagnostic::Log { .. } => {}
+        }
+      }
+      assert!(updates > 0);
+    };
+    station
+      .start_transaction(1, "local".into(), false, None, false)
+      .unwrap();
+    check(1);
+    super::boot::register_station(&mut station);
+    check(1);
+    station
+      .start_transaction(2, "online".into(), false, None, true)
+      .unwrap();
+    check(2);
+    // Only the unwritten start rolls back on disconnect.
+    station.handle_disconnect("before submission");
+    check(1);
+    station.stop_transaction(1, None, false, false).unwrap();
+    check(0);
   }
 }
 
@@ -5164,6 +5203,35 @@ fn draining_mixed_traffic_scales_linearly() {
     },
     4_000,
   );
+}
+
+#[test]
+#[ignore = "manual scaling check with terminal diagnostics enabled"]
+fn terminal_diagnostics_scale_with_baseline_delivery() {
+  let drain = |count: u16| {
+    let (mut station, mut diagnostics) =
+      simulator_for_tests_with_protocol_and_ui(OcppVersion::V2_0_1);
+    station.resize_connectors(count);
+    station.config.outbound_queue_limit = 1;
+    super::boot::accept_registration(&mut station);
+    while diagnostics.try_recv().is_ok() {}
+    // Every acknowledgment frees the only slot for the next report.
+    let start = std::time::Instant::now();
+    drain_statuses(&mut station);
+    let elapsed = start.elapsed();
+    let admissions = std::iter::from_fn(|| diagnostics.try_recv().ok())
+      .filter(|event| {
+        matches!(event, Diagnostic::RuntimeState(work) if work.queue_depth == 1)
+      })
+      .count();
+    assert!(admissions >= usize::from(count - 1));
+    assert!(station.deferred_statuses.is_empty());
+    elapsed
+  };
+  let small = drain(1000);
+  let large = drain(4000);
+  eprintln!("Terminal baseline for 1000 = {small:?}, 4000 = {large:?}");
+  assert!(large < small * 10);
 }
 
 #[test]

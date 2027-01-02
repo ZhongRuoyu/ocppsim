@@ -20,10 +20,7 @@ impl Engine {
   /// creates a transaction. A repeat boot could block its follow-up call.
   fn has_service_commitments(&self) -> bool {
     self.active_reservations != 0
-      || self
-        .connectors
-        .values()
-        .any(|state| state.transaction.is_some())
+      || self.active_transactions != 0
       || self.outstanding_calls().any(|call| {
         matches!(
           call.context,

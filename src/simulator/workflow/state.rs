@@ -509,16 +509,12 @@ impl Engine {
     let state = self.connector_mut(connector)?;
     let previous = state.status();
     let scheduled = state.end(outcome);
+    self.active_transactions -= 1;
     self.provisional_status_count -= remaining;
     let status = self.status_for_report(connector)?;
 
     let controller = self.controller.status();
-    if self.controller.admin.has_pending()
-      && self
-        .connectors
-        .values()
-        .all(|state| state.transaction.is_none())
-    {
+    if self.controller.admin.has_pending() && self.active_transactions == 0 {
       self.controller.admin.complete();
       let current = self.controller.status();
       if current != controller {
