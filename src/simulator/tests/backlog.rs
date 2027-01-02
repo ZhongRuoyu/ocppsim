@@ -1402,22 +1402,79 @@ async fn withdrawing_a_local_end_releases_only_unsubmitted_samples() {
   }
 }
 
+/// Starts a transfer whose share of the station limit depends on its size.
+fn capped_charging_station(protocol: OcppVersion, watts: f64) -> Engine {
+  let mut station = charging_station(protocol, 1);
+  station.resize_connectors(1);
+  let cap = json!({
+    "chargingProfilePurpose": "ChargingStationMaxProfile",
+    "chargingSchedule": [{
+      "chargingRateUnit": "W",
+      "chargingSchedulePeriod": [{"startPeriod": 0, "limit": watts}]
+    }]
+  });
+  assert_eq!(
+    station.apply_set_charging_profile(0, &cap).unwrap(),
+    ResponseStatus::Accepted
+  );
+  station
+}
+
+/// Collects offline transitions behind a reversible stop without a queue cap.
+fn pending_stop_with_history(protocol: OcppVersion, count: usize) -> Engine {
+  let mut station = capped_charging_station(protocol, 0.1);
+  station.config.outbound_queue_limit = 0;
+  station.stop_transaction(1, None, true, true).unwrap();
+  station.handle_disconnect("remote stop awaiting delivery");
+  for i in 0..count {
+    let phase = ["SuspendedEV", "Charging"][i % 2];
+    station.set_connector_status(1, phase, false).unwrap();
+  }
+  let tx = station.connectors[&1].transaction.as_ref().unwrap();
+  assert_eq!(tx.provisional_changes.len(), count);
+  station
+}
+
+#[test]
+fn admission_compares_with_the_latest_provisional_sample() {
+  use crate::simulator::connector::{ConnectorChange, ConnectorCondition};
+
+  for protocol in v2_x_protocols() {
+    let mut station = pending_stop_with_history(protocol, 1002);
+    station
+      .set_connector_status(1, "Unavailable", false)
+      .unwrap();
+    station.config.outbound_queue_limit = 1;
+    assert!(station.status_backlog_full());
+    let before = station.provisional_status_count;
+
+    // The last provisional sample is SuspendedEVSE. Clearing the outage
+    // would resume charging, even though the pre-stop state was Charging.
+    let repair = ConnectorChange::Condition(ConnectorCondition::Normal);
+    assert!(station.change_connector(1, repair, false).is_err());
+    assert_eq!(
+      station.connectors[&1].status(),
+      ConnectorStatus::Unavailable
+    );
+
+    // Splitting the last tenth of a watt suspends the underlying phase.
+    // Neither the resize nor the subsequent repair now adds a sample.
+    let mut target =
+      SimulatorConnectionConfig::from_config(station.config.clone()).unwrap();
+    target.connectors = 2;
+    station.validate_connection_target(&target).unwrap();
+    station.apply_connection_config(target);
+    station.change_connector(1, repair, false).unwrap();
+    assert_eq!(station.connectors[&1].charging_state(), "SuspendedEVSE");
+    assert_eq!(station.provisional_status_count, before);
+    check_status_accounting(&station);
+  }
+}
+
 #[test]
 fn resize_admission_depends_on_the_effective_charging_change() {
   for protocol in v2_x_protocols() {
-    let mut station = charging_station(protocol, 1);
-    station.resize_connectors(1);
-    let cap = json!({
-      "chargingProfilePurpose": "ChargingStationMaxProfile",
-      "chargingSchedule": [{
-        "chargingRateUnit": "W",
-        "chargingSchedulePeriod": [{"startPeriod": 0, "limit": 0.2}]
-      }]
-    });
-    assert_eq!(
-      station.apply_set_charging_profile(0, &cap).unwrap(),
-      ResponseStatus::Accepted
-    );
+    let mut station = capped_charging_station(protocol, 0.2);
     station.handle_disconnect("offline");
     let phases = ["SuspendedEV", "Charging"];
     for index in 0..MIN_STATUS_BUDGET + 2 {
@@ -6007,6 +6064,52 @@ fn targeted_triggers_scale_independently_of_unrelated_history() {
   });
   for (empty, full) in results {
     assert!(full < empty * 5);
+  }
+}
+
+#[test]
+#[ignore = "manual scaling check for charging report admission"]
+fn admission_scales_independently_of_provisional_history() {
+  let results = v2_x_protocols().map(|protocol| {
+    let elapsed = |count: usize| {
+      // Both a local suspension and splitting the last tenth of a watt
+      // would add a sample. Reject both against the same full backlog.
+      let mut station = pending_stop_with_history(protocol, count);
+      station.config.outbound_queue_limit = 1;
+      let mut target =
+        SimulatorConnectionConfig::from_config(station.config.clone()).unwrap();
+      target.connectors = 2;
+      let start = std::time::Instant::now();
+      for _ in 0..1024 {
+        assert!(
+          station
+            .set_connector_status(1, "SuspendedEV", false)
+            .is_err()
+        );
+      }
+      let local = start.elapsed();
+      let start = std::time::Instant::now();
+      for _ in 0..1024 {
+        assert_eq!(
+          station
+            .validate_connection_target(&target)
+            .unwrap_err()
+            .kind(),
+          crate::ErrorKind::QueueFull
+        );
+      }
+      let resize = start.elapsed();
+      check_status_accounting(&station);
+      eprintln!(
+        "{protocol:?} {count} samples: {local:?} local, {resize:?} resize"
+      );
+      (local, resize)
+    };
+    (elapsed(1002), elapsed(40_002))
+  });
+  for ((local, resize), (large_local, large_resize)) in results {
+    assert!(large_local < local * 5);
+    assert!(large_resize < resize * 5);
   }
 }
 

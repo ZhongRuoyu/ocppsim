@@ -631,7 +631,7 @@ pub(super) struct TransactionSample {
 }
 
 /// An occurrence captured independently of when it can be reported.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct ChargingChange {
   /// Specific physical cause, even if the charging state did not change.
   pub(super) reason: TransactionTriggerReason,
@@ -644,7 +644,7 @@ pub(super) struct ChargingChange {
 }
 
 /// Identities and delivery progress of a single charging session.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(in crate::simulator) struct TransactionState {
   /// Transaction-specific limit that expires with this session.
   pub(in crate::simulator) charging_profile: Option<StoredChargingProfile>,

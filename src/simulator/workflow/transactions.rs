@@ -783,14 +783,14 @@ impl Engine {
     };
     // An online transaction can still generate reports while disconnected.
     // Preserve local controls that do not add to the offline backlog.
-    if is_connected {
+    if is_connected
+      || (protocol != OcppVersion::V1_6
+        && self.status_backlog_full()
+        && self
+          .connector_ref(connector)?
+          .operator_changes_charging(previous, change))
+    {
       self.ensure_status_capacity(Some(connector))?;
-    } else if protocol != OcppVersion::V1_6 && self.status_backlog_full() {
-      let mut proposed = self.connector_ref(connector)?.clone();
-      proposed.operate(change, protocol);
-      if proposed.charging_change_target(previous).is_some() {
-        self.ensure_status_capacity(Some(connector))?;
-      }
     }
     if registered {
       self.ensure_operation_capacity(

@@ -195,7 +195,7 @@ enum Reservation {
 }
 
 /// Owns the independent facts from which connector status is derived.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub(super) struct ConnectorState {
   /// Physical phase to reveal when a temporary restriction ends.
   phase: ConnectorPhase,
@@ -287,7 +287,7 @@ impl ConnectorState {
 
   /// Computes the single local status used by snapshots and OCPP reports.
   pub(super) fn status(&self) -> ConnectorStatus {
-    if let Some(status) = self.restriction() {
+    if let Some(status) = self.effective_restriction(self.service) {
       return status;
     }
     // A plug-in alone cannot consume a reservation (2.x G01.FR.09).
@@ -299,20 +299,31 @@ impl ConnectorState {
 
   /// Returns the OCPP 2.x charging state of the active transaction.
   pub(super) fn charging_state(&self) -> &'static str {
+    self.charging_state_for(self.phase, self.service)
+  }
+
+  /// Evaluates the current or proposed local inputs against the same session.
+  fn charging_state_for(
+    &self,
+    phase: ConnectorPhase,
+    service: Service,
+  ) -> &'static str {
     use ConnectorPhase as Phase;
 
     // Idle depends on the physical connection, even when an outage
     // hides the unplug in the connector status.
     // A pending stop overlays Finishing on the connector display. Events
     // that would survive a rollback still sample the underlying phase.
-    let denied = self.phase.in_use()
+    let denied = phase.in_use()
       && self
         .transaction
         .as_ref()
         .is_some_and(|tx| tx.authorization == Authorization::Denied);
-    match self.phase {
+    match phase {
       Phase::Available => "Idle",
-      _ if denied || self.restriction().is_some() => "SuspendedEVSE",
+      _ if denied || self.effective_restriction(service).is_some() => {
+        "SuspendedEVSE"
+      }
       Phase::Charging | Phase::Occupied => "Charging",
       Phase::Preparing | Phase::Finishing => "EVConnected",
       Phase::SuspendedEv => "SuspendedEV",
@@ -332,11 +343,33 @@ impl ConnectorState {
     }
   }
 
-  /// Uses the same occurrence test for admission and capture. A fault
-  /// has its own trigger even if the EVSE was already suspended (E02.FR.17).
+  /// Identifies the transaction and cause of a change after applying it.
   pub(super) fn charging_change_target(
     &self,
     previous_status: ConnectorStatus,
+  ) -> Option<(&TransactionState, TransactionTriggerReason)> {
+    self.charging_change_for(previous_status, self.phase, self.service)
+  }
+
+  /// Checks admission without copying the transaction or its samples.
+  pub(super) fn operator_changes_charging(
+    &self,
+    previous_status: ConnectorStatus,
+    change: ConnectorChange,
+  ) -> bool {
+    let (phase, service) = self.local_state_after(change);
+    self
+      .charging_change_for(previous_status, phase, service)
+      .is_some()
+  }
+
+  /// Uses the same occurrence test for admission and capture. A fault
+  /// has its own trigger even if the EVSE was already suspended (E02.FR.17).
+  fn charging_change_for(
+    &self,
+    previous_status: ConnectorStatus,
+    phase: ConnectorPhase,
+    service: Service,
   ) -> Option<(&TransactionState, TransactionTriggerReason)> {
     let tx = self.transaction.as_ref()?;
     if !tx.started_online {
@@ -351,8 +384,8 @@ impl ConnectorState {
         .or(tx.latest_charging_state)?,
       StopState::Queued | StopState::Uncertain => return None,
     };
-    let current = self.charging_state();
-    let fault = self.condition() == ConnectorCondition::Faulted
+    let current = self.charging_state_for(phase, service);
+    let fault = service.condition == ConnectorCondition::Faulted
       && previous_status != ConnectorStatus::Faulted;
     let reason = match (previous, current) {
       _ if fault => TransactionTriggerReason::AbnormalCondition,
@@ -365,8 +398,8 @@ impl ConnectorState {
   }
 
   /// Returns the service restriction in effect across all three scopes.
-  fn restriction(&self) -> Option<ConnectorStatus> {
-    self.service.restriction().or(
+  fn effective_restriction(&self, service: Service) -> Option<ConnectorStatus> {
+    service.restriction().or(
       (self.station.inoperative() || self.evse.inoperative())
         .then_some(ConnectorStatus::Unavailable),
     )
@@ -484,22 +517,22 @@ impl ConnectorState {
     Ok(())
   }
 
-  /// Applies a validated operator change without changing unrelated state.
-  pub(super) fn operate(
-    &mut self,
+  /// Resolves the phase and service condition before committing an input.
+  fn local_state_after(
+    &self,
     change: ConnectorChange,
-    protocol: OcppVersion,
-  ) {
+  ) -> (ConnectorPhase, Service) {
     use ConnectorStatus as S;
 
-    let previous = self.phase;
+    let mut service = self.service;
     match change {
       ConnectorChange::Condition(condition) => {
-        self.service.condition = condition;
+        service.condition = condition;
+        (self.phase, service)
       }
-      ConnectorChange::Phase(phase) => self.phase = phase,
+      ConnectorChange::Phase(phase) => (phase, service),
       ConnectorChange::Status(status) => {
-        self.phase = match status {
+        let phase = match status {
           S::Faulted | S::Unavailable | S::Reserved => self.phase,
           S::Available => ConnectorPhase::Available,
           S::Preparing => ConnectorPhase::Preparing,
@@ -509,12 +542,25 @@ impl ConnectorState {
           S::SuspendedEv => ConnectorPhase::SuspendedEv,
           S::Finishing => ConnectorPhase::Finishing,
         };
-        self.service.set_local_status(status);
-        if self.reservation_id().is_none() {
-          self.reservation =
-            (status == S::Reserved).then_some(Reservation::Local);
-        }
+        service.set_local_status(status);
+        (phase, service)
       }
+    }
+  }
+
+  /// Applies a validated operator change without changing unrelated state.
+  pub(super) fn operate(
+    &mut self,
+    change: ConnectorChange,
+    protocol: OcppVersion,
+  ) {
+    let previous = self.phase;
+    (self.phase, self.service) = self.local_state_after(change);
+    if let ConnectorChange::Status(status) = change
+      && self.reservation_id().is_none()
+    {
+      self.reservation =
+        (status == ConnectorStatus::Reserved).then_some(Reservation::Local);
     }
     // Only a genuine physical input replaces the start's rollback point.
     // A stop still overlays an in-use phase until a physical release or
@@ -604,28 +650,39 @@ impl ConnectorState {
     scheduled
   }
 
-  /// Applies a profile only to transfers controlled by the station.
-  pub(super) fn apply_limit(&mut self, phase: ConnectorPhase) -> bool {
-    let Some(tx) = &mut self.transaction else {
-      return false;
-    };
-    if tx.stop == StopState::Uncertain
-      || tx.authorization == Authorization::Denied
-      || !matches!(
+  /// Restricts profiles to transfers controlled by the station.
+  fn limit_changes_phase(&self, phase: ConnectorPhase) -> bool {
+    self.phase != phase
+      && matches!(
         self.phase,
         ConnectorPhase::Charging
           | ConnectorPhase::Occupied
           | ConnectorPhase::SuspendedEvse
       )
-    {
-      return false;
-    }
-    if self.phase == phase {
+      && self.transaction.as_ref().is_some_and(|tx| {
+        tx.stop != StopState::Uncertain
+          && tx.authorization != Authorization::Denied
+      })
+  }
+
+  /// Predicts a charging report before installing a limit or resizing.
+  pub(super) fn limit_changes_charging(&self, phase: ConnectorPhase) -> bool {
+    self.limit_changes_phase(phase)
+      && self
+        .charging_change_for(self.status(), phase, self.service)
+        .is_some()
+  }
+
+  /// Applies a profile only to transfers controlled by the station.
+  pub(super) fn apply_limit(&mut self, phase: ConnectorPhase) -> bool {
+    if !self.limit_changes_phase(phase) {
       return false;
     }
     // A profile cannot establish the start. A change on the wire does
     // end that occurrence, unlike a 2.x change within Occupied.
-    if let Some(start) = &mut tx.start_status {
+    if let Some(tx) = &mut self.transaction
+      && let Some(start) = &mut tx.start_status
+    {
       let wire = phase.status().wire_status(tx.start_protocol);
       if self.phase.status().wire_status(tx.start_protocol) != wire {
         start.replaced_by.get_or_insert(wire);

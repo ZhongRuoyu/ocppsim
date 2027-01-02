@@ -656,17 +656,6 @@ impl Engine {
     }
   }
 
-  /// Predicts a charging report before installing a limit or resizing.
-  fn limit_changes_charging(
-    &self,
-    state: &ConnectorState,
-    limit: Option<(f64, ChargingRateUnit)>,
-  ) -> bool {
-    let mut proposed = state.clone();
-    proposed.apply_limit(self.phase_for_limit(limit))
-      && proposed.charging_change_target(state.status()).is_some()
-  }
-
   /// A remote profile can replace only its own transaction's override.
   pub(super) fn replacement_changes_charging(
     &self,
@@ -674,7 +663,7 @@ impl Engine {
     profile: &StoredChargingProfile,
   ) -> bool {
     let limit = self.capped_limit(Some(profile), self.config.connectors);
-    self.limit_changes_charging(state, limit)
+    state.limit_changes_charging(self.phase_for_limit(limit))
   }
 
   /// Checks the effect of redistributing a station maximum. Resizing
@@ -691,7 +680,7 @@ impl Engine {
         let profile = self.connector_profile(id);
         let next = self.capped_limit(profile, count);
         next != self.capped_limit(profile, self.config.connectors)
-          && self.limit_changes_charging(state, next)
+          && state.limit_changes_charging(self.phase_for_limit(next))
       })
   }
 
