@@ -2670,6 +2670,31 @@ async fn cancellation_reports_survive_a_full_single_slot_queue() {
 }
 
 #[tokio::test]
+async fn deferred_statuses_track_an_unsent_release_until_shutdown() {
+  for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 1).await;
+    let observations = peer.handle.observations().clone();
+    peer.expect_reservation("Accepted").await;
+    let reserved = peer.frame().await;
+    assert_eq!(reserved[3]["connectorStatus"], "Reserved");
+    peer.cancel_reservation().await;
+    let queued = observations.snapshot();
+    assert_eq!(queued.queue_depth, 1);
+    assert_eq!(queued.deferred_statuses, 0);
+
+    // The unsent cancellation survives the connection that queued it.
+    peer.handle.disconnect().unwrap().wait().await.unwrap();
+    let offline = observations.snapshot();
+    assert!(offline.pending.is_none());
+    assert_eq!(offline.queue_depth, 0);
+    assert_eq!(offline.retained_calls, 0);
+    assert_eq!(offline.deferred_statuses, 1);
+    peer.finish().await;
+    assert_eq!(observations.snapshot().deferred_statuses, 0);
+  }
+}
+
+#[tokio::test]
 async fn reconnect_finishes_an_interrupted_reservation_release() {
   use ocppsim::ConnectorPhase;
 
@@ -3137,8 +3162,13 @@ async fn a_queued_trigger_yields_to_a_release_even_when_the_queue_is_full() {
 
       // Only the relative order of reports for this connector matters.
       let mut statuses = Vec::new();
-      for _ in 0..(fillers + 3) {
+      for remaining in (0..(fillers + 3)).rev() {
         let frame = peer.frame().await;
+        // A live sample that yielded its slot still counts once.
+        let snapshot = peer.handle.observations().snapshot();
+        assert_eq!(snapshot.pending.unwrap().message_id, frame[1]);
+        assert_eq!(snapshot.queue_depth, remaining.min(limit));
+        assert_eq!(snapshot.deferred_statuses, remaining.saturating_sub(limit));
         if frame[2] == "StatusNotification" {
           statuses.push(frame[3]["connectorStatus"].clone());
         }
@@ -5636,6 +5666,64 @@ async fn registration_distinguishes_a_csms_refusal_from_a_failed_retry() {
       .expect_registration(BootRegistrationStatus::Failed)
       .await;
     peer.simulator.shutdown().await.unwrap();
+  }
+}
+
+#[tokio::test]
+async fn deferred_statuses_follow_registration_and_queue_admission() {
+  use ocppsim::ConnectorStatus::{Available, Occupied};
+
+  const CHANGES: usize = 32;
+  for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
+    let mut peer = Csms::connect(protocol, 1).await;
+    let observations = peer.handle.observations().clone();
+    let mut boot = peer.handle.boot().unwrap();
+    let request = peer.frame().await;
+    peer.defer_registration(&request).await;
+    wait_operation(&mut boot).await.unwrap_err();
+    assert_eq!(observations.snapshot().deferred_statuses, 0);
+
+    for count in 1..=CHANGES {
+      let status = if count % 2 == 1 { Occupied } else { Available };
+      let mut change = peer.handle.set_connector_status(1, status).unwrap();
+      assert_eq!(
+        wait_operation(&mut change).await.unwrap(),
+        OperationOutcome::Local
+      );
+      let waiting = observations.snapshot();
+      assert_eq!(waiting.deferred_statuses, count);
+      assert_eq!(waiting.queue_depth, 0);
+      assert!(waiting.pending.is_none());
+    }
+
+    peer
+      .send(json!([2, "retry", "TriggerMessage", {
+        "requestedMessage":"BootNotification"
+      }]))
+      .await;
+    assert_eq!(peer.response("retry").await["status"], "Accepted");
+    let retry = peer.frame().await;
+    assert_eq!(retry[2], "BootNotification");
+    peer.reply(&retry, boot_response()).await;
+    peer
+      .expect_registration(BootRegistrationStatus::Accepted)
+      .await;
+    peer.handle.stop_heartbeat().unwrap().wait().await.unwrap();
+
+    // OCPP 1.6 also refreshes the controller at boot. The first report
+    // is pending and the next owns the single queue slot.
+    let reports = CHANGES + usize::from(protocol == OcppVersion::V1_6);
+    for remaining in (0..reports).rev() {
+      let frame = peer.frame().await;
+      assert_eq!(frame[2], "StatusNotification");
+      let current = observations.snapshot();
+      assert_eq!(current.pending.unwrap().message_id, frame[1]);
+      assert_eq!(current.queue_depth, remaining.min(1));
+      assert_eq!(current.deferred_statuses, remaining.saturating_sub(1));
+      peer.acknowledge_status(&frame).await;
+    }
+    peer.expect_heartbeat_next().await;
+    peer.finish().await;
   }
 }
 

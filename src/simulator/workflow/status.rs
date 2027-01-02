@@ -277,6 +277,11 @@ impl StatusDelivery {
 }
 
 impl Engine {
+  /// Counts captured reports and live samples waiting outside the queue.
+  pub(in crate::simulator) fn deferred_status_count(&self) -> usize {
+    self.deferred_statuses.len() + self.waiting_status_triggers.len()
+  }
+
   /// Keeps admission closed until service resumes between inputs.
   pub(in crate::simulator) fn status_backlog_full(&self) -> bool {
     self.service.suspended || self.statuses_exceed_budget()
@@ -315,8 +320,7 @@ impl Engine {
     // A retry can keep its preceding outcome and a provisional stop
     // outstanding indefinitely. Each has one slot per connector. Older
     // outcomes stay in order and count against the ordinary budget.
-    let outstanding = self.deferred_statuses.len()
-      + self.waiting_status_triggers.len()
+    let outstanding = self.deferred_status_count()
       + self.queued_status_count
       + self.queued_charging_changes
       + self.retained_calls.charging_changes

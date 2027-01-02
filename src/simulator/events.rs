@@ -132,12 +132,21 @@ pub struct Snapshot {
   /// Interval of the active periodic heartbeat, when enabled.
   pub heartbeat_interval: Option<Duration>,
   /// Number of outbound calls queued for the current connection.
-  /// Excludes [retained calls](Self::retained_calls) and the
+  /// Excludes [deferred statuses](Self::deferred_statuses),
+  /// [retained calls](Self::retained_calls), and the
   /// [pending request](Self::pending).
   pub queue_depth: usize,
+  /// Number of `StatusNotification` reports awaiting queue admission.
+  /// Includes reports held during registration or while the queue is full,
+  /// and live status requests that yielded their slots to earlier work.
+  /// Multiple reports for the same connector count separately.
+  /// Queued and pending calls are excluded.
+  /// Unsent OCPP 2.x reservation releases can remain deferred while offline.
+  /// Shutdown discards any remaining reports.
+  pub deferred_statuses: usize,
   /// Number of transaction calls held for replay across a disconnect.
   /// Includes unsent events for transactions that ended offline.
-  /// Excludes deferred status reports.
+  /// Excludes [deferred status reports](Self::deferred_statuses).
   /// Calls leave this count when they enter the outbound queue, before
   /// the CSMS acknowledges them.
   /// Shutdown discards any remaining calls.
@@ -168,6 +177,7 @@ impl Snapshot {
       registration: None,
       heartbeat_interval: None,
       queue_depth: 0,
+      deferred_statuses: 0,
       retained_calls: 0,
       pending: None,
       pending_reconnect: false,
@@ -720,6 +730,7 @@ impl Drop for Publisher {
       state.connection = ConnectionState::Shutdown;
       state.pending = None;
       state.queue_depth = 0;
+      state.deferred_statuses = 0;
       state.retained_calls = 0;
       state.heartbeat_interval = None;
       state.pending_reconnect = false;

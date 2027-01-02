@@ -148,6 +148,7 @@ impl Engine {
       .as_ref()
       .map(|heartbeat| Duration::from_secs(heartbeat.seconds));
     snapshot.queue_depth = self.queue.len();
+    snapshot.deferred_statuses = self.deferred_status_count();
     snapshot.retained_calls = self.retained_calls.transaction_calls;
     snapshot.pending = self.pending.as_ref().map(pending_request);
     snapshot.pending_reconnect = self.security.pending_reconnect.is_some();

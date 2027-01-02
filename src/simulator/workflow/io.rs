@@ -313,8 +313,7 @@ impl Engine {
 
   /// Describes unfinished work without scanning connectors or the backlog.
   fn diagnostic_work(&self) -> WorkState {
-    let deferred_statuses =
-      self.deferred_statuses.len() + self.waiting_status_triggers.len();
+    let deferred_statuses = self.deferred_status_count();
     WorkState {
       connected: self.connected,
       queue_depth: self.queue.len(),
