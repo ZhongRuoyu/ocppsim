@@ -132,7 +132,8 @@ The simulator keeps protocol-neutral state where possible.
 Outbound workflow methods usually build OCPP payloads at enqueue time.
 A meter trigger reserves a queue slot for the connector and samples its
 readings and applicable transaction ID just before transmission.
-An OCPP 2.x transaction trigger also reserves an event sequence number.
+An OCPP 2.x transaction trigger takes its sequence number at sampling.
+Transmission priority preserves the numbers assigned to captured events.
 Queuing the end of the transaction fixes the last valid sample for all
 outstanding triggers on that session.
 A failed stop that reopens the transaction discards that sample.
@@ -165,13 +166,19 @@ An unsuccessful retry cannot undo an earlier stop with an unknown outcome.
 Acknowledging the stop clears the transaction and preserves a fault or
 unavailability reported while the stop was pending.
 
-An outstanding OCPP 2.x end prevents later updates for that transaction.
+While an OCPP 2.x end is pending, the station holds physical changes with
+their timestamps and readings against the status budget.
+If the end is withdrawn or explicitly rejected, the station assigns
+sequence numbers to those changes in occurrence order.
+A successful or uncertain end discards them.
 After an uncertain stop only another end is allowed.
 New OCPP 1.6 meter reports omit the transaction ID during that uncertainty.
 The station rejects a `TransactionEvent` trigger if any targeted update would
 depend on a start that can still roll back.
-On disconnect, each transaction can reuse discarded sequence numbers above
-the highest number whose write began.
+An unsubmitted local end can be withdrawn without consuming a number.
+Accepted remote stops and mandatory OCPP 2.x deauthorization ends remain due.
+An offline stop of an online OCPP 2.x transaction freezes its unwritten
+events for replay, independent of the connector's next session.
 
 OCPP 2.x tracks `ChangeAvailability` separately for the station, each EVSE,
 and its connector.

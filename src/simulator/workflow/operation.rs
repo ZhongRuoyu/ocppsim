@@ -74,8 +74,10 @@ impl Engine {
       self.log(LogLevel::Error, format!("Command failed: {error}"));
     } else if let Some(call) = self
       .queue
-      .back()
-      .filter(|call| call.operation_id == Some(operation.id()))
+      .iter()
+      .rev()
+      .take_while(|call| call.operation_id == Some(operation.id()))
+      .find(|call| call.operation.is_some())
     {
       operation.queued(&call.action);
     } else if let Some(connector) = local_start {

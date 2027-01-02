@@ -682,7 +682,9 @@ Scheduled recovery on that sibling takes effect when pressure subsides
 and its condition and phase permit the transition.
 A scheduled outage prevents a new session on that connector.
 Under pressure, the station can decline new starts, requests to restore
-availability and OCPP 1.6 charging profile installations.
+availability and charging profile installations.
+An OCPP 2.x remote start can still reuse a queued start under pressure
+when the replacement adds no reports.
 Matching availability requests still succeed.
 The station continues to handle incoming calls while earlier reports drain.
 An OCPP 2.x boot requested by the CSMS carries the reason `Triggered`.
@@ -710,15 +712,32 @@ It preserves earlier transaction samples, including OCPP 1.6
 `MeterValues` associated with that transaction.
 In OCPP 2.x, the `Started` event and earlier `Updated` events retain
 their original sequence numbers and precede the end.
-A pending triggered update uses the sample captured at the stop.
-The OCPP 2.x `offline` flag describes when the event occurred.
-Events captured online keep their original timestamp and omit the flag
-when delivered after a reconnect.
-If transmission may have begun, the simulator waits for an explicit retry.
+A triggered update takes its sequence number when sampled.
+An end reserves space before its own number for outstanding triggers,
+which use the last sample captured at the stop.
+For ongoing OCPP 2.x transactions started online, the simulator retains
+unwritten updates and captures each charging state change during an outage.
+Captured updates keep their original timestamp, readings and sequence
+number, even when a trigger or remote start is transmitted first.
+The CSMS can reconstruct generation order by sorting on `seqNo`.
+
+Stopping such a session offline releases the connector locally.
+Its queued events, including the end, remain bound to the original EVSE,
+station, CSMS and protocol until submitted.
+Their responses cannot affect another session on the connector.
+A session created exclusively offline remains local.
+The simulator sets `offline` to `true` both for events generated while
+disconnected and for transaction events still queued at disconnect
+(E11.FR.01, E11.FR.02 and E11.FR.07).
+An interrupted local meter operation can therefore report `NotSent`
+even though the transaction sample is delivered on the next connection.
+Once transmission may have begun, replay does not automatically retry
+the request. The simulator cannot reopen a locally completed transaction.
 
 Stop confirmations undergo validation even in permissive mode.
 A malformed reply can arrive after the CSMS has already ended a transaction.
-The simulator retains the transaction for a stop retry, blocks further
+For a stop awaiting online confirmation, the simulator retains the
+transaction for a stop retry, blocks further
 OCPP 2.x updates and omits its ID from new OCPP 1.6 meter reports.
 A valid CALLERROR restores the previous phase only when no earlier stop
 has an uncertain outcome.
@@ -789,8 +808,15 @@ If the start changed the connector status to `Occupied`, the simulator
 reports that transition even if the vehicle disconnected before the denial.
 A queued end is reused with its original sequence number, timestamp, and meter
 reading, and its reason is changed to `DeAuthorized`.
-Queue pressure in this flow does not disconnect the simulator.
-If the end cannot be queued, fails, times out, or receives an invalid response,
+Ends report `EVConnected` when the vehicle remains connected and `Idle`
+when it is absent.
+An explicit `EVDisconnected` stop releases the connector and reports
+`EVCommunicationLost`.
+A connection timeout also implies an absent vehicle.
+An earlier pending trigger retains its sample from before the release.
+A deauthorization end has reserved capacity and survives a disconnect
+before submission, including when it reuses a queued local stop.
+If the submitted end fails, times out, or receives an invalid response,
 the transaction remains suspended.
 A later local or remote stop retains the `DeAuthorized` reason and
 `Deauthorized` trigger.
@@ -967,8 +993,16 @@ Installing or clearing a governing profile reapplies the effective limit,
 even when the previous and current profiles specify the same value.
 The simulator sends a `StatusNotification` for a profile change only when
 the connector status changes on the wire.
-In OCPP 2.x, suspending or resuming charging changes the local phase while
-the connector remains `Occupied`.
+In OCPP 2.x, the station includes `transactionInfo.chargingState` in
+`TransactionEvent(Started)` and reports subsequent changes in
+`TransactionEvent(Updated)` with trigger reason `ChargingStateChanged`.
+For example, a zero limit changes `Charging` to `SuspendedEVSE` while the
+connector remains `Occupied`.
+Unplugging and reconnecting during an active transaction use the more
+specific triggers `EVCommunicationLost` and `CablePluggedIn` (E02.FR.17).
+A new fault reports `AbnormalCondition` even if charging was already
+suspended.
+Repair reports a charging change only if it changes the charging state.
 Changing a limit during a stop updates the phase to restore on failure.
 It leaves the visible stop, vehicle suspension, or service condition intact.
 `ClearChargingProfile` checks connector or EVSE, profile ID, purpose, and

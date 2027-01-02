@@ -296,6 +296,8 @@ pub(crate) struct WorkState {
   pub connected: bool,
   /// Number of outbound calls waiting to be sent.
   pub queue_depth: usize,
+  /// Transaction calls still waiting for recovery.
+  pub retained_calls: usize,
   /// Captured reports and live status requests waiting for admission.
   pub deferred_statuses: usize,
   /// Distinguishes a replacement from unchanged work at the same depth.
@@ -628,6 +630,19 @@ pub(super) struct TransactionSample {
   pub(super) readings: Vec<MeterReading>,
 }
 
+/// An occurrence captured independently of when it can be reported.
+#[derive(Debug, Clone)]
+pub(super) struct ChargingChange {
+  /// Specific physical cause, even if the charging state did not change.
+  pub(super) reason: TransactionTriggerReason,
+  /// Original timestamp, state and meter readings.
+  pub(super) sample: TransactionSample,
+  /// Operation that caused the change, independent of the stop receipt.
+  pub(super) operation_id: Option<OperationId>,
+  /// Whether the report has waited through an outage.
+  pub(super) offline: bool,
+}
+
 /// Identities and delivery progress of a single charging session.
 #[derive(Debug, Clone)]
 pub(in crate::simulator) struct TransactionState {
@@ -644,8 +659,13 @@ pub(in crate::simulator) struct TransactionState {
   pub(super) start_status: Option<PendingStatus>,
   /// Reversible change awaiting confirmation of the stop.
   pub(super) stop_status: Option<PendingStatus>,
-  /// Last in-session sample for triggers waiting behind other calls.
+  /// Sample captured for a queued end and any earlier waiting triggers.
   pub(super) end_sample: Option<TransactionSample>,
+  /// Changes after a reversible end, numbered only if the session reopens.
+  pub(super) provisional_changes: Vec<ChargingChange>,
+  /// Most recent charging state generated for the ongoing transaction.
+  /// A failed end resumes from this sample regardless of delivery order.
+  pub(super) latest_charging_state: Option<&'static str>,
   /// Transaction number allocated within this simulator instance.
   pub(in crate::simulator) local_id: u64,
   /// Station-generated UUID used on OCPP 2.x requests.
@@ -665,16 +685,47 @@ pub(in crate::simulator) struct TransactionState {
   pub(super) v1_6_transaction_id: TransactionIdV1_6,
   /// CSMS identifier linking an OCPP 2.x remote start to this session.
   pub(in crate::simulator) remote_start_id: Option<i64>,
-  /// Last transaction event sequence reserved at enqueue time.
+  /// Last generated sample. Priority only affects delivery order.
   pub(in crate::simulator) seq_no: u64,
-  /// Highest sequence that may already have reached the CSMS.
-  pub(in crate::simulator) highest_attempted_seq_no: u64,
+  /// Live samples still owed before an end can be submitted.
+  pub(super) pending_triggers: u64,
+}
+
+/// Identifies a captured transition or a trigger sampled just before writing.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ChargingReport {
+  /// Does not update the charging history of an ongoing transaction.
+  None,
+  /// Captures the initial state or a change at its occurrence.
+  Scheduled,
+  /// Receives the live sample when the request is prepared for writing.
+  Trigger(Option<&'static str>),
 }
 
 impl TransactionState {
+  /// Assigns a number when a sample is captured. An end closes the
+  /// sampling interval for all outstanding triggers. Its number remains
+  /// provisional until submission, since a local stop can be withdrawn.
+  pub(super) fn capture_sequence(&mut self, event: TxEventType) -> u64 {
+    if event == TxEventType::Ended {
+      return self.seq_no + self.pending_triggers + 1;
+    }
+    self.seq_no += 1;
+    self.seq_no
+  }
+
+  /// Commits a live sample once the transport accepts it or an offline
+  /// stop freezes it. A refused write can still be sampled again.
+  pub(super) fn finalize_trigger(&mut self, state: &'static str) {
+    self.pending_triggers -= 1;
+    self.seq_no += 1;
+    self.latest_charging_state = Some(state);
+  }
+
   /// Counts provisional reports charged to ordinary admission.
   pub(super) fn pending_status_count(&self) -> usize {
-    usize::from(self.start_status.is_some())
+    self.provisional_changes.len()
+      + usize::from(self.start_status.is_some())
       + usize::from(self.stop_status.as_ref().is_some_and(|s| !s.reserved))
   }
 
@@ -701,15 +752,124 @@ pub(in crate::simulator) struct QueuedCall {
   pub(in crate::simulator) context: PendingContext,
   /// Whether the CSMS explicitly requested this message.
   pub(in crate::simulator) triggered_by_csms: bool,
-  /// A remote stop can adopt a local end without changing its reason.
-  pub(in crate::simulator) remote_stop: bool,
+  /// An accepted remote stop or mandatory end survives disconnection.
+  pub(in crate::simulator) committed_stop: bool,
 }
 
-impl QueuedCall {
-  /// Identifies the event carrying a pending remote start's correlation ID.
-  pub(in crate::simulator) fn is_remote_start(&self) -> bool {
-    self.payload["triggerReason"]
-      == TransactionTriggerReason::RemoteStart.as_str()
+/// Keeps one replay order while indexing dependencies of live sessions.
+/// Positions are absolute until the next disconnect, so restoring a prefix
+/// leaves every other session's positions valid.
+#[derive(Debug, Default)]
+pub(super) struct RetainedCalls {
+  /// Owns each report or reserved status position in replay order.
+  calls: VecDeque<QueuedCall>,
+  /// Number of positions already restored since the last rebuild.
+  first: usize,
+  /// Maps a connector and local transaction ID to its remaining positions.
+  sessions: BTreeMap<(u16, u64), VecDeque<usize>>,
+  /// Transitions charged to the status budget until readmission.
+  pub(super) charging_changes: usize,
+  /// Transaction calls, excluding placeholders for deferred statuses.
+  pub(super) transaction_calls: usize,
+}
+
+// Only expose read access. Mutations must maintain the session index.
+impl std::ops::Deref for RetainedCalls {
+  type Target = VecDeque<QueuedCall>;
+
+  fn deref(&self) -> &Self::Target {
+    &self.calls
+  }
+}
+
+impl RetainedCalls {
+  /// Indexes a call without counting a deferred status twice.
+  fn record(&mut self, position: usize, context: &PendingContext) {
+    if let Some(target) = context.transaction_target() {
+      self.sessions.entry(target).or_default().push_back(position);
+    }
+    self.charging_changes += usize::from(context.is_charging_change());
+    self.transaction_calls += usize::from(!matches!(
+      context,
+      PendingContext::StatusNotification { .. }
+    ));
+  }
+
+  /// Rebuilds the index once after bulk rollback or cancellation.
+  pub(super) fn replace(&mut self, calls: VecDeque<QueuedCall>) {
+    *self = Self::default();
+    for (position, call) in calls.iter().enumerate() {
+      self.record(position, &call.context);
+    }
+    self.calls = calls;
+  }
+
+  /// Releases the queue for a single bulk rollback.
+  pub(super) fn into_calls(self) -> VecDeque<QueuedCall> {
+    self.calls
+  }
+
+  /// Appends an event at its original point in the offline history.
+  pub(super) fn push_back(&mut self, call: QueuedCall) {
+    self.record(self.first + self.calls.len(), &call.context);
+    self.calls.push_back(call);
+  }
+
+  /// Transfers the next retained position to the outbound queue.
+  pub(super) fn pop_front(&mut self) -> Option<QueuedCall> {
+    let call = self.calls.pop_front()?;
+    if let Some(target) = call.context.transaction_target() {
+      let positions = self.sessions.get_mut(&target).expect("indexed session");
+      let position = positions.pop_front();
+      debug_assert_eq!(position, Some(self.first));
+      if positions.is_empty() {
+        self.sessions.remove(&target);
+      }
+    }
+    self.first += 1;
+    self.charging_changes -= usize::from(call.context.is_charging_change());
+    self.transaction_calls -= usize::from(!matches!(
+      call.context,
+      PendingContext::StatusNotification { .. }
+    ));
+    Some(call)
+  }
+
+  /// Returns current queue offsets for just the requested session.
+  pub(super) fn positions(
+    &self,
+    target: (u16, u64),
+  ) -> impl DoubleEndedIterator<Item = usize> {
+    self
+      .sessions
+      .get(&target)
+      .into_iter()
+      .flatten()
+      .map(|p| p - self.first)
+  }
+
+  /// Freezes a completed session in place without moving other calls.
+  pub(super) fn freeze(
+    &mut self,
+    target: (u16, u64),
+    mut finish: impl FnMut(&mut QueuedCall),
+  ) {
+    if let Some(positions) = self.sessions.remove(&target) {
+      for position in positions {
+        let call = &mut self.calls[position - self.first];
+        finish(call);
+        debug_assert!(call.context.transaction_target().is_none());
+      }
+    }
+  }
+
+  /// Removes dependencies only if a canceled session still owns calls.
+  pub(super) fn discard(&mut self, target: (u16, u64)) {
+    if self.sessions.contains_key(&target) {
+      let mut calls = std::mem::take(&mut self.calls);
+      calls.retain(|call| call.context.transaction_target() != Some(target));
+      self.replace(calls);
+    }
   }
 }
 
@@ -729,7 +889,14 @@ impl PendingCall {
   /// completion, including stops initiated by the CSMS or the simulator.
   pub(in crate::simulator) fn requires_response_validation(&self) -> bool {
     self.call.operation.is_some()
-      || matches!(self.call.context, PendingContext::Boot)
+      || matches!(
+        self.call.context,
+        PendingContext::Boot
+          | PendingContext::CompletedTxEvent {
+            event_type: TxEventType::Ended,
+            ..
+          }
+      )
       || self.call.context.stop_target().is_some()
   }
 }
@@ -818,6 +985,16 @@ pub(in crate::simulator) enum PendingContext {
     /// OCPP 1.6 session that owned this sample, even after start confirmation.
     local_tx_id: Option<u64>,
   },
+  /// A frozen OCPP 2.x event whose session ended locally. Responses
+  /// cannot change a newer session on the same connector.
+  CompletedTxEvent {
+    /// EVSE that must still exist on the original target.
+    connector: u16,
+    /// Identifies the final event for response validation.
+    event_type: TxEventType,
+    /// Keeps automatic transitions charged to the status budget.
+    charging_change: bool,
+  },
   /// OCPP 2.x transaction event awaiting completion.
   TxEvent {
     /// Connector owning the transaction.
@@ -826,14 +1003,29 @@ pub(in crate::simulator) enum PendingContext {
     local_tx_id: u64,
     /// Lifecycle transition reported by the call.
     event_type: TxEventType,
-    /// Sequence reserved for this event.
-    seq_no: u64,
     /// Identifies the credential sent with this event, if any.
     credential_generation: Option<u64>,
+    /// Identifies when the charging state in this event was sampled.
+    charging: ChargingReport,
   },
 }
 
 impl PendingContext {
+  /// Identifies automatic reports charged to the status budget.
+  pub(super) fn is_charging_change(&self) -> bool {
+    matches!(
+      self,
+      Self::TxEvent {
+        event_type: TxEventType::Updated,
+        charging: ChargingReport::Scheduled,
+        ..
+      } | Self::CompletedTxEvent {
+        charging_change: true,
+        ..
+      }
+    )
+  }
+
   /// Identifies the session that owns a retained transaction call.
   pub(super) fn transaction_target(&self) -> Option<(u16, u64)> {
     match *self {
@@ -1107,6 +1299,29 @@ pub(in crate::simulator) struct TransactionEventRequest {
   pub(in crate::simulator) id_token: Option<String>,
   /// Cause of termination for an end event.
   pub(in crate::simulator) stopped_reason: Option<StopReason>,
+}
+
+impl TransactionEventRequest {
+  /// Identifies stops that establish the absence of a vehicle, even if
+  /// the last physical sample still showed one connected.
+  pub(super) fn ends_disconnected(&self) -> bool {
+    matches!(
+      self.stopped_reason,
+      Some(StopReason::EvDisconnected | StopReason::Timeout)
+    )
+  }
+
+  /// Distinguishes automatic updates from ends with the same cause.
+  pub(super) fn is_charging_change(&self) -> bool {
+    self.event_type == TxEventType::Updated
+      && matches!(
+        self.trigger_reason,
+        TransactionTriggerReason::AbnormalCondition
+          | TransactionTriggerReason::ChargingStateChanged
+          | TransactionTriggerReason::CablePluggedIn
+          | TransactionTriggerReason::EvCommunicationLost
+      )
+  }
 }
 
 /// Periodic heartbeat ticker canceled when its owner is dropped.
@@ -1604,12 +1819,14 @@ pub(in crate::simulator) struct Engine {
   pub(in crate::simulator) security: SecurityState,
   /// Version reported for the simulated local authorization list.
   pub(in crate::simulator) local_auth_list_version: i64,
-  /// Unwritten remote commitments and their predecessors in queue order.
-  pub(in crate::simulator) retained_calls: VecDeque<QueuedCall>,
+  /// Preserves unsent transaction events and remote commitments in order.
+  pub(super) retained_calls: RetainedCalls,
   /// Outbound calls waiting for their turn on the wire.
   pub(in crate::simulator) queue: VecDeque<QueuedCall>,
   /// Captured and live status calls occupying outbound slots.
   pub(super) queued_status_count: usize,
+  /// Automatic charging updates sharing the status budget.
+  pub(super) queued_charging_changes: usize,
   /// Provisional indications charged to the ordinary status budget.
   pub(super) provisional_status_count: usize,
   /// Queue entries visited or shifted to admit and select captured reports.

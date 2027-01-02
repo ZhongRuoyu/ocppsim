@@ -181,6 +181,7 @@ impl Engine {
   pub(in crate::simulator) async fn send_call_frame(
     &mut self,
     write: &mut impl WsMessageSink,
+    index: usize,
     call: QueuedCall,
   ) -> Result<()> {
     use tokio_tungstenite::tungstenite::Utf8Bytes;
@@ -189,9 +190,9 @@ impl Engine {
     let message_id = self.next_message_id();
     let text =
       Utf8Bytes::from(build_call(&message_id, &call.action, &call.payload));
-    // Keep the CALL in engine state across both waits. Disconnect and
-    // task cancellation unwind queued and attempted calls differently.
-    self.insert_queued_call(0, call);
+    // Keep the call at its original position until submission. A trigger
+    // passing ordinary traffic can still be refused and sampled again.
+    self.insert_queued_call(index, call);
     self
       .finish_ws_write(async |engine| {
         std::future::poll_fn(|cx| write.poll_ready_unpin(cx)).await?;
@@ -208,7 +209,7 @@ impl Engine {
         ) {
           return result;
         }
-        engine.begin_call_write(message_id);
+        engine.begin_call_write_at(index, message_id);
         result?;
         write.flush().await
       })
@@ -317,6 +318,7 @@ impl Engine {
     WorkState {
       connected: self.connected,
       queue_depth: self.queue.len(),
+      retained_calls: self.retained_calls.transaction_calls,
       deferred_statuses,
       // A new transition can replace a deferred refresh in place.
       deferred_revision: if deferred_statuses == 0 {

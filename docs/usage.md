@@ -273,6 +273,7 @@ the mouse and remain available after `ocppsim` exits.
 - `connect <ws-url> <cp-id>`: connect to a direct WebSocket target.
   A new profile cannot remove a connector with an active transaction or move
   a transaction started online to a different station, CSMS, or protocol.
+  These restrictions also protect pending events after an offline stop.
 - `disconnect`: close the active WebSocket connection or cancel its handshake.
   A stalled write is interrupted and its connection is dropped.
 - `boot`: send `BootNotification` if the registration retry interval has
@@ -339,7 +340,10 @@ the mouse and remain available after `ocppsim` exits.
 - `exit`: exit the simulator. If active transactions, pending OCPP messages,
   or other active CSMS state exists, the input line asks for `[y/N]`
   confirmation.
-  This includes unsent OCPP 2.x reservation releases while disconnected.
+  This includes unsent OCPP 2.x reservation releases and transaction events
+  while disconnected, even after a local stop.
+  The `status` command shows transaction calls awaiting replay as `retained`
+  when any remain.
   Press `y` or `Y` to exit. Any other non-control key cancels.
   Ctrl-C and Ctrl-D leave the confirmation active.
 
@@ -357,6 +361,8 @@ Each command sends only its named measurand.
 During an active OCPP 2.x transaction started online, these sends use
 `TransactionEvent`.
 Other readings use `MeterValues`.
+Stopping such a transaction offline completes locally and preserves the
+queued events and end for the next connection.
 An OCPP 2.x transaction started offline can still be stopped locally after
 connecting, including when the new profile uses OCPP 1.6.
 The registered station reports any change in the connector's OCPP status
@@ -543,7 +549,8 @@ One extra slot allows a boot retry to unblock calls waiting for registration.
 
 Deferred reports do not occupy outbound queue slots.
 The simulator tracks queued, deferred and provisional status reports,
-including waiting triggers, against a separate threshold.
+including waiting triggers and automatic OCPP 2.x charging state updates,
+against a separate threshold.
 The status budget is the larger of the queue limit and 1,000.
 The suspension threshold adds one baseline report per status target.
 An update may cross the threshold, for example by affecting every connector.
@@ -565,7 +572,8 @@ even while many transactions retry together.
 If a live sample is waiting for the outcome of a failed stop, the simulator
 sends the earlier reports in order so the sample can precede the next retry.
 Repeated requests for the same pending stop reuse it.
-An accepted remote stop that has not yet been written survives a disconnect.
+An accepted remote stop or OCPP 2.x deauthorization end that has not yet
+been written survives a disconnect.
 Earlier samples for that transaction retain their order before the stop.
 An admitted status report also keeps its place before a later stop if
 the same occurrence is still due after reconnection.

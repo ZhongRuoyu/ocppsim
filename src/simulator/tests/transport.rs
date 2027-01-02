@@ -589,7 +589,7 @@ async fn only_an_unsent_remote_start_update_is_retained_for_reconnect() {
         )
         .await
         .unwrap();
-      let update = station.queue[0].payload.clone();
+      let mut update = station.queue[0].payload.clone();
       assert_eq!(update["transactionInfo"]["remoteStartId"], 42);
       assert!(station.send_next_or_disconnect(&mut sink).await.is_none());
       let tx = station.connectors[&1].transaction.as_ref().unwrap();
@@ -597,6 +597,7 @@ async fn only_an_unsent_remote_start_update_is_retained_for_reconnect() {
       station.connected = true;
       station.try_send_next(&mut write).await.unwrap();
       if matches!(sink, FullOnSend) {
+        update["offline"] = true.into();
         assert_eq!(station.pending.as_ref().unwrap().call.payload, update);
       } else {
         assert!(station.pending.is_none());

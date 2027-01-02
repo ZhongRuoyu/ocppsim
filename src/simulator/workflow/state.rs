@@ -486,7 +486,7 @@ impl Engine {
   }
 
   /// Finalizes the session and captures any change caused by its outcome.
-  fn clear_transaction(
+  pub(super) fn clear_transaction(
     &mut self,
     connector: u16,
     local_tx_id: u64,
@@ -502,10 +502,7 @@ impl Engine {
     };
     let remaining = tx.pending_status_count();
     let local_only = self.has_local_only_transaction(connector);
-    // A session can end offline before a reconnect frees a queue slot.
-    self.retained_calls.retain(|call| {
-      call.context.transaction_target() != Some((connector, local_tx_id))
-    });
+    self.retained_calls.discard((connector, local_tx_id));
     let state = self.connector_mut(connector)?;
     let previous = state.status();
     let scheduled = state.end(outcome);
@@ -648,6 +645,9 @@ impl Engine {
     self.queue.retain_mut(|call| {
       let dependent =
         call.context.transaction_target() == Some((connector, local_tx_id));
+      if dependent && call.context.is_charging_change() {
+        self.queued_charging_changes -= 1;
+      }
       if dependent && call.context.stop_target().is_some() {
         self.waiting_status_triggers.remove_stop(connector);
       }
@@ -732,6 +732,11 @@ impl Engine {
       && self.transaction_end_pending(connector, local_tx_id);
     let Ok(pending) =
       self.update_transaction_statuses(connector, local_tx_id, |tx| {
+        // An uncertain end permits only another end. The held changes
+        // cannot become updates even if a subsequent retry is rejected.
+        if outcome == StopState::Uncertain {
+          tx.provisional_changes.clear();
+        }
         tx.stop_status.take()
       })
     else {
@@ -854,10 +859,15 @@ impl Engine {
     &self,
     connector: u16,
   ) -> ConnectorPhase {
-    if self
-      .composite_schedule_limit(connector, None)
-      .is_some_and(|(limit, _)| limit <= 0.0)
-    {
+    self.phase_for_limit(self.composite_schedule_limit(connector, None))
+  }
+
+  /// Resolves the phase for both proposed and installed charging limits.
+  pub(in crate::simulator) fn phase_for_limit(
+    &self,
+    limit: Option<(f64, crate::ocpp::ChargingRateUnit)>,
+  ) -> ConnectorPhase {
+    if limit.is_some_and(|(limit, _)| limit <= 0.0) {
       ConnectorPhase::SuspendedEvse
     } else if self.config.protocol == OcppVersion::V1_6 {
       ConnectorPhase::Charging
@@ -866,7 +876,7 @@ impl Engine {
     }
   }
 
-  /// Reports wire status changes and returns whether the local phase changed.
+  /// Reports changes to charging and connector status after a profile edit.
   pub(in crate::simulator) fn apply_charging_profile_state(
     &mut self,
     connector: u16,
@@ -878,8 +888,8 @@ impl Engine {
       return Ok(false);
     }
     let status = state.status();
-    // Suspending or resuming charging in 2.x leaves the connector
-    // occupied. Publish the new phase without queueing another report.
+    // Charging can change while the connector remains Occupied.
+    self.report_charging_change(connector, previous)?;
     let protocol = self.config.protocol;
     if previous.wire_status(protocol) == status.wire_status(protocol) {
       return Ok(true);

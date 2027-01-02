@@ -604,15 +604,24 @@ mod tests {
   type Peer = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
 
   async fn accept_peer(listener: &TcpListener, expected_path: &str) -> Peer {
+    accept_peer_for(listener, expected_path, OcppVersion::V1_6).await
+  }
+
+  async fn accept_peer_for(
+    listener: &TcpListener,
+    expected_path: &str,
+    protocol: OcppVersion,
+  ) -> Peer {
     let (stream, _) = listener.accept().await.unwrap();
     // Tungstenite requires its unboxed error response in this callback.
     #[allow(clippy::result_large_err)]
     let handshake = |request: &Request, mut response: Response| {
       assert_eq!(request.uri().path(), expected_path);
-      response.headers_mut().insert(
-        SEC_WEBSOCKET_PROTOCOL,
-        OcppVersion::V1_6.subprotocol().parse().unwrap(),
-      );
+      let offered = &request.headers()[SEC_WEBSOCKET_PROTOCOL];
+      assert_eq!(offered, protocol.subprotocol());
+      response
+        .headers_mut()
+        .insert(SEC_WEBSOCKET_PROTOCOL, offered.clone());
       Ok(response)
     };
     accept_hdr_async(stream, handshake).await.unwrap()
@@ -651,6 +660,7 @@ mod tests {
   }
 
   async fn connected_terminal(
+    protocol: OcppVersion,
     queue_limit: usize,
   ) -> (
     Simulator,
@@ -661,7 +671,7 @@ mod tests {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/ocpp", listener.local_addr().unwrap());
     let settings = SimulatorSettings::builder()
-      .protocol(OcppVersion::V1_6)
+      .protocol(protocol)
       .connection(url, "CP")
       .connectors(1)
       .outbound_queue_limit(queue_limit)
@@ -670,14 +680,14 @@ mod tests {
     let (sender, diagnostics) = mpsc::unbounded_channel();
     let (simulator, _) =
       Simulator::start_with_diagnostics(settings, sender).unwrap();
-    let mut app = TerminalApp::new(OcppVersion::V1_6);
+    let mut app = TerminalApp::new(protocol);
     assert!(!dispatch(
       "connect",
       &test_cli_args(),
       simulator.handle(),
       &mut app
     ));
-    let peer = accept_peer(&listener, "/ocpp/CP").await;
+    let peer = accept_peer_for(&listener, "/ocpp/CP", protocol).await;
     (simulator, app, peer, diagnostics)
   }
 
@@ -691,7 +701,7 @@ mod tests {
     serde_json::Value,
   ) {
     let (simulator, mut app, mut peer, diagnostics) =
-      connected_terminal(queue_limit).await;
+      connected_terminal(OcppVersion::V1_6, queue_limit).await;
     accept_boot(&mut peer).await;
     let status = receive_call(&mut peer, "StatusNotification").await;
     assert_eq!(status[3]["connectorId"], 0);
@@ -706,12 +716,68 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn offline_completion_requires_exit_confirmation() {
+    use serde_json::json;
+
+    for protocol in [OcppVersion::V2_0_1, OcppVersion::V2_1] {
+      timeout(Duration::from_secs(3), async {
+        let (simulator, mut app, mut peer, mut diagnostics) =
+          connected_terminal(protocol, 2).await;
+        let handle = simulator.handle();
+        accept_boot(&mut peer).await;
+        let status = receive_call(&mut peer, "StatusNotification").await;
+        reply(&mut peer, &status, json!({})).await;
+        let mut start = handle.start_transaction(1, "driver").unwrap();
+        let event = receive_call(&mut peer, "TransactionEvent").await;
+        assert_eq!(event[3]["eventType"], "Started");
+        reply(
+          &mut peer,
+          &event,
+          json!({"idTokenInfo":{"status":"Accepted"}}),
+        )
+        .await;
+        start.wait().await.unwrap();
+        let status = receive_call(&mut peer, "StatusNotification").await;
+        reply(&mut peer, &status, json!({})).await;
+        handle.disconnect().unwrap().wait().await.unwrap();
+        handle
+          .stop_transaction(1, None)
+          .unwrap()
+          .wait()
+          .await
+          .unwrap();
+
+        // No status command or active transaction should be necessary.
+        let cli = test_cli_args();
+        assert!(!handle_input(
+          InputAction::Submitted("exit".into()),
+          &cli,
+          handle,
+          &mut app,
+          &mut diagnostics,
+        ));
+        let key = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(handle_input(
+          app.handle_key_event(key),
+          &cli,
+          handle,
+          &mut app,
+          &mut diagnostics,
+        ));
+        simulator.shutdown().await.unwrap();
+      })
+      .await
+      .expect("offline completion deadline");
+    }
+  }
+
+  #[tokio::test]
   async fn deferred_reports_require_a_current_exit_confirmation() {
     use serde_json::{Value, json};
 
     timeout(Duration::from_secs(3), async {
       let (simulator, mut app, mut peer, mut diagnostics) =
-        connected_terminal(1).await;
+        connected_terminal(OcppVersion::V1_6, 1).await;
       let handle = simulator.handle();
       let cli = test_cli_args();
       let boot = receive_call(&mut peer, "BootNotification").await;

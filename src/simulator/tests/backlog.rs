@@ -21,6 +21,7 @@ fn check_status_accounting(station: &Engine) {
   for state in station.connectors.values() {
     if let Some(tx) = &state.transaction {
       transactions += 1;
+      provisional += tx.provisional_changes.len();
       provisional += usize::from(tx.start_status.is_some());
       if let Some(stop) = &tx.stop_status {
         provisional += usize::from(!stop.reserved);
@@ -29,6 +30,34 @@ fn check_status_accounting(station: &Engine) {
     reservations += usize::from(state.reservation_id().is_some());
   }
   assert_eq!(station.queued_status_count, queued);
+  assert_eq!(
+    station.retained_calls.transaction_calls,
+    station
+      .retained_calls
+      .iter()
+      .filter(|call| call.action != "StatusNotification")
+      .count()
+  );
+  let transition = |call: &&crate::simulator::QueuedCall| {
+    call.payload["eventType"] == "Updated"
+      && matches!(
+        call.payload["triggerReason"].as_str(),
+        Some(
+          "ChargingStateChanged"
+            | "EVCommunicationLost"
+            | "CablePluggedIn"
+            | "AbnormalCondition"
+        )
+      )
+  };
+  assert_eq!(
+    station.retained_calls.charging_changes,
+    station.retained_calls.iter().filter(transition).count()
+  );
+  assert_eq!(
+    station.queued_charging_changes,
+    station.queue.iter().filter(transition).count()
+  );
   let mut triggers = std::collections::BTreeMap::new();
   let mut orders = std::collections::BTreeSet::new();
   for call in &station.queue {
@@ -159,7 +188,7 @@ fn yielding_and_settling_work_cannot_create_more_status_capacity() {
   station.enqueue_status_notification(2).unwrap();
   assert!(station.status_backlog_full());
   check_status_accounting(&station);
-  let start = station.take_next_call().unwrap();
+  let (_, start) = station.take_next_call().unwrap();
   check_status_accounting(&station);
   assert_eq!(station.waiting_status_triggers.len(), 1);
   assert!(station.status_backlog_full());
@@ -732,6 +761,726 @@ async fn a_boot_baseline_reuses_only_an_uninterrupted_release() {
       assert_eq!(station.unsent_release_count, 0);
       check_status_accounting(&station);
     }
+  }
+}
+
+#[test]
+fn charging_changes_share_the_status_budget_and_leave_room_for_stops() {
+  for protocol in v2_x_protocols() {
+    let mut station = charging_station(protocol, 1);
+    let profile = |limit| {
+      json!({
+        "chargingSchedule": [{
+          "chargingRateUnit": "W",
+          "chargingSchedulePeriod": [{"startPeriod": 0, "limit": limit}]
+        }]
+      })
+    };
+    for _ in 0..MIN_STATUS_BUDGET + station.connectors.len() {
+      station.defer_status_notification(2, ConnectorStatus::Available);
+    }
+    assert!(!station.status_backlog_full());
+    assert_eq!(
+      station.apply_set_charging_profile(1, &profile(0)).unwrap(),
+      ResponseStatus::Accepted
+    );
+    assert!(station.status_backlog_full());
+    assert_eq!(
+      station.apply_set_charging_profile(1, &profile(10)).unwrap(),
+      ResponseStatus::Rejected
+    );
+    assert_eq!(station.connectors[&1].charging_state(), "SuspendedEVSE");
+    assert_eq!(station.queued_charging_changes, 1);
+    assert!(station.has_outbound_queue_capacity(1));
+    station.stop_transaction(1, None, true, true).unwrap();
+    assert!(station.queue.back().unwrap().committed_stop);
+    check_status_accounting(&station);
+  }
+}
+
+/// Sends a credential replacement with a transaction-specific limit.
+async fn replace_with_limit(
+  station: &mut Engine,
+  id: i64,
+  limit: i64,
+) -> Value {
+  let (mut write, _rx, _tx, mut peer) = in_memory_ws_pair().await;
+  let request = json!({
+    "evseId": 1, "remoteStartId": id,
+    "idToken": {"idToken": format!("driver-{id}"), "type": "Central"},
+    "chargingProfile": {
+      "id": 1, "stackLevel": 0, "chargingProfilePurpose": "TxProfile",
+      "chargingProfileKind": "Absolute",
+      "chargingSchedule": [{
+        "id": 1, "startSchedule": now_timestamp(), "chargingRateUnit": "W",
+        "chargingSchedulePeriod": [{"startPeriod": 0, "limit": limit}]
+      }]
+    }
+  });
+  station
+    .handle_incoming_call(
+      &mut write,
+      &format!("remote-{id}"),
+      "RequestStartTransaction",
+      request,
+    )
+    .await
+    .unwrap();
+  let OcppFrame::CallResult { payload, .. } = read_ocpp_frame(&mut peer).await
+  else {
+    panic!("expected a replacement decision")
+  };
+  payload
+}
+
+#[tokio::test]
+async fn replacement_profiles_respect_pressure_before_changing_credentials() {
+  for protocol in v2_x_protocols() {
+    let mut station = registered_station_for(protocol);
+    station.config.outbound_queue_limit = 3;
+    station
+      .start_transaction(1, "initial".into(), false, None, true)
+      .unwrap();
+    station.begin_call_write("previous".into());
+    // Keep the next credential ahead of its own suspension or resumption.
+    let budget = MIN_STATUS_BUDGET + station.connectors.len();
+    for index in 0..=budget {
+      let id = i64::try_from(index).unwrap();
+      let response = replace_with_limit(&mut station, id, 10 * (id % 2)).await;
+      // The start's occupancy is still waiting behind the replacements.
+      // With that report plus one transition per accepted replacement,
+      // the next change must be rejected once the threshold is crossed.
+      if index == budget {
+        assert_eq!(response["status"], "Rejected");
+        assert_eq!(station.queue.len(), budget + 1);
+        let tx = station.connectors[&1].transaction.as_ref().unwrap();
+        assert_eq!(tx.remote_start_id, Some(id - 1));
+        assert_eq!(tx.id_token, format!("driver-{}", id - 1));
+        assert_eq!(tx.credential_generation, u64::try_from(id).unwrap());
+        assert_eq!(
+          station.connectors[&1].charging_state(),
+          if id % 2 == 0 {
+            "Charging"
+          } else {
+            "SuspendedEVSE"
+          }
+        );
+        break;
+      }
+      assert_eq!(response["status"], "Accepted");
+      station
+        .handle_call_result(
+          "previous",
+          &json!({"idTokenInfo":{"status":"Accepted"}}),
+        )
+        .unwrap();
+      assert_eq!(station.queue[0].payload["triggerReason"], "RemoteStart");
+      station.begin_call_write("previous".into());
+    }
+    check_status_accounting(&station);
+  }
+}
+
+#[tokio::test]
+async fn at_capacity_a_queued_start_can_only_take_a_no_cost_override() {
+  for protocol in v2_x_protocols() {
+    let mut station = registered_station_for(protocol);
+    station.config.outbound_queue_limit = 1;
+    station
+      .start_transaction(1, "initial".into(), false, None, true)
+      .unwrap();
+    fill_backlog(&mut station, 2);
+    let initial = station.queue[0].payload.clone();
+    assert_eq!(
+      replace_with_limit(&mut station, 1, 0).await["status"],
+      "Rejected"
+    );
+    assert_eq!(station.queue[0].payload, initial);
+    assert!(station.connectors[&1].transaction_profile().is_none());
+    assert_eq!(
+      replace_with_limit(&mut station, 2, 10).await["status"],
+      "Accepted"
+    );
+    assert_eq!(station.queue.len(), 1);
+    let start = &station.queue[0].payload;
+    assert_eq!(start["seqNo"], 1);
+    assert_eq!(start["transactionInfo"]["remoteStartId"], 2);
+    assert_eq!(start["transactionInfo"]["chargingState"], "Charging");
+    assert_eq!(start["idToken"]["idToken"], "driver-2");
+    check_status_accounting(&station);
+  }
+}
+
+#[test]
+fn another_outage_during_registration_keeps_the_earlier_changes_first() {
+  for protocol in v2_x_protocols() {
+    let mut station = charging_station(protocol, 1);
+    station.handle_disconnect("offline suspension");
+    station
+      .set_connector_status(1, "SuspendedEV", false)
+      .unwrap();
+    station.config.firmware = "changed".into();
+    resume_registration(&mut station);
+    station.begin_call_write("boot".into());
+    station.set_connector_status(1, "Charging", true).unwrap();
+    station.handle_disconnect("boot interrupted");
+    check_status_accounting(&station);
+    assert_eq!(station.retained_calls.charging_changes, 2);
+    super::boot::accept_registration(&mut station);
+    for (seq, expected) in [(2, "SuspendedEV"), (3, "Charging")] {
+      let event = &station.queue[0].payload;
+      assert_eq!(event["seqNo"], seq);
+      assert_eq!(event["offline"], true);
+      assert_eq!(event["transactionInfo"]["chargingState"], expected);
+      assert_schema_valid(
+        &schema_path(v2_x_schema_dir(protocol), "TransactionEventRequest.json"),
+        event,
+      );
+      station.begin_call_write("change".into());
+      station.handle_call_result("change", &json!({})).unwrap();
+    }
+    check_status_accounting(&station);
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_trigger_keeps_its_place_across_credential_replacement() {
+  use super::transport::BlockedSink::{ClosedOnReady, FullOnSend, NotReady};
+  use crate::ocpp::TriggerMessage_V2_X;
+
+  for protocol in v2_x_protocols() {
+    for mut sink in [ClosedOnReady, FullOnSend, NotReady] {
+      let mut station = registered_station_for(protocol);
+      station
+        .start_transaction(1, "driver".into(), false, None, true)
+        .unwrap();
+      station.begin_call_write("start".into());
+      station.handle_disconnect("lost authorization response");
+
+      // Two changes predate the boot attempt. Two more wait behind it.
+      let change = |station: &mut Engine, energy, phase| {
+        station
+          .set_meter_value(1, MeterReading::energy(energy))
+          .unwrap();
+        station
+          .set_connector_status(1, phase, station.connected)
+          .unwrap();
+      };
+      change(&mut station, 100, "SuspendedEV");
+      change(&mut station, 200, "Charging");
+      station.config.firmware = "changed".into();
+      resume_registration(&mut station);
+      station.begin_call_write("boot".into());
+      station
+        .handle_call_result(
+          "boot",
+          &json!({
+            "status": "Pending", "interval": 1, "currentTime": now_timestamp()
+          }),
+        )
+        .unwrap();
+      change(&mut station, 300, "SuspendedEV");
+      change(&mut station, 400, "Charging");
+      assert_eq!(
+        station
+          .trigger_message_v2_x(TriggerMessage_V2_X::TransactionEvent, Some(1))
+          .unwrap(),
+        ResponseStatus::Accepted
+      );
+      assert!(station.send_next_or_disconnect(&mut sink).await.is_none());
+      tokio::time::advance(Duration::from_secs(2)).await;
+      super::boot::accept_registration(&mut station);
+      assert_eq!(
+        replace_with_limit(&mut station, 42, 10).await["status"],
+        "Accepted"
+      );
+
+      // The new credential must go first. Each captured transition must
+      // keep its relative sequence, and the trigger still samples live.
+      station
+        .set_meter_value(1, MeterReading::energy(500))
+        .unwrap();
+      for seq in [6, 2, 3, 4, 5, 7] {
+        let (action, event) = write_next(&mut station).await;
+        assert_eq!(action, "TransactionEvent");
+        assert_eq!(event["seqNo"], seq);
+        if seq == 6 {
+          assert_eq!(event["triggerReason"], "RemoteStart");
+          assert_eq!(event["transactionInfo"]["remoteStartId"], 42);
+        } else {
+          let reason = if seq == 7 {
+            "Trigger"
+          } else {
+            "ChargingStateChanged"
+          };
+          assert_eq!(event["triggerReason"], reason);
+          assert_eq!(event["offline"], true);
+          assert_eq!(
+            event["meterValue"][0]["sampledValue"][0]["value"],
+            if seq == 7 { 500 } else { (seq - 1) * 100 }
+          );
+        }
+        let id = station.pending.as_ref().unwrap().message_id.clone();
+        station
+          .handle_call_result(
+            &id,
+            &json!({"idTokenInfo":{"status":"Accepted"}}),
+          )
+          .unwrap();
+      }
+    }
+  }
+}
+
+#[tokio::test]
+async fn retained_charging_pressure_applies_before_reconnect_is_published() {
+  use super::transport::snapshot_at_next_event;
+
+  for protocol in v2_x_protocols() {
+    let mut station = charging_station(protocol, 1);
+    station.set_connector_status(2, "Faulted", true).unwrap();
+    assert_eq!(
+      write_status(&mut station).await["connectorStatus"],
+      "Faulted"
+    );
+    acknowledge_status(&mut station);
+    station.handle_disconnect("offline repair");
+    station.set_connector_status(2, "Available", false).unwrap();
+    let phases = ["SuspendedEV", "Charging"];
+    let count = MIN_STATUS_BUDGET + station.connectors.len() + 1;
+    for index in 0..count {
+      station
+        .set_connector_status(1, phases[index % 2], false)
+        .unwrap();
+    }
+    let (handle, _commands) = command_handle(&mut station);
+    let (_, snapshot) = snapshot_at_next_event(handle.observations(), async {
+      resume_registration(&mut station);
+    })
+    .await;
+    assert_eq!(snapshot.connection, crate::ConnectionState::Connected);
+    assert_eq!(snapshot.connectors[&2].status, ConnectorStatus::Unavailable);
+
+    let (mut write, _rx, _tx, mut peer) = in_memory_ws_pair().await;
+    let mut changes = Vec::new();
+    let mut updates = 0;
+    while !station.queue.is_empty() {
+      station.try_send_next(&mut write).await.unwrap();
+      let OcppFrame::Call {
+        action,
+        message_id,
+        payload,
+      } = read_ocpp_frame(&mut peer).await
+      else {
+        panic!("expected a report")
+      };
+      if action == "TransactionEvent" {
+        updates += 1;
+      } else if payload["evseId"] == 2 {
+        changes.push(payload["connectorStatus"].clone());
+      }
+      station.handle_call_result(&message_id, &json!({})).unwrap();
+      station.admit_waiting_calls();
+    }
+    assert_eq!(updates, count);
+    assert_eq!(changes, ["Unavailable", "Available"]);
+    assert_eq!(
+      handle.observations().snapshot().connectors[&2].status,
+      ConnectorStatus::Available
+    );
+    check_status_accounting(&station);
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retained_meter_samples_keep_their_origin_across_write_failures() {
+  use super::transport::{BlockedSink, snapshot_at_next_event};
+  use crate::ocpp::TriggerMessage_V2_X;
+
+  for protocol in v2_x_protocols() {
+    for (sink, trigger) in [
+      (None, false),
+      (Some(BlockedSink::FullOnSend), false),
+      (Some(BlockedSink::NotReady), true),
+    ] {
+      let mut station = charging_station(protocol, 1);
+      station.config.outbound_queue_limit = 2;
+      let (handle, mut commands) = command_handle(&mut station);
+      let (mut write, _rx, _tx, mut peer) = in_memory_ws_pair().await;
+      station
+        .set_meter_value(1, MeterReading::energy(100))
+        .unwrap();
+      let mut meter = handle
+        .send_meter(1, Measurand::EnergyActiveImportRegister)
+        .unwrap();
+      station
+        .handle_connected_command(commands.try_recv().unwrap(), &mut write)
+        .await
+        .unwrap();
+      if trigger {
+        // Only the trigger times out. The earlier meter operation
+        // stays queued until disconnect interrupts it.
+        station.boot_registration_status = BootRegistrationStatus::Pending;
+        assert_eq!(
+          station
+            .trigger_message_v2_x(
+              TriggerMessage_V2_X::TransactionEvent,
+              Some(1)
+            )
+            .unwrap(),
+          ResponseStatus::Accepted
+        );
+      }
+      if let Some(mut sink) = sink {
+        assert!(station.send_next_or_disconnect(&mut sink).await.is_none());
+      } else {
+        station.handle_disconnect("queued sample");
+      }
+      let error = meter.wait().await.unwrap_err();
+      assert_eq!(error.kind(), crate::ErrorKind::Interrupted);
+      assert_eq!(error.delivery(), crate::Delivery::NotSent);
+      station
+        .set_meter_value(1, MeterReading::energy(200))
+        .unwrap();
+      if trigger {
+        super::boot::accept_registration(&mut station);
+      } else {
+        resume_registration(&mut station);
+      }
+      let (event, snapshot) =
+        snapshot_at_next_event(handle.observations(), async {
+          station.try_send_next(&mut write).await.unwrap();
+        })
+        .await;
+      let OcppFrame::Call {
+        message_id,
+        payload,
+        ..
+      } = read_ocpp_frame(&mut peer).await
+      else {
+        panic!("expected a replayed sample")
+      };
+      assert_eq!(payload["meterValue"][0]["sampledValue"][0]["value"], 100);
+      assert_eq!(payload["offline"], true);
+      let pending = snapshot.pending.unwrap();
+      assert_eq!(pending.message_id, message_id);
+      assert_eq!(pending.operation_id, Some(meter.id()));
+      let (reply, _) = snapshot_at_next_event(handle.observations(), async {
+        station
+          .handle_ws_text(json!([3, message_id, {}]).to_string(), &mut write)
+          .await
+          .unwrap();
+      })
+      .await;
+      for observed in [event, reply] {
+        let crate::EventKind::Protocol(frame) = observed else {
+          panic!("expected a protocol observation")
+        };
+        assert_eq!(frame.message_id.as_ref(), Some(&message_id));
+        assert_eq!(frame.operation_id, Some(meter.id()));
+      }
+      assert_eq!(meter.wait().await.unwrap_err(), error);
+    }
+  }
+}
+
+#[test]
+fn offline_admission_preserves_earlier_transitions_and_local_controls() {
+  for protocol in v2_x_protocols() {
+    let mut station = charging_station(protocol, 1);
+    station.handle_disconnect("offline");
+    let budget = MIN_STATUS_BUDGET + station.connectors.len();
+    let phases = ["SuspendedEV", "Charging"];
+    for index in 0..=budget {
+      station
+        .set_connector_status(1, phases[index % 2], false)
+        .unwrap();
+    }
+    let previous = station.connectors[&1].charging_state();
+    assert!(
+      station
+        .set_connector_status(1, phases[(budget + 1) % 2], false)
+        .is_err()
+    );
+    station.set_connector_status(1, previous, false).unwrap();
+    station.set_connector_status(2, "Faulted", false).unwrap();
+    assert_eq!(station.connectors[&1].charging_state(), previous);
+    assert_eq!(station.retained_calls.len(), budget + 1);
+    check_status_accounting(&station);
+    station.stop_transaction(1, None, false, false).unwrap();
+    assert!(station.connectors[&1].transaction.is_none());
+    assert_eq!(station.retained_calls.len(), budget + 2);
+    let end = &station.retained_calls.back().unwrap().payload;
+    assert_eq!(end["eventType"], "Ended");
+    assert_eq!(end["seqNo"], budget + 3);
+    assert_eq!(end["offline"], true);
+    check_status_accounting(&station);
+  }
+}
+
+#[test]
+fn pending_stop_charges_offline_faults_to_the_status_budget() {
+  for protocol in v2_x_protocols() {
+    for accepted in [true, false] {
+      let mut station = charging_station(protocol, 1);
+      station.config.outbound_queue_limit = 4;
+      station
+        .set_connector_status(1, "SuspendedEVSE", true)
+        .unwrap();
+      drain_statuses(&mut station);
+      station.stop_transaction(1, None, true, true).unwrap();
+      station.handle_disconnect("remote end not yet submitted");
+
+      // Repeated repairs never resume this EVSE. Each distinct fault
+      // still owns a report if the CSMS rejects the stop on recovery.
+      let count = MIN_STATUS_BUDGET + station.connectors.len() + 1;
+      for _ in 0..count {
+        station.set_connector_status(1, "Faulted", false).unwrap();
+        station
+          .set_connector_status(1, "SuspendedEVSE", false)
+          .unwrap();
+      }
+      assert!(station.status_backlog_full());
+      assert!(station.set_connector_status(1, "Faulted", false).is_err());
+      assert_eq!(station.connectors[&1].status(), ConnectorStatus::Finishing);
+      check_status_accounting(&station);
+      resume_registration(&mut station);
+      station.begin_call_write("end".into());
+      if accepted {
+        station.handle_call_result("end", &json!({})).unwrap();
+        assert_eq!(station.queued_charging_changes, 0);
+      } else {
+        station
+          .handle_call_error("end", "InternalError", "")
+          .unwrap();
+        assert_eq!(station.queued_charging_changes, count);
+        for (i, call) in station
+          .queue
+          .iter()
+          .filter(|call| call.action == "TransactionEvent")
+          .enumerate()
+        {
+          assert_eq!(call.payload["seqNo"], i + 4);
+          assert_eq!(call.payload["triggerReason"], "AbnormalCondition");
+          assert_eq!(call.payload["offline"], true);
+        }
+      }
+      assert_eq!(station.provisional_status_count, 0);
+      check_status_accounting(&station);
+    }
+  }
+}
+
+#[tokio::test]
+async fn offline_stops_freeze_only_their_own_interleaved_history() {
+  use crate::ocpp::TriggerMessage_V2_X;
+
+  for protocol in v2_x_protocols() {
+    let mut station = charging_fleet(protocol, 2);
+    station.config.outbound_queue_limit = 2;
+    for id in [1, 2] {
+      assert_eq!(
+        station
+          .trigger_message_v2_x(TriggerMessage_V2_X::TransactionEvent, Some(id))
+          .unwrap(),
+        ResponseStatus::Accepted
+      );
+    }
+    station.handle_disconnect("both triggers waiting");
+    for id in [1, 2] {
+      station
+        .set_connector_status(id, "SuspendedEV", false)
+        .unwrap();
+    }
+    for (id, wh) in [(2, 200), (1, 100)] {
+      station
+        .set_meter_value(id, MeterReading::energy(wh))
+        .unwrap();
+      station.stop_transaction(id, None, false, false).unwrap();
+      station
+        .set_meter_value(id, MeterReading::energy(999))
+        .unwrap();
+      check_status_accounting(&station);
+    }
+    // Reuse the second EVSE before either completed session is reported.
+    station.set_connector_status(2, "Available", false).unwrap();
+    station
+      .start_transaction(2, "local".into(), false, None, false)
+      .unwrap();
+    resume_registration(&mut station);
+    reconnect(&mut station);
+    for (id, reason, wh) in [
+      (1, "Trigger", 100),
+      (2, "Trigger", 200),
+      (1, "ChargingStateChanged", 0),
+      (2, "ChargingStateChanged", 0),
+      (2, "StopAuthorized", 200),
+      (1, "StopAuthorized", 100),
+    ] {
+      let (action, event) = write_next(&mut station).await;
+      assert_eq!(action, "TransactionEvent");
+      assert_eq!(event["evse"]["id"], id);
+      assert_eq!(event["triggerReason"], reason);
+      assert_eq!(event["offline"], true);
+      assert_eq!(event["meterValue"][0]["sampledValue"][0]["value"], wh);
+      let message = station.pending.as_ref().unwrap().message_id.clone();
+      station.handle_call_result(&message, &json!({})).unwrap();
+    }
+    assert!(station.has_local_only_transaction(2));
+    assert!(station.retained_calls.is_empty());
+    check_status_accounting(&station);
+  }
+}
+
+#[tokio::test]
+async fn withdrawing_a_local_end_releases_only_unsubmitted_samples() {
+  use crate::ocpp::TriggerMessage_V2_X;
+
+  for protocol in v2_x_protocols() {
+    let mut station = charging_station(protocol, 2);
+    station.config.outbound_queue_limit = 3;
+    for _ in 0..2 {
+      assert_eq!(
+        station
+          .trigger_message_v2_x(TriggerMessage_V2_X::TransactionEvent, Some(2))
+          .unwrap(),
+        ResponseStatus::Accepted
+      );
+    }
+    station
+      .set_meter_value(2, MeterReading::energy(100))
+      .unwrap();
+    station.stop_transaction(2, None, false, true).unwrap();
+    let (_, first) = write_next(&mut station).await;
+    assert_eq!(first["triggerReason"], "Trigger");
+    assert_eq!(first["seqNo"], 2);
+    assert_eq!(first["meterValue"][0]["sampledValue"][0]["value"], 100);
+    station.handle_disconnect("one trigger sent, stop unsubmitted");
+
+    station
+      .set_meter_value(2, MeterReading::energy(200))
+      .unwrap();
+    station
+      .set_connector_status(2, "SuspendedEV", false)
+      .unwrap();
+    station
+      .set_meter_value(2, MeterReading::energy(300))
+      .unwrap();
+    station.stop_transaction(2, None, false, false).unwrap();
+    assert!(station.connectors[&2].transaction.is_none());
+    let mut smaller =
+      SimulatorConnectionConfig::from_config(station.config.clone()).unwrap();
+    smaller.connectors = 1;
+    assert_eq!(
+      station
+        .validate_connection_target(&smaller)
+        .unwrap_err()
+        .kind(),
+      crate::ErrorKind::Unavailable
+    );
+
+    resume_registration(&mut station);
+    let schema =
+      schema_path(v2_x_schema_dir(protocol), "TransactionEventRequest.json");
+    for (seq, reason, wh) in [
+      (4, "Trigger", 300),
+      (3, "ChargingStateChanged", 200),
+      (5, "StopAuthorized", 300),
+    ] {
+      let (action, event) = write_next(&mut station).await;
+      assert_eq!(action, "TransactionEvent");
+      assert_schema_valid(&schema, &event);
+      assert_eq!(event["seqNo"], seq);
+      assert_eq!(event["triggerReason"], reason);
+      assert_eq!(event["offline"], true);
+      assert_eq!(event["meterValue"][0]["sampledValue"][0]["value"], wh);
+      let id = station.pending.as_ref().unwrap().message_id.clone();
+      station.handle_call_result(&id, &json!({})).unwrap();
+    }
+    station.handle_disconnect("delivery complete");
+    station.validate_connection_target(&smaller).unwrap();
+  }
+}
+
+#[test]
+fn resize_admission_depends_on_the_effective_charging_change() {
+  for protocol in v2_x_protocols() {
+    let mut station = charging_station(protocol, 1);
+    station.resize_connectors(1);
+    let cap = json!({
+      "chargingProfilePurpose": "ChargingStationMaxProfile",
+      "chargingSchedule": [{
+        "chargingRateUnit": "W",
+        "chargingSchedulePeriod": [{"startPeriod": 0, "limit": 0.2}]
+      }]
+    });
+    assert_eq!(
+      station.apply_set_charging_profile(0, &cap).unwrap(),
+      ResponseStatus::Accepted
+    );
+    station.handle_disconnect("offline");
+    let phases = ["SuspendedEV", "Charging"];
+    for index in 0..MIN_STATUS_BUDGET + 2 {
+      station
+        .set_connector_status(1, phases[index % 2], false)
+        .unwrap();
+    }
+    let reports = station.retained_calls.len();
+    assert!(station.status_backlog_full());
+    let mut target =
+      SimulatorConnectionConfig::from_config(station.config.clone()).unwrap();
+
+    // Reducing a positive share from 0.2 W to 0.1 W keeps charging.
+    target.connectors = 2;
+    station.validate_connection_target(&target).unwrap();
+    // A third connector would suspend the session. Only an explicit
+    // increase in capacity can admit this change before recovery.
+    target.connectors = 3;
+    assert_eq!(
+      station
+        .validate_connection_target(&target)
+        .unwrap_err()
+        .kind(),
+      crate::ErrorKind::QueueFull
+    );
+    target.outbound_queue_limit = 0;
+    station.validate_connection_target(&target).unwrap();
+    target.outbound_queue_limit = reports;
+    station.validate_connection_target(&target).unwrap();
+    station.apply_connection_config(target.clone());
+    assert_eq!(station.retained_calls.len(), reports + 1);
+    assert_eq!(station.connectors[&1].charging_state(), "SuspendedEVSE");
+
+    // A lower limit applies immediately to a resize that would resume
+    // charging. Another zero allocation still permits reconnection.
+    target.outbound_queue_limit = 1;
+    target.connectors = 2;
+    assert_eq!(
+      station
+        .validate_connection_target(&target)
+        .unwrap_err()
+        .kind(),
+      crate::ErrorKind::QueueFull
+    );
+    target.connectors = 4;
+    station.validate_connection_target(&target).unwrap();
+    station.apply_connection_config(target.clone());
+    assert_eq!(station.retained_calls.len(), reports + 1);
+
+    // A fault has its own cause even while suspended. Restoring a
+    // positive share underneath that fault cannot resume charging.
+    station.set_connector_status(1, "Faulted", false).unwrap();
+    assert_eq!(
+      station.retained_calls.back().unwrap().payload["triggerReason"],
+      "AbnormalCondition"
+    );
+    assert_eq!(station.retained_calls.len(), reports + 2);
+    target.connectors = 1;
+    station.validate_connection_target(&target).unwrap();
+    station.apply_connection_config(target);
+    assert_eq!(station.connectors[&1].charging_state(), "SuspendedEVSE");
+    assert_eq!(station.retained_calls.len(), reports + 2);
+    check_status_accounting(&station);
   }
 }
 
@@ -2057,12 +2806,12 @@ fn distinct_remote_stops_skip_unrelated_calls_but_adopt_matching_stops() {
     assert_eq!(station.queue.len(), 32);
     assert_eq!(station.waiting_status_triggers.stop_candidates.get(), 0);
     // A duplicate can adopt a queued local stop, or share a remote one.
-    assert!(!station.queue[0].remote_stop);
+    assert!(!station.queue[0].committed_stop);
     for id in [1, 32] {
       station.stop_transaction(id, None, true, true).unwrap();
     }
     assert_eq!(station.queue.len(), 32);
-    assert!(station.queue.iter().all(|call| call.remote_stop));
+    assert!(station.queue.iter().all(|call| call.committed_stop));
     station.begin_call_write("first".into());
     station.stop_transaction(1, None, true, true).unwrap();
     assert_eq!(station.queue.len(), 31);
@@ -2839,7 +3588,10 @@ async fn only_unwritten_remote_stops_survive_repeated_reconnects() {
     let mut station = charging_station(protocol, 1);
     station.enqueue_heartbeat();
     station.stop_transaction(1, None, true, true).unwrap();
-    let end = station.queue.back().unwrap().payload.clone();
+    let mut end = station.queue.back().unwrap().payload.clone();
+    if protocol != OcppVersion::V1_6 {
+      end["offline"] = true.into();
+    }
     station.handle_disconnect("stop queued behind heartbeat");
     for mut sink in [NotReady, FullOnSend, StalledFlush] {
       resume_registration(&mut station);
@@ -2903,11 +3655,11 @@ fn retained_samples_wait_for_registration_after_a_queue_limit_reduction() {
       reconnect(&mut station);
     }
     for seq in 2..=5 {
-      let call = &station.queue[0];
-      assert_eq!(call.payload["seqNo"], seq);
-      assert!(call.payload.get("offline").is_none());
+      let event = sampled_payload(&station, &station.queue[0]);
+      assert_eq!(event["seqNo"], seq);
+      assert_eq!(event["offline"], true);
       let reason = if seq == 5 { "RemoteStop" } else { "Trigger" };
-      assert_eq!(call.payload["triggerReason"], reason);
+      assert_eq!(event["triggerReason"], reason);
       station.begin_call_write("event".into());
       station.handle_call_result("event", &json!({})).unwrap();
       station.admit_waiting_calls();
@@ -3108,7 +3860,7 @@ async fn full_refresh_keeps_an_admitted_correction_before_a_remote_stop() {
 }
 
 #[test]
-fn an_accepted_stop_only_keeps_samples_from_its_transaction() {
+fn an_accepted_stop_preserves_other_evses_transaction_events() {
   for protocol in [OcppVersion::V1_6, OcppVersion::V2_0_1, OcppVersion::V2_1] {
     let mut station = charging_fleet(protocol, 2);
     station.config.outbound_queue_limit = 4;
@@ -3121,6 +3873,12 @@ fn an_accepted_stop_only_keeps_samples_from_its_transaction() {
       station.send_meter_value(1, energy, true).unwrap();
     }
     reconnect(&mut station);
+    if protocol != OcppVersion::V1_6 {
+      let other = station.remove_queued_call(0).unwrap();
+      assert_eq!(other.payload["evse"]["id"], 2);
+      assert_eq!(other.payload["offline"], true);
+      assert_eq!(other.payload["seqNo"], 2);
+    }
     let sample = station.queue[0].context.transaction_target().unwrap();
     assert_eq!(sample.0, 1);
     assert_eq!(station.queue[1].context.stop_target(), Some(sample));
@@ -3133,7 +3891,7 @@ fn an_accepted_stop_only_keeps_samples_from_its_transaction() {
     );
     station.send_meter_value(2, energy, true).unwrap();
     if protocol != OcppVersion::V1_6 {
-      assert_eq!(station.queue.back().unwrap().payload["seqNo"], 2);
+      assert_eq!(station.queue.back().unwrap().payload["seqNo"], 3);
     }
   }
 }
@@ -3265,7 +4023,7 @@ fn an_accepted_end_preserves_an_unwritten_start() {
       reconnect(&mut station);
       station.admit_waiting_calls();
       assert_eq!(station.queue[0].payload["eventType"], "Started");
-      assert!(station.queue[0].payload.get("offline").is_none());
+      assert_eq!(station.queue[0].payload["offline"], true);
       assert_eq!(station.queue[0].payload["seqNo"], 1);
     }
     station.begin_call_write("start".into());
@@ -3394,7 +4152,8 @@ async fn remote_end_cannot_overtake_a_retained_start_after_reconnect() {
     );
     assert!(station.retained_calls.is_empty());
     let update = station.queue[1].payload.clone();
-    let end = station.queue[2].payload.clone();
+    let mut end = station.queue[2].payload.clone();
+    end["offline"] = true.into();
     for _ in 0..2 {
       reconnect(&mut station);
       station.admit_waiting_calls();
@@ -4460,9 +5219,10 @@ async fn drain_mixed_stops(
   let mut elapsed = Duration::ZERO;
   let mut faults = Vec::new();
   let mut live = std::collections::BTreeSet::new();
+  let mut suspensions = Vec::new();
   let mut stops = Vec::new();
   let mut waited = false;
-  for _ in 0..4 * usize::from(count) {
+  for _ in 0..5 * usize::from(count) {
     if station.queue.is_empty() {
       break;
     }
@@ -4485,6 +5245,10 @@ async fn drain_mixed_stops(
         assert!(live.contains(&id), "stop overtook ready sample on {id}");
       }
       stops.push(id);
+    } else if pending.call.context.is_charging_change() {
+      assert_eq!(payload["transactionInfo"]["chargingState"], "SuspendedEVSE");
+      suspensions
+        .push(u16::try_from(payload["evse"]["id"].as_u64().unwrap()).unwrap());
     } else {
       let key = if legacy { "connectorId" } else { "evseId" };
       let id = u16::try_from(payload[key].as_u64().unwrap()).unwrap();
@@ -4511,6 +5275,9 @@ async fn drain_mixed_stops(
   }
   assert!(faults.into_iter().eq(1..=count));
   assert!(live.into_iter().eq(1..=count));
+  if !legacy {
+    assert!(suspensions.into_iter().eq(1..=count));
+  }
   if reverse {
     for chunk in stops.chunks_mut(usize::from(group)) {
       chunk.reverse();
@@ -4594,25 +5361,30 @@ async fn mixed_stops_preserve_faults_and_live_samples_at_capacity() {
 #[ignore = "manual scaling check for waiting triggers and mixed stops"]
 async fn mixed_stops_scale_with_waiting_triggers_at_capacity() {
   let protocol = OcppVersion::V2_0_1;
-  for batch in [1, 4, 2000] {
+  // With one slot per connector, live triggers take the baseline slots.
+  // Each fault and suspension must fit in the remaining status budget.
+  let large_count = u16::try_from(MIN_STATUS_BUDGET / 2).unwrap();
+  let small_count = large_count / 4;
+  for batch in [1, 4, large_count] {
     for slots in [1, 3] {
       for reverse in [false, true] {
         if batch == 1 && reverse {
           continue;
         }
-        let small = drain_mixed_stops(
-          protocol,
-          500,
-          slots * 500,
-          batch.min(500),
-          reverse,
-        )
-        .await;
-        let large =
-          drain_mixed_stops(protocol, 2000, slots * 2000, batch, reverse).await;
+        let drain = |count| {
+          drain_mixed_stops(
+            protocol,
+            count,
+            slots * usize::from(count),
+            batch.min(count),
+            reverse,
+          )
+        };
+        let small = drain(small_count).await;
+        let large = drain(large_count).await;
         eprintln!(
-          "slots={slots} group={batch} reverse={reverse} 500={small:?} \
-           2000={large:?}"
+          "slots={slots} group={batch} reverse={reverse} \
+           {small_count}={small:?} {large_count}={large:?}"
         );
         assert!(large < small * 10);
       }
@@ -4918,7 +5690,8 @@ async fn drain_stop_retries(
   let mut retries = 0;
   while !station.queue.is_empty() {
     let start = std::time::Instant::now();
-    let mut call = station.take_next_call().expect("eligible retry or sample");
+    let (index, mut call) =
+      station.take_next_call().expect("eligible retry or sample");
     elapsed += start.elapsed();
     station.prepare_transaction_write(&mut call).unwrap();
     if let Some((id, _)) = call.context.stop_target() {
@@ -4942,7 +5715,10 @@ async fn drain_stop_retries(
       }
     }
     let heartbeat = call.action == "Heartbeat";
-    station.send_call_frame(&mut write, call).await.unwrap();
+    station
+      .send_call_frame(&mut write, index, call)
+      .await
+      .unwrap();
     let _ = read_ocpp_frame(&mut peer).await;
     if heartbeat {
       let id = station.pending.as_ref().unwrap().message_id.clone();
@@ -5026,7 +5802,7 @@ async fn selection_scales_with_stops_before_ready_triggers() {
     let mut seen = 0;
     while !station.queue.is_empty() {
       let start = std::time::Instant::now();
-      let mut call = station.take_next_call().unwrap();
+      let (index, mut call) = station.take_next_call().unwrap();
       elapsed += start.elapsed();
       station.prepare_transaction_write(&mut call).unwrap();
       if call.triggered_by_csms {
@@ -5034,7 +5810,10 @@ async fn selection_scales_with_stops_before_ready_triggers() {
         assert_eq!(call.payload["evseId"], id);
         seen += 1;
       }
-      station.send_call_frame(&mut write, call).await.unwrap();
+      station
+        .send_call_frame(&mut write, index, call)
+        .await
+        .unwrap();
       let _ = read_ocpp_frame(&mut peer).await;
       let id = station.pending.as_ref().unwrap().message_id.clone();
       station.handle_call_result(&id, &json!({})).unwrap();
@@ -5136,6 +5915,39 @@ async fn recovery_checks_scale_with_waiting_trigger_targets() {
 }
 
 #[test]
+#[ignore = "manual scaling check for offline transaction completion"]
+fn offline_completion_scales_with_retained_history() {
+  for protocol in v2_x_protocols() {
+    let elapsed = |count: u16| {
+      let mut station = charging_fleet(protocol, count);
+      station.config.outbound_queue_limit = 0;
+      station.handle_disconnect("offline");
+      for id in 1..=count {
+        station
+          .set_connector_status(id, "SuspendedEV", false)
+          .unwrap();
+      }
+      let start = std::time::Instant::now();
+      for id in 1..=count {
+        station.stop_transaction(id, None, false, false).unwrap();
+      }
+      let elapsed = start.elapsed();
+      assert_eq!(station.active_transactions, 0);
+      assert_eq!(station.retained_calls.len(), 2 * usize::from(count));
+      check_status_accounting(&station);
+      elapsed
+    };
+    let small = elapsed(2000);
+    let medium = elapsed(4000);
+    let large = elapsed(8000);
+    eprintln!(
+      "{protocol:?} offline stops (2k/4k/8k): {small:?}/{medium:?}/{large:?}"
+    );
+    assert!(large < small * 10);
+  }
+}
+
+#[test]
 #[ignore = "manual scaling check for bulk rollback"]
 fn disconnect_scales_with_queued_starts_and_reports() {
   let elapsed = |count: u16| {
@@ -5163,7 +5975,7 @@ fn disconnect_scales_with_queued_starts_and_reports() {
     );
     check_status_accounting(&station);
     resume_registration(&mut station);
-    assert!(station.queue[0].remote_stop);
+    assert!(station.queue[0].committed_stop);
     elapsed
   };
   let small = elapsed(2000);

@@ -95,6 +95,9 @@ impl Engine {
       | PendingContext::MeterValues { connector, .. } => {
         self.log_meter_values_call_result(*connector);
       }
+      PendingContext::CompletedTxEvent { .. } => {
+        self.log_acknowledged("TransactionEvent");
+      }
       PendingContext::TxEvent {
         connector,
         local_tx_id,
@@ -346,13 +349,23 @@ impl Engine {
           TransactionTriggerReason::Deauthorized.as_str().into();
         stop.payload["transactionInfo"]["stoppedReason"] =
           StopReason::DeAuthorized.as_str().into();
+        // The end already owns the state at its original stop boundary.
+        stop.committed_stop = true;
       }
       stop_queued = true;
     }
     if stop_queued {
+      // The original end predates the denial. Its live triggers must
+      // still see the earlier sample if the end later fails.
+      self.report_charging_change(connector, previous)?;
       return Ok(None);
     }
     if let Err(error) = self.enqueue_stop(connector, local_tx_id, None, false) {
+      // Only a 1.6 denial can lack an ordinary queue slot. A mandatory
+      // 2.x end has dedicated capacity, so surface any internal failure.
+      if self.config.protocol != OcppVersion::V1_6 {
+        return Err(error);
+      }
       self.log(
         LogLevel::Warn,
         format!(
@@ -361,8 +374,8 @@ impl Engine {
         ),
       );
       self.emit_snapshot();
-      // A 1.6 denial exposes a new suspension only if the automatic
-      // stop could not start. Otherwise the response observes the stop.
+      // A denial exposes a new suspension only if the automatic stop
+      // could not start. Otherwise the response observes the stop.
       let status = self.connector_ref(connector)?.status();
       return Ok(self.transaction_status(connector, previous, status));
     }

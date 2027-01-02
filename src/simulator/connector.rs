@@ -1,7 +1,9 @@
 //! Separates a connector's physical phase from the conditions reported over it.
 
+use super::TransactionTriggerReason;
 use super::types::{
-  Authorization, StopState, StoredChargingProfile, TransactionState,
+  Authorization, StopState, StoredChargingProfile, TransactionSample,
+  TransactionState,
 };
 use crate::metering::MeterReadings;
 use crate::{ConnectorStatus, ErrorKind, OcppVersion, OperationError};
@@ -301,14 +303,65 @@ impl ConnectorState {
 
     // Idle depends on the physical connection, even when an outage
     // hides the unplug in the connector status.
-    match self.transaction_phase() {
+    // A pending stop overlays Finishing on the connector display. Events
+    // that would survive a rollback still sample the underlying phase.
+    let denied = self.phase.in_use()
+      && self
+        .transaction
+        .as_ref()
+        .is_some_and(|tx| tx.authorization == Authorization::Denied);
+    match self.phase {
       Phase::Available => "Idle",
-      _ if self.restriction().is_some() => "SuspendedEVSE",
+      _ if denied || self.restriction().is_some() => "SuspendedEVSE",
       Phase::Charging | Phase::Occupied => "Charging",
       Phase::Preparing | Phase::Finishing => "EVConnected",
       Phase::SuspendedEv => "SuspendedEV",
       Phase::SuspendedEvse => "SuspendedEVSE",
     }
+  }
+
+  /// Captures the state and meter readings at a single transaction event.
+  pub(super) fn transaction_sample(
+    &self,
+    protocol: OcppVersion,
+  ) -> TransactionSample {
+    TransactionSample {
+      timestamp: super::now_timestamp(),
+      charging_state: self.charging_state(),
+      readings: self.meter_values.for_protocol(protocol),
+    }
+  }
+
+  /// Uses the same occurrence test for admission and capture. A fault
+  /// has its own trigger even if the EVSE was already suspended (E02.FR.17).
+  pub(super) fn charging_change_target(
+    &self,
+    previous_status: ConnectorStatus,
+  ) -> Option<(&TransactionState, TransactionTriggerReason)> {
+    let tx = self.transaction.as_ref()?;
+    if !tx.started_online {
+      return None;
+    }
+    let previous = match tx.stop {
+      StopState::Idle => tx.latest_charging_state?,
+      StopState::Pending => tx
+        .provisional_changes
+        .last()
+        .map(|change| change.sample.charging_state)
+        .or(tx.latest_charging_state)?,
+      StopState::Queued | StopState::Uncertain => return None,
+    };
+    let current = self.charging_state();
+    let fault = self.condition() == ConnectorCondition::Faulted
+      && previous_status != ConnectorStatus::Faulted;
+    let reason = match (previous, current) {
+      _ if fault => TransactionTriggerReason::AbnormalCondition,
+      _ if previous == current => return None,
+      (_, "Idle") => TransactionTriggerReason::EvCommunicationLost,
+      ("Idle", _) => TransactionTriggerReason::CablePluggedIn,
+      _ => TransactionTriggerReason::ChargingStateChanged,
+    };
+    Some((tx, reason))
   }
 
   /// Returns the service restriction in effect across all three scopes.
@@ -540,6 +593,7 @@ impl ConnectorState {
         self.phase = ConnectorPhase::Finishing;
       }
       TransactionEnd::Stopped => {}
+      TransactionEnd::Disconnected => self.phase = ConnectorPhase::Available,
     }
     self.meter_values.clear_transaction_readings();
     let mut scheduled = false;
@@ -597,4 +651,6 @@ pub(super) enum TransactionEnd {
   CanceledStart,
   /// The session has ended locally or received a stop acknowledgement.
   Stopped,
+  /// A local stop also established that the vehicle is absent.
+  Disconnected,
 }

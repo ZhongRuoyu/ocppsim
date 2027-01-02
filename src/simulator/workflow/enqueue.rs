@@ -10,13 +10,17 @@ use super::super::payloads::{
   MeterValuesV1_6Request, SampledValue_V2_X, SampledValueV1_6, StatusPayload,
   TransactionEvent_V2_X_Request, TransactionInfoPayload, to_value,
 };
-use super::super::types::{RetryOrder, StopState, TransactionSample};
+use super::super::types::{
+  Authorization, ChargingChange, ChargingReport, RetryOrder, StopState,
+  TransactionSample,
+};
 use super::super::{
-  BootReason, Engine, IdTokenType, LogLevel, OcppVersion, OutgoingAction,
-  PendingContext, QueuedCall, ReadingContext, ResponseStatus, Result,
-  TransactionEventRequest, TransactionState, TransactionTriggerReason,
-  TxEventType, Value, anyhow, now_timestamp, validate_boot_notification_fields,
-  validate_data_transfer_fields, validate_outbound_id_token,
+  BootReason, ConnectorStatus, Engine, IdTokenType, LogLevel, OcppVersion,
+  OutgoingAction, PendingContext, QueuedCall, ReadingContext, ResponseStatus,
+  Result, StopReason, TransactionEventRequest, TransactionState,
+  TransactionTriggerReason, TxEventType, Value, anyhow, now_timestamp,
+  validate_boot_notification_fields, validate_data_transfer_fields,
+  validate_outbound_id_token,
 };
 
 impl Engine {
@@ -43,19 +47,41 @@ impl Engine {
     payload: Value,
     context: PendingContext,
   ) {
-    let call = QueuedCall {
-      operation_id: self.operation_origin(),
-      operation: self
-        .dispatch
-        .as_ref()
-        .map(|dispatch| dispatch.operation.clone()),
+    self.enqueue_from(action, payload, context, self.operation_origin());
+  }
+
+  /// Preserves the origin of a sample released by a later operation.
+  fn enqueue_from(
+    &mut self,
+    action: &str,
+    payload: Value,
+    context: PendingContext,
+    operation_id: Option<crate::OperationId>,
+  ) {
+    // A state change inherits the initiating operation ID, but the
+    // operator's receipt still belongs to its StatusNotification.
+    let operation = self
+      .dispatch
+      .as_ref()
+      .filter(|_| !context.is_charging_change())
+      .map(|dispatch| dispatch.operation.clone());
+    let mut call = QueuedCall {
+      operation_id,
+      operation,
       action: action.to_string(),
       payload,
       context,
       triggered_by_csms: false,
-      remote_stop: false,
+      committed_stop: false,
     };
-    self.admit_call(call);
+    if !self.connected && call.context.is_charging_change() {
+      // E11.FR.01-02: keep the timestamp and readings at the transition.
+      call.payload["offline"] = true.into();
+      self.retained_calls.push_back(call);
+      self.emit_diagnostic_work();
+    } else {
+      self.admit_call(call);
+    }
   }
 
   /// Consumes an available slot after the admission check.
@@ -66,8 +92,9 @@ impl Engine {
   /// Inserts a call at its delivery position after checking capacity.
   pub(super) fn admit_call_at(&mut self, index: usize, call: QueuedCall) {
     let limit = self.config.outbound_queue_limit;
+    let ordinary = !call.context.is_charging_change();
     self.insert_queued_call(index, call);
-    if limit != 0 && self.queue.len() == limit {
+    if ordinary && limit != 0 && self.ordinary_queue_depth() == limit {
       self.log(
         LogLevel::Warn,
         format!(
@@ -80,7 +107,7 @@ impl Engine {
   }
 
   /// Accounts for queue membership, including a selected call returned
-  /// to the front while the transport waits for write readiness.
+  /// to its position while the transport waits for write readiness.
   pub(super) fn insert_queued_call(&mut self, index: usize, call: QueuedCall) {
     if let Some((id, _)) = call.context.stop_target() {
       self.waiting_status_triggers.queue_stop(id);
@@ -96,6 +123,8 @@ impl Engine {
     }
     self.queued_status_count +=
       usize::from(call.action == OutgoingAction::StatusNotification.as_str());
+    self.queued_charging_changes +=
+      usize::from(call.context.is_charging_change());
     self.queue.insert(index, call);
   }
 
@@ -110,6 +139,8 @@ impl Engine {
     }
     self.queued_status_count -=
       usize::from(call.action == OutgoingAction::StatusNotification.as_str());
+    self.queued_charging_changes -=
+      usize::from(call.context.is_charging_change());
     Some(call)
   }
 
@@ -169,6 +200,12 @@ impl Engine {
     ))
   }
 
+  /// Automatic updates occupy the status budget, preserving ordinary
+  /// capacity for operator requests.
+  fn ordinary_queue_depth(&self) -> usize {
+    self.queue.len() - self.queued_charging_changes
+  }
+
   /// Checks whether a batch fits without using the reserved boot retry slot.
   pub(in crate::simulator) fn has_outbound_queue_capacity(
     &self,
@@ -185,9 +222,9 @@ impl Engine {
     });
     // Registration keeps the retained prefix separate until status
     // reconciliation. Its slots are still occupied during that time.
-    let mut used = self.queue.len() + usize::from(reserved);
+    let mut used = self.ordinary_queue_depth() + usize::from(reserved);
     if !self.post_boot_ocpp_requests_allowed() {
-      used += self.retained_calls.len();
+      used += self.retained_calls.len() - self.retained_calls.charging_changes;
     }
     limit == 0 || count <= limit.saturating_sub(used)
   }
@@ -451,11 +488,17 @@ impl Engine {
       PendingContext::TxEvent {
         connector,
         local_tx_id,
-        seq_no,
+        charging: ChargingReport::Trigger(ref mut state),
         ..
-      } if call.triggered_by_csms => {
-        call.payload =
-          self.triggered_transaction_payload(connector, local_tx_id, seq_no)?;
+      } => {
+        let (payload, sample) =
+          self.triggered_transaction_payload(connector, local_tx_id)?;
+        *state = Some(sample);
+        call.payload = payload;
+        if !call.triggered_by_csms {
+          // A trigger from a previous connection now awaits registration.
+          call.payload["offline"] = true.into();
+        }
       }
       _ => {}
     }
@@ -524,6 +567,106 @@ impl Engine {
     )
   }
 
+  /// Releases a withdrawn or rejected end's samples after earlier calls
+  /// have been restored. Recovery never samples the connector anew.
+  pub(in crate::simulator) fn recover_charging_changes(
+    &mut self,
+    connector: u16,
+  ) -> Result<()> {
+    let Some(tx) = &self.connector_ref(connector)?.transaction else {
+      return Ok(());
+    };
+    if tx.provisional_changes.is_empty() {
+      return Ok(());
+    }
+    let id = tx.local_id;
+    if tx.stop == StopState::Pending {
+      // A committed end can stay pending over an outage (E11.FR.07).
+      for change in
+        &mut self.transaction_mut(connector, id)?.provisional_changes
+      {
+        change.offline = true;
+      }
+      return Ok(());
+    }
+    debug_assert_eq!(tx.stop, StopState::Idle);
+    let latest = tx.latest_charging_state;
+    let changes = self.update_transaction_statuses(connector, id, |tx| {
+      std::mem::take(&mut tx.provisional_changes)
+    })?;
+    for (index, change) in changes.into_iter().enumerate() {
+      // A preceding live trigger may have reported the suspension at
+      // the stop boundary. Faults always have their own occurrence.
+      if index == 0
+        && change.reason == TransactionTriggerReason::ChargingStateChanged
+        && latest == Some(change.sample.charging_state)
+      {
+        continue;
+      }
+      self.enqueue_charging_change(connector, id, change)?;
+    }
+    Ok(())
+  }
+
+  /// Captures each transaction-related occurrence at its source. A pending
+  /// end defers the decision to report the sample, never the sampling itself.
+  pub(in crate::simulator) fn report_charging_change(
+    &mut self,
+    connector: u16,
+    previous: ConnectorStatus,
+  ) -> Result<()> {
+    if self.config.protocol == OcppVersion::V1_6 {
+      return Ok(());
+    }
+    let state = self.connector_ref(connector)?;
+    let Some((tx, reason)) = state.charging_change_target(previous) else {
+      return Ok(());
+    };
+    let id = tx.local_id;
+    let change = ChargingChange {
+      reason,
+      sample: state.transaction_sample(self.config.protocol),
+      operation_id: self.operation_origin(),
+      offline: !self.connected,
+    };
+    if tx.stop == StopState::Pending {
+      self.update_transaction_statuses(connector, id, |tx| {
+        tx.provisional_changes.push(change);
+      })?;
+      Ok(())
+    } else {
+      self.enqueue_charging_change(connector, id, change)
+    }
+  }
+
+  /// Assigns a sequence only when the occurrence belongs to this session.
+  fn enqueue_charging_change(
+    &mut self,
+    connector: u16,
+    local_tx_id: u64,
+    change: ChargingChange,
+  ) -> Result<()> {
+    let request = TransactionEventRequest {
+      connector,
+      local_tx_id,
+      event_type: TxEventType::Updated,
+      trigger_reason: change.reason,
+      id_token: None,
+      stopped_reason: None,
+    };
+    let (mut payload, context) = self.capture_event(&request, change.sample)?;
+    if change.offline {
+      payload["offline"] = true.into();
+    }
+    self.enqueue_from(
+      OutgoingAction::TransactionEvent.as_str(),
+      payload,
+      context,
+      change.operation_id,
+    );
+    Ok(())
+  }
+
   /// Enqueues an OCPP 2.x `TransactionEvent` request.
   ///
   /// Inputs describe event semantics plus optional ID token and stop reason.
@@ -549,28 +692,7 @@ impl Engine {
       charging_state: self.connector_ref(request.connector)?.charging_state(),
       readings,
     };
-    let protocol = self.config.protocol;
-    let (context, transaction) = self.reserve_transaction_event(
-      request.connector,
-      request.local_tx_id,
-      request.event_type,
-      request.id_token.is_some(),
-    )?;
-    let payload = Self::transaction_event_v2_x_payload(
-      request,
-      transaction,
-      transaction.seq_no,
-      &sample,
-      protocol,
-    );
-    if request.event_type == TxEventType::Ended
-      && transaction.stop == StopState::Idle
-    {
-      // Earlier triggers share this boundary even if the register or
-      // charging state changes before the queue drains. An uncertain
-      // stop cannot admit any more updates before a retry.
-      transaction.end_sample = Some(sample);
-    }
+    let (payload, context) = self.capture_event(request, sample)?;
     self.enqueue_reserved_call(
       OutgoingAction::TransactionEvent.as_str(),
       payload,
@@ -579,23 +701,117 @@ impl Engine {
     Ok(())
   }
 
-  /// Reserves a sequence number without sampling a triggered update.
+  /// Captures immutable event data independently of the delivery queue.
+  fn capture_event(
+    &mut self,
+    request: &TransactionEventRequest,
+    sample: TransactionSample,
+  ) -> Result<(Value, PendingContext)> {
+    let protocol = self.config.protocol;
+    let charging = if request.event_type == TxEventType::Started
+      || request.is_charging_change()
+    {
+      ChargingReport::Scheduled
+    } else {
+      ChargingReport::None
+    };
+    let (context, transaction) = self.reserve_transaction_event(
+      request.connector,
+      request.local_tx_id,
+      request.event_type,
+      request.id_token.is_some(),
+      charging,
+    )?;
+    let seq_no = transaction.capture_sequence(request.event_type);
+    // A captured transition survives reconnects. Its later transmission
+    // cannot supersede a live sample generated with a higher sequence.
+    if matches!(charging, ChargingReport::Scheduled) {
+      transaction.latest_charging_state = Some(sample.charging_state);
+    }
+    let payload = Self::transaction_event_v2_x_payload(
+      request,
+      transaction,
+      seq_no,
+      &sample,
+      protocol,
+    );
+    if request.event_type == TxEventType::Ended {
+      transaction.end_sample = Some(sample);
+    }
+    Ok((payload, context))
+  }
+
+  /// Freezes the remaining history before releasing the connector.
+  /// The end owns one slot per terminating online session (E11/E12).
+  pub(super) fn retain_completed_transaction(
+    &mut self,
+    end: &TransactionEventRequest,
+  ) -> Result<()> {
+    let state = self.connector_ref(end.connector)?;
+    let sample = state.transaction_sample(self.config.protocol);
+    let (mut payload, _) = self.capture_event(end, sample)?;
+    payload["offline"] = true.into();
+    let mut calls = std::mem::take(&mut self.retained_calls);
+    calls.freeze((end.connector, end.local_tx_id), |call| {
+      // F06 requires a current sample. The last possible sampling point
+      // is the stop, even if this EVSE is reused before reconnection.
+      self
+        .sample_triggered_report(call)
+        .expect("session still active");
+      if let PendingContext::TxEvent {
+        charging: ChargingReport::Trigger(Some(state)),
+        ..
+      } = call.context
+      {
+        self
+          .transaction_mut(end.connector, end.local_tx_id)
+          .expect("session still active")
+          .finalize_trigger(state);
+      }
+      call.context = PendingContext::CompletedTxEvent {
+        connector: end.connector,
+        event_type: TxEventType::Updated,
+        charging_change: call.context.is_charging_change(),
+      };
+    });
+    calls.push_back(QueuedCall {
+      operation_id: self.operation_origin(),
+      operation: None,
+      action: OutgoingAction::TransactionEvent.as_str().into(),
+      payload,
+      context: PendingContext::CompletedTxEvent {
+        connector: end.connector,
+        event_type: TxEventType::Ended,
+        charging_change: false,
+      },
+      triggered_by_csms: false,
+      committed_stop: false,
+    });
+    self.retained_calls = calls;
+    Ok(())
+  }
+
+  /// Reserves capacity for a live sample. Its sequence is assigned
+  /// with its readings, so intervening events keep their own identities.
   pub(super) fn enqueue_triggered_transaction_event(
     &mut self,
     connector: u16,
     local_tx_id: u64,
   ) -> Result<()> {
-    let (context, _) = self.reserve_transaction_event(
+    let (context, tx) = self.reserve_transaction_event(
       connector,
       local_tx_id,
       TxEventType::Updated,
       false,
+      ChargingReport::Trigger(None),
     )?;
-    self.try_enqueue_call(
+    tx.pending_triggers += 1;
+    self.enqueue_reserved_call(
       OutgoingAction::TransactionEvent.as_str(),
       Value::Null,
       context,
-    )
+    );
+    Ok(())
   }
 
   /// Reserves an event only after checking the session and queue capacity.
@@ -605,27 +821,30 @@ impl Engine {
     local_tx_id: u64,
     event_type: TxEventType,
     sends_token: bool,
+    charging: ChargingReport,
   ) -> Result<(PendingContext, &mut TransactionState)> {
     self.ensure_transaction_can_queue_event(
       connector,
       local_tx_id,
       event_type,
     )?;
-    // Stop admission is decided before capturing the end sample.
-    if event_type != TxEventType::Ended {
+    // Ends have already passed stop admission. Automatic changes
+    // share the status budget with the transition that generated them.
+    let change = event_type == TxEventType::Updated
+      && matches!(charging, ChargingReport::Scheduled);
+    if event_type != TxEventType::Ended && !change {
       self.ensure_outbound_queue_capacity(
         OutgoingAction::TransactionEvent.as_str(),
       )?;
     }
     let transaction = self.transaction_mut(connector, local_tx_id)?;
-    transaction.seq_no = transaction.seq_no.saturating_add(1);
     let context = PendingContext::TxEvent {
       connector,
       local_tx_id,
       event_type,
-      seq_no: transaction.seq_no,
       credential_generation: sends_token
         .then_some(transaction.credential_generation),
+      charging,
     };
     Ok((context, transaction))
   }
@@ -636,8 +855,7 @@ impl Engine {
     &self,
     connector: u16,
     local_tx_id: u64,
-    seq_no: u64,
-  ) -> Result<Value> {
+  ) -> Result<(Value, &'static str)> {
     let state = self.connector_ref(connector)?;
     let tx = state
       .transaction
@@ -648,11 +866,7 @@ impl Engine {
     let sample = if let Some(sample) = &tx.end_sample {
       sample
     } else {
-      current = TransactionSample {
-        timestamp: now_timestamp(),
-        charging_state: state.charging_state(),
-        readings: state.meter_values.for_protocol(self.config.protocol),
-      };
+      current = state.transaction_sample(self.config.protocol);
       &current
     };
     let request = TransactionEventRequest {
@@ -663,13 +877,14 @@ impl Engine {
       id_token: None,
       stopped_reason: None,
     };
-    Ok(Self::transaction_event_v2_x_payload(
+    let payload = Self::transaction_event_v2_x_payload(
       &request,
       tx,
-      seq_no,
+      tx.seq_no + 1,
       sample,
       self.config.protocol,
-    ))
+    );
+    Ok((payload, sample.charging_state))
   }
 
   /// Encodes the flat charge point identity used by OCPP 1.6.
@@ -832,9 +1047,11 @@ impl Engine {
     protocol: OcppVersion,
   ) -> Value {
     let triggered = request.trigger_reason == TransactionTriggerReason::Trigger;
+    let changed = request.is_charging_change();
     let context = match request.event_type {
       TxEventType::Started => ReadingContext::TransactionBegin,
       TxEventType::Updated if triggered => ReadingContext::Trigger,
+      TxEventType::Updated if changed => ReadingContext::Other,
       TxEventType::Updated => ReadingContext::SamplePeriodic,
       TxEventType::Ended => ReadingContext::TransactionEnd,
     };
@@ -846,18 +1063,44 @@ impl Engine {
       } else {
         None
       };
-    let stopped_reason = request
-      .stopped_reason
-      .and_then(|reason| reason.as_v2_x(protocol));
+    // E05.FR.10 overrides the end reason even on a retry. A physical
+    // disconnect still applies, without changing an earlier live sample.
+    let (trigger_reason, stopped_reason) = if request.event_type
+      == TxEventType::Ended
+      && transaction.authorization == Authorization::Denied
+    {
+      (
+        TransactionTriggerReason::Deauthorized,
+        Some(StopReason::DeAuthorized),
+      )
+    } else {
+      (request.trigger_reason, request.stopped_reason)
+    };
+    let stopped_reason =
+      stopped_reason.and_then(|reason| reason.as_v2_x(protocol));
+    let charging_state = if request.event_type == TxEventType::Ended {
+      Some(
+        if request.ends_disconnected() || sample.charging_state == "Idle" {
+          "Idle"
+        } else {
+          "EVConnected"
+        },
+      )
+    } else if triggered || changed || request.event_type == TxEventType::Started
+    {
+      Some(sample.charging_state)
+    } else {
+      None
+    };
 
     to_value(&TransactionEvent_V2_X_Request {
       event_type: request.event_type.as_str(),
       timestamp: &sample.timestamp,
-      trigger_reason: request.trigger_reason.as_str(),
+      trigger_reason: trigger_reason.as_str(),
       seq_no,
       transaction_info: TransactionInfoPayload {
         transaction_id: &transaction.transaction_uid,
-        charging_state: triggered.then_some(sample.charging_state),
+        charging_state,
         remote_start_id,
         stopped_reason,
       },

@@ -699,8 +699,10 @@ impl Engine {
     }
     // The response schema cannot express a requirement that depends on
     // whether this particular transaction event carried an idToken.
-    if matches!(pending.call.context, PendingContext::TxEvent { .. })
-      && pending.call.payload.get("idToken").is_some()
+    if matches!(
+      pending.call.context,
+      PendingContext::TxEvent { .. } | PendingContext::CompletedTxEvent { .. }
+    ) && pending.call.payload.get("idToken").is_some()
       && !payload["idTokenInfo"]["status"].is_string()
     {
       return Some((

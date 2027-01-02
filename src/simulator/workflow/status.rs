@@ -182,11 +182,39 @@ impl StatusDelivery {
     &self,
     protocol: OcppVersion,
     report: &StatusReport,
+    state: Option<&ConnectorState>,
   ) -> Option<StatusSource> {
     // An unsent release supplies its own occurrence, but will invalidate
     // any earlier confirmation before a later repair reaches the wire.
     if report.covered_by_release(self.unsent_release) {
       return None;
+    }
+    if let Some(tx) = state.and_then(|state| state.transaction.as_ref()) {
+      // The transaction still owns its provisional occurrence. Only its
+      // outcome can establish or withdraw that report.
+      if tx
+        .start_status
+        .iter()
+        .chain(&tx.stop_status)
+        .any(|pending| pending.change.report.sequence == report.sequence)
+      {
+        return None;
+      }
+      // A retained stop can still announce an earlier physical release.
+      // The previous acknowledgement cannot cover a change after it.
+      if let Some(stop) = &tx.stop_status {
+        let earlier = &stop.change.report;
+        if earlier.sequence < report.sequence
+          && earlier.status.wire_status(protocol)
+            != report.status.wire_status(protocol)
+        {
+          return Some(self.refresh_source(
+            protocol,
+            report,
+            Some(earlier.status),
+          ));
+        }
+      }
     }
     if protocol != OcppVersion::V2_1 {
       return (self.unsent_release.is_some()
@@ -265,9 +293,19 @@ impl Engine {
       }
   }
 
-  /// Counts a report once, even when it moves between scheduler queues.
+  /// Checks pressure using the active station settings.
   fn statuses_exceed_budget(&self) -> bool {
-    let limit = self.config.outbound_queue_limit;
+    let targets = self.connectors.len()
+      + usize::from(self.config.protocol == OcppVersion::V1_6);
+    self.statuses_exceed_budget_for(self.config.outbound_queue_limit, targets)
+  }
+
+  /// Counts a report once, even when it moves between scheduler queues.
+  pub(in crate::simulator) fn statuses_exceed_budget_for(
+    &self,
+    limit: usize,
+    targets: usize,
+  ) -> bool {
     if limit == 0 {
       return false;
     }
@@ -278,6 +316,8 @@ impl Engine {
     let outstanding = self.deferred_statuses.len()
       + self.waiting_status_triggers.len()
       + self.queued_status_count
+      + self.queued_charging_changes
+      + self.retained_calls.charging_changes
       + self.provisional_status_count
       - self.unsent_stop_outcomes.len();
     if self.service.suspended {
@@ -286,8 +326,6 @@ impl Engine {
       // ahead of accepted live requests.
       return self.unsent_release_count != 0 || outstanding > budget / 2;
     }
-    let targets = self.connectors.len()
-      + usize::from(self.config.protocol == OcppVersion::V1_6);
     outstanding > budget.saturating_add(targets)
   }
 
@@ -354,14 +392,20 @@ impl Engine {
   /// for an EVSE we still advertise as available. Reopen only when the
   /// entire restoration fits without immediately causing another outage.
   pub(in crate::simulator) fn update_status_pressure(&mut self) {
+    if self.apply_status_pressure() {
+      self.emit_snapshot();
+    }
+  }
+
+  /// Applies the same service restrictions during handshake and between
+  /// inputs. The handshake publishes only after reconnect reconciliation.
+  fn apply_status_pressure(&mut self) -> bool {
     let suspended = self.statuses_exceed_budget()
       || self.release_backlog_full()
       || (self.service.suspended
         && self.config.outbound_queue_limit != 0
         && self.trigger_blocks_recovery());
-    if self.set_service_suspended(suspended) {
-      self.emit_snapshot();
-    }
+    self.set_service_suspended(suspended)
   }
 
   /// A live reservation can still be canceled during a mandatory boot.
@@ -532,7 +576,7 @@ impl Engine {
 
   /// Reconstructs service before deciding what the CSMS still needs.
   pub(in crate::simulator) fn reconcile_reconnected_statuses(&mut self) {
-    self.set_service_suspended(self.release_backlog_full());
+    self.apply_status_pressure();
     for id in 1..=self.config.connectors {
       self.reconcile_status(id);
     }
@@ -1168,7 +1212,7 @@ impl Engine {
       .iter()
       .chain(&self.queue)
       .rev()
-      .skip_while(|call| !call.remote_stop)
+      .skip_while(|call| !call.committed_stop)
       .filter_map(|call| {
         let PendingContext::StatusNotification {
           connector, report, ..
@@ -1180,10 +1224,11 @@ impl Engine {
         if latest.sequence != report.sequence {
           return None;
         }
-        self
-          .status_delivery
-          .get(connector)?
-          .replay_source(protocol, latest)?;
+        self.status_delivery.get(connector)?.replay_source(
+          protocol,
+          latest,
+          self.connectors.get(connector),
+        )?;
         Some(latest.sequence)
       })
       .collect()
@@ -1214,23 +1259,11 @@ impl Engine {
       let status = self.status_for_report(id)?;
       // Preserve occurrence time and order (OCPP 1.6 section 4.9).
       self.remember_status(id, status);
-      // A retained transaction still owns its provisional occurrence.
-      // Only its outcome can establish or withdraw that report.
       let latest = &self.latest_statuses[&id];
-      if let Some(tx) = self
-        .connectors
-        .get(&id)
-        .and_then(|c| c.transaction.as_ref())
-        && tx
-          .start_status
-          .iter()
-          .chain(&tx.stop_status)
-          .any(|pending| pending.change.report.sequence == latest.sequence)
-      {
-        continue;
-      }
       let delivery = self.status_delivery.entry(id).or_default();
-      if let Some(source) = delivery.replay_source(protocol, latest) {
+      if let Some(source) =
+        delivery.replay_source(protocol, latest, self.connectors.get(&id))
+      {
         if last_release.is_some_and(|seq| latest.sequence < seq)
           && !admitted.contains(&latest.sequence)
         {
@@ -1469,7 +1502,7 @@ impl Engine {
       operation: None,
       operation_id: None,
       triggered_by_csms: true,
-      remote_stop: false,
+      committed_stop: false,
       payload: Value::Null,
       context: PendingContext::TriggeredStatus { connector, order },
     }
@@ -1650,7 +1683,7 @@ impl Engine {
       operation: None,
       operation_id: work.origin,
       triggered_by_csms: false,
-      remote_stop: false,
+      committed_stop: false,
       payload: self.status_payload(work.connector, &work.report),
       context: work.report.context(work.connector, work.source.admitted()),
     }
@@ -1747,24 +1780,28 @@ impl Engine {
         .is_some_and(|&next| next > report.sequence)
   }
 
-  /// Preserves occurrence order across admitted and deferred reports.
-  pub(in crate::simulator) fn take_next_call(&mut self) -> Option<QueuedCall> {
+  /// Returns the next call and its place until the transport accepts it.
+  /// Status scheduling promotes earlier occurrences to the front. A call
+  /// passing gated traffic keeps its original position for recovery.
+  pub(in crate::simulator) fn take_next_call(
+    &mut self,
+  ) -> Option<(usize, QueuedCall)> {
     let index = self.next_call_index()?;
     if let Some((id, _)) = self.queue[index].context.stop_target()
       && let Some(status) = self.take_status_before_stop(id)
     {
-      return Some(status);
+      return Some((0, status));
     }
     if matches!(
       self.queue[index].context,
       PendingContext::StatusNotification { .. }
     ) {
-      return self.take_oldest_status();
+      return self.take_oldest_status().map(|status| (0, status));
     }
     if matches!(self.retry_order, RetryOrder::Draining { .. }) {
       self.retry_order = RetryOrder::Unknown;
     }
-    self.remove_queued_call(index)
+    self.remove_queued_call(index).map(|call| (index, call))
   }
 
   /// A queued transaction can still establish an earlier occurrence.

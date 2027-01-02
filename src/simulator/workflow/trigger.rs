@@ -245,8 +245,8 @@ impl Engine {
       return Ok(());
     }
     // A failed start cancels its updates. F06.FR.10 requires every
-    // accepted report, so check the batch before reserving any sequence
-    // numbers. The connector range yields targets in order.
+    // accepted report, so check the whole batch before admission.
+    // The connector range yields targets in order.
     if self.outstanding_calls().any(|call| {
       matches!(
         call.context,

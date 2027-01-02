@@ -732,13 +732,31 @@ fn invalid_profile_unit_is_rejected_before_mutation() {
 
 /// Checks changes between charging and suspension on connector 1.
 /// Only OCPP 1.6 distinguishes these phases in a status notification.
-fn assert_profile_reports(station: &Engine, status_v1_6: &str) {
+fn assert_profile_reports(station: &Engine, expected: &str) {
   if station.config.protocol == OcppVersion::V1_6 {
     assert_eq!(station.queue.len(), 1);
     let report = &station.queue[0];
     assert_eq!(report.action, "StatusNotification");
     assert_eq!(report.payload["connectorId"], 1);
-    assert_eq!(report.payload["status"], status_v1_6);
+    assert_eq!(report.payload["status"], expected);
+  } else if station.connectors[&1]
+    .transaction
+    .as_ref()
+    .unwrap()
+    .started_online
+  {
+    assert_eq!(station.queue.len(), 1);
+    let report = &station.queue[0];
+    assert_eq!(report.action, "TransactionEvent");
+    assert_eq!(report.payload["triggerReason"], "ChargingStateChanged");
+    assert_eq!(report.payload["transactionInfo"]["chargingState"], expected);
+    assert_schema_valid(
+      &schema_path(
+        v2_x_schema_dir(station.config.protocol),
+        "TransactionEventRequest.json",
+      ),
+      &report.payload,
+    );
   } else {
     assert!(station.queue.is_empty());
   }
@@ -766,7 +784,14 @@ fn stored_zero_profile_suspends_subsequent_transaction_start() {
         ConnectorStatus::SuspendedEvse
       );
 
-      let context = simulator.queue.pop_front().unwrap().context;
+      let start = simulator.remove_queued_call(0).unwrap();
+      if protocol != OcppVersion::V1_6 {
+        assert_eq!(
+          start.payload["transactionInfo"]["chargingState"],
+          "SuspendedEVSE"
+        );
+      }
+      let context = start.context;
       let response = if protocol == OcppVersion::V1_6 {
         json!({"transactionId": 42, "idTagInfo": {"status": "Accepted"}})
       } else {
@@ -775,7 +800,7 @@ fn stored_zero_profile_suspends_subsequent_transaction_start() {
       simulator
         .apply_call_result_context(&context, &response)
         .unwrap();
-      let report = simulator.queue.pop_front().unwrap();
+      let report = simulator.remove_queued_call(0).unwrap();
       assert_eq!(report.action, "StatusNotification");
       if protocol == OcppVersion::V1_6 {
         assert_eq!(report.payload["status"], "SuspendedEVSE");
@@ -863,6 +888,9 @@ fn profile_changes_during_stop_apply_only_on_rollback() {
         station.set_v1_6_transaction_id(1, 1, 42).unwrap();
       }
       station.stop_transaction(1, None, false, true).unwrap();
+      station
+        .set_meter_value(1, MeterReading::energy(100))
+        .unwrap();
       if clear {
         station.clear_charging_profiles_matching(Some(1), |_| true);
       } else {
@@ -870,7 +898,17 @@ fn profile_changes_during_stop_apply_only_on_rollback() {
       }
       assert_eq!(station.connectors[&1].status(), ConnectorStatus::Finishing);
       assert_eq!(station.queue.len(), 1);
+      station
+        .set_meter_value(1, MeterReading::energy(200))
+        .unwrap();
       station.handle_disconnect("unsent stop");
+      if protocol != OcppVersion::V1_6 {
+        let event = &station.retained_calls[0].payload;
+        let state = if clear { "Charging" } else { "SuspendedEVSE" };
+        assert_eq!(event["transactionInfo"]["chargingState"], state);
+        assert_eq!(event["meterValue"][0]["sampledValue"][0]["value"], 100);
+        assert_eq!(event["offline"], true);
+      }
       let expected = if !clear {
         ConnectorStatus::SuspendedEvse
       } else if protocol == OcppVersion::V1_6 {

@@ -119,6 +119,7 @@ impl Engine {
       if self.status_for_report(connector)? != previous {
         changed.push(connector);
       }
+      self.report_charging_change(connector, previous)?;
     }
 
     // A station-wide 2.x request never addresses the 1.6 main controller.
@@ -310,10 +311,11 @@ impl Engine {
     {
       return Ok(ResponseStatus::Rejected);
     }
-    // Moving a 1.6 profile can also resume a session on its old target.
-    if self.config.protocol == OcppVersion::V1_6
-      && (self.status_backlog_full()
-        || self.unsent_status_triggers.keys().any(|&id| {
+    // Both versions can generate reports. Moving a 1.6 profile can
+    // also resume a session on its old target.
+    if self.status_backlog_full()
+      || (self.config.protocol == OcppVersion::V1_6
+        && self.unsent_status_triggers.keys().any(|&id| {
           id != 0
             && self.trigger_protected(id)
             && self.connectors[&id].transaction.is_some()
@@ -633,17 +635,64 @@ impl Engine {
     if !self.connectors.contains_key(&connector) {
       return None;
     }
-    let local = self
-      .connector_profile(connector)
-      .map(|profile| (self.wire_charging_limit(profile), profile.unit));
+    self.capped_limit(self.connector_profile(connector), self.config.connectors)
+  }
+
+  /// Applies the station share to an installed or proposed connector limit.
+  fn capped_limit(
+    &self,
+    profile: Option<&StoredChargingProfile>,
+    connectors: u16,
+  ) -> Option<(f64, ChargingRateUnit)> {
+    let local =
+      profile.map(|profile| (self.wire_charging_limit(profile), profile.unit));
     if let Some(cap) = &self.station_max_profile {
-      let count = f64::from(self.config.connectors);
+      let count = f64::from(connectors);
       // Divide in whole tenths so 0.3 split three ways yields 0.1.
       let share = (whole_tenths(cap.limit) / count).floor() / 10.0;
       Some((local.map_or(share, |(limit, _)| limit.min(share)), cap.unit))
     } else {
       local
     }
+  }
+
+  /// Predicts a charging report before installing a limit or resizing.
+  fn limit_changes_charging(
+    &self,
+    state: &ConnectorState,
+    limit: Option<(f64, ChargingRateUnit)>,
+  ) -> bool {
+    let mut proposed = state.clone();
+    proposed.apply_limit(self.phase_for_limit(limit))
+      && proposed.charging_change_target(state.status()).is_some()
+  }
+
+  /// A remote profile can replace only its own transaction's override.
+  pub(super) fn replacement_changes_charging(
+    &self,
+    state: &ConnectorState,
+    profile: &StoredChargingProfile,
+  ) -> bool {
+    let limit = self.capped_limit(Some(profile), self.config.connectors);
+    self.limit_changes_charging(state, limit)
+  }
+
+  /// Checks the effect of redistributing a station maximum. Resizing
+  /// reapplies only allocations that change, preserving local overrides.
+  pub(in crate::simulator) fn resize_changes_charging(
+    &self,
+    count: u16,
+  ) -> bool {
+    self.station_max_profile.is_some()
+      && self.connectors.iter().any(|(&id, state)| {
+        if state.transaction.is_none() {
+          return false;
+        }
+        let profile = self.connector_profile(id);
+        let next = self.capped_limit(profile, count);
+        next != self.capped_limit(profile, self.config.connectors)
+          && self.limit_changes_charging(state, next)
+      })
   }
 
   /// Rounds down to the active protocol's precision without changing the

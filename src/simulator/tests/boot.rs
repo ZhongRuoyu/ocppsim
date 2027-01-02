@@ -926,7 +926,7 @@ fn yielding_status_triggers_preserves_interleaved_meter_requests() {
   }
   // Both types of trigger must wait. Only the status requests yield
   // their slots, in their original order.
-  let next = station.take_next_call().unwrap();
+  let (_, next) = station.take_next_call().unwrap();
   assert!(matches!(
     next.context,
     PendingContext::StartTxV1_6 { connector: 1, .. }
@@ -1139,15 +1139,21 @@ async fn triggered_update_ahead_of_sample(protocol: OcppVersion) -> Engine {
 }
 
 #[tokio::test]
-async fn disconnect_preserves_a_triggered_event_that_passed_a_queued_update() {
-  let mut simulator = triggered_update_ahead_of_sample(OcppVersion::V2_1).await;
-  simulator.handle_disconnect("Disconnected.");
-  simulator.connected = true;
-  simulator.boot_registration_status = BootRegistrationStatus::Accepted;
-  simulator
-    .send_meter_value(1, Measurand::EnergyActiveImportRegister, true)
-    .unwrap();
-  assert_eq!(simulator.queue[0].payload["seqNo"], 4);
+async fn disconnect_preserves_the_sample_a_trigger_passed() {
+  for protocol in v2_x_protocols() {
+    let mut simulator = triggered_update_ahead_of_sample(protocol).await;
+    let mut sample = simulator.queue[0].payload.clone();
+    sample["offline"] = true.into();
+    simulator.handle_disconnect("Disconnected.");
+    simulator.connected = true;
+    simulator.boot_registration_status = BootRegistrationStatus::Accepted;
+    simulator.admit_waiting_calls();
+    simulator
+      .send_meter_value(1, Measurand::EnergyActiveImportRegister, true)
+      .unwrap();
+    assert_eq!(simulator.queue[0].payload, sample);
+    assert_eq!(simulator.queue[1].payload["seqNo"], 4);
+  }
 }
 
 #[tokio::test]
@@ -1159,7 +1165,7 @@ async fn replaying_a_remote_start_cannot_reuse_a_triggered_sequence() {
     let id = station.pending.as_ref().unwrap().message_id.clone();
     station.handle_call_result(&id, &json!({})).unwrap();
 
-    // The remote start takes the unsent sample's slot before disconnect.
+    // The credential is sent first without taking the sample's number.
     station.boot_registration_status = BootRegistrationStatus::Accepted;
     station
       .handle_incoming_call(
@@ -1184,10 +1190,13 @@ async fn replaying_a_remote_start_cannot_reuse_a_triggered_sequence() {
     station.try_send_next(&mut write).await.unwrap();
     let replay = station.pending.as_ref().unwrap();
     assert_eq!(replay.call.payload["triggerReason"], "RemoteStart");
-    assert_eq!(replay.call.payload["seqNo"], 2);
+    assert_eq!(replay.call.payload["seqNo"], 4);
     station.stop_transaction(1, None, false, true).unwrap();
-    assert_eq!(station.queue[0].payload["eventType"], "Ended");
-    assert_eq!(station.queue[0].payload["seqNo"], 4);
+    assert_eq!(station.queue[0].payload["eventType"], "Updated");
+    assert_eq!(station.queue[0].payload["offline"], true);
+    assert_eq!(station.queue[0].payload["seqNo"], 2);
+    assert_eq!(station.queue[1].payload["eventType"], "Ended");
+    assert_eq!(station.queue[1].payload["seqNo"], 5);
   }
 }
 
@@ -1947,9 +1956,12 @@ async fn offline_changes_start_from_the_status_at_disconnect() {
     station.set_connector_status(1, "Available", false).unwrap();
     station.connected = true;
     station.enqueue_unreported_statuses(Duration::ZERO).unwrap();
-    assert_eq!(station.queue.len(), usize::from(sent));
+    assert_eq!(station.queue.len(), 2 * usize::from(sent));
     if sent {
-      assert_eq!(station.queue[0].payload["connectorStatus"], "Available");
+      let event = &station.queue[0].payload;
+      assert_eq!(event["transactionInfo"]["chargingState"], "Idle");
+      assert_eq!(event["offline"], true);
+      assert_eq!(station.queue[1].payload["connectorStatus"], "Available");
     }
   }
 }

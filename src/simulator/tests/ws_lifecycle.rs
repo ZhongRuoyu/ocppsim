@@ -3526,8 +3526,14 @@ fn trigger_message_v2_x_can_trigger_active_transaction_event() {
     .into_iter()
     .enumerate()
     {
-      simulator.queue.clear();
+      simulator.begin_call_write("trigger".into());
+      simulator.handle_call_result("trigger", &json!({})).unwrap();
       simulator.set_connector_status(1, status, false).unwrap();
+      simulator.restore_retained_calls(0);
+      let change = simulator.remove_queued_call(0).unwrap();
+      assert_eq!(change.payload["seqNo"], 2 * index + 3);
+      assert_eq!(change.payload["transactionInfo"]["chargingState"], expected);
+      assert_schema_valid(&schema, &change.payload);
       let response = simulator
         .trigger_message_v2_x(
           crate::ocpp::TriggerMessage_V2_X::TransactionEvent,
@@ -3536,7 +3542,7 @@ fn trigger_message_v2_x_can_trigger_active_transaction_event() {
         .unwrap();
       assert_eq!(response, ResponseStatus::Accepted);
       let event = queued_payload(&simulator, "TransactionEvent");
-      assert_eq!(event["seqNo"], index + 3);
+      assert_eq!(event["seqNo"], 2 * index + 4);
       assert_eq!(event["transactionInfo"]["chargingState"], expected);
       assert_schema_valid(&schema, &event);
     }

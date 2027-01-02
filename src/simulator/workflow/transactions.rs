@@ -1,11 +1,12 @@
 //! Manages local sessions and their outstanding transaction requests.
 
-use super::super::connector::ConnectorChange;
+use super::super::connector::{ConnectorChange, TransactionEnd};
 use super::super::payloads::{
   StartTransactionV1_6Request, StopTransactionV1_6Request, to_value,
 };
 use super::super::types::{
-  Authorization, StopState, StoredChargingProfile, TransactionIdV1_6,
+  Authorization, ChargingReport, StopState, StoredChargingProfile,
+  TransactionIdV1_6,
 };
 use super::super::{
   ConnectorPhase, ConnectorStatus, Engine, IdTokenType, LogLevel, OcppVersion,
@@ -102,6 +103,8 @@ impl Engine {
         start_status: None,
         stop_status: None,
         end_sample: None,
+        provisional_changes: Vec::new(),
+        latest_charging_state: None,
         local_id: local_tx_id,
         transaction_uid: uuid::Uuid::new_v4().to_string(),
         id_token: id_token.clone(),
@@ -118,7 +121,7 @@ impl Engine {
         },
         remote_start_id,
         seq_no: 0,
-        highest_attempted_seq_no: 0,
+        pending_triggers: 0,
       },
       phase,
     );
@@ -213,25 +216,25 @@ impl Engine {
   /// Reconciliation supplies the surviving reports. Restore their places
   /// and transaction order ahead of work queued during registration.
   pub(super) fn admit_recovered_calls(&mut self) {
-    let reserved = self
-      .retained_calls
-      .iter()
-      .rposition(|c| c.remote_stop)
-      .map_or(0, |last| last + 1);
     let before = self.queue.len();
-    self.restore_retained_calls(reserved);
+    // The whole prefix was already admitted before the outage. Do not
+    // let a reduced limit put newer reports ahead of retained events.
+    self.restore_retained_calls(self.retained_calls.len());
     self.queue.rotate_right(self.queue.len() - before);
     self.enqueue_deferred_status_notifications();
   }
 
   /// Restores unwritten calls in order, even after a queue limit reduction.
-  /// Only a reserved end and the prefix it depends on can bypass the limit.
+  /// Reserved predecessors retain their slots across registration.
   pub(in crate::simulator) fn restore_retained_calls(
     &mut self,
     reserved: usize,
   ) {
     for index in 0..self.retained_calls.len() {
-      if index >= reserved && !self.has_outbound_queue_capacity(1) {
+      if index >= reserved
+        && !self.retained_calls[0].context.is_charging_change()
+        && !self.has_outbound_queue_capacity(1)
+      {
         break;
       }
       let mut call = self.retained_calls.pop_front().expect("retained call");
@@ -270,37 +273,13 @@ impl Engine {
       })
   }
 
-  /// Moves the newly queued remote start ahead of this session's updates.
+  /// Gives the remote credential the next transmission (F01.FR.25).
+  /// Section 1.3.2 allows delivery to differ from generation order.
   pub(in crate::simulator) fn prioritize_remote_start_update(
     &mut self,
     index: usize,
-    connector: u16,
-    local_tx_id: u64,
   ) {
-    let mut update = self.queue.pop_back().expect("queued remote start");
-    let PendingContext::TxEvent { seq_no, .. } = &mut update.context else {
-      unreachable!("remote start queued a transaction event");
-    };
-    // Rotate only this transaction's unsent sequence numbers. Reports retain
-    // their own receipts and samples, even with other EVSEs interleaved.
-    for call in self.queue.range_mut(index..).rev() {
-      if let PendingContext::TxEvent {
-        connector: target,
-        local_tx_id: id,
-        seq_no: previous,
-        ..
-      } = &mut call.context
-        && *target == connector
-        && *id == local_tx_id
-      {
-        std::mem::swap(seq_no, previous);
-        // A trigger builds its payload from the rotated number at write.
-        if !call.triggered_by_csms {
-          call.payload["seqNo"] = (*previous).into();
-        }
-      }
-    }
-    update.payload["seqNo"] = (*seq_no).into();
+    let update = self.queue.pop_back().expect("queued remote start");
     self.queue.insert(index, update);
   }
 
@@ -336,7 +315,7 @@ impl Engine {
           return Ok(());
         }
         if let Some(index) = self.queued_stop_index(connector, local_tx_id) {
-          self.queue[index].remote_stop = true;
+          self.queue[index].committed_stop = true;
           return Ok(());
         }
       }
@@ -358,18 +337,17 @@ impl Engine {
       return Err(
         crate::OperationError::new(
           crate::ErrorKind::Unavailable,
-          "A remote stop is waiting for reconnection.",
+          "A transaction end is waiting for reconnection.",
         )
         .into(),
       );
     }
     if report && remote_stop {
-      if transaction.remote_start_queued()
-        && let Some(index) = self
-          .retained_calls
-          .iter()
-          .position(|call| call.context.transaction_target() == target)
-      {
+      let last = self
+        .retained_calls
+        .positions((connector, local_tx_id))
+        .next_back();
+      if let Some(index) = last {
         self.restore_retained_calls(index + 1);
       }
       // A failed end can replenish one report on every retry. Drain
@@ -383,7 +361,7 @@ impl Engine {
       self.ensure_status_capacity(Some(connector))?;
     }
     if !report {
-      return self.stop_transaction_offline(connector, local_tx_id);
+      return self.stop_transaction_offline(connector, local_tx_id, reason);
     }
     self.enqueue_stop(connector, local_tx_id, reason, remote_stop)
   }
@@ -397,7 +375,21 @@ impl Engine {
     reason: Option<&str>,
     remote_stop: bool,
   ) -> Result<()> {
-    if !remote_stop {
+    // E05.FR.10 is mandatory even at capacity. Like a remote stop,
+    // it can own only one unsubmitted end per transaction.
+    let end = (self.config.protocol != OcppVersion::V1_6)
+      .then(|| self.end_event(connector, local_tx_id, reason, remote_stop));
+    let committed = remote_stop
+      || (end.is_some()
+        && self
+          .connector_ref(connector)?
+          .transaction
+          .as_ref()
+          .is_some_and(|tx| tx.authorization == Authorization::Denied));
+    let unplug = end
+      .as_ref()
+      .is_some_and(TransactionEventRequest::ends_disconnected);
+    if !committed {
       let action = if self.config.protocol == OcppVersion::V1_6 {
         OutgoingAction::StopTransaction
       } else {
@@ -405,23 +397,17 @@ impl Engine {
       };
       self.ensure_outbound_queue_capacity(action.as_str())?;
     }
-    match self.config.protocol {
-      OcppVersion::V1_6 => self.stop_transaction_v1_6(
+    if let Some(end) = end {
+      self.enqueue_transaction_event(&end)?;
+    } else {
+      self.stop_transaction_v1_6(
         connector,
         local_tx_id,
         reason,
         remote_stop,
-      )?,
-      OcppVersion::V2_0_1 | OcppVersion::V2_1 => self.stop_transaction_v2_x(
-        connector,
-        local_tx_id,
-        reason,
-        remote_stop,
-      )?,
+      )?;
     }
-    if remote_stop {
-      self.queue.back_mut().expect("queued stop").remote_stop = true;
-    }
+    self.queue.back_mut().expect("queued stop").committed_stop = committed;
     // Accept and reserve a matching retry immediately. A 1.6 stop
     // would otherwise hide the rollback behind another provisional
     // Finishing before a waiting trigger could sample it.
@@ -434,7 +420,7 @@ impl Engine {
         tx.stop = StopState::Queued;
       }
     } else {
-      self.begin_stop(connector, local_tx_id, remote_stop)?;
+      self.begin_stop(connector, local_tx_id, committed, unplug)?;
     }
     self.log_transaction_stopped(connector);
     self.emit_runtime_state();
@@ -446,34 +432,65 @@ impl Engine {
     &mut self,
     connector: u16,
     local_tx_id: u64,
-    remote_stop: bool,
+    reserved: bool,
+    unplug: bool,
   ) -> Result<()> {
+    let protocol = self.config.protocol;
     let state = self.connector_mut(connector)?;
     let previous = state.status();
     state.begin_stop();
+    if unplug {
+      // Earlier live triggers own the pre-disconnect sample. The physical
+      // release itself survives even a withdrawal of the stop request.
+      state
+        .operate(ConnectorChange::Phase(ConnectorPhase::Available), protocol);
+    }
     let status = state.status();
     if previous != status {
       let mut stop = self.pending_status(connector, previous, status);
       if let Some(pending) = &mut stop {
-        pending.reserved = remote_stop;
+        pending.reserved = reserved;
+        if unplug {
+          // The physical release establishes this status independently
+          // of the outcome of the end, even if the vehicle returns.
+          pending.replaced_by = Some(status.wire_status(protocol));
+        }
       }
       self.update_transaction_statuses(connector, local_tx_id, |tx| {
         tx.stop_status = stop;
       })?;
       self.reconcile_status(connector);
     }
-    Ok(())
+    // Denial or an explicit disconnect can coincide with the stop.
+    // Keep that occurrence in case the CSMS rejects the end.
+    self.report_charging_change(connector, previous)
   }
 
-  /// Completes the local stop and warns that the CSMS was not contacted.
+  /// Completes the local receipt independently of outstanding delivery.
   fn stop_transaction_offline(
     &mut self,
     connector: u16,
     local_tx_id: u64,
+    reason: Option<&str>,
   ) -> Result<()> {
-    self.complete_transaction_stop(connector, local_tx_id)?;
+    let end = (self.config.protocol != OcppVersion::V1_6)
+      .then(|| self.end_event(connector, local_tx_id, reason, false));
+    let mut outcome = TransactionEnd::Stopped;
+    let mut replay = false;
+    if let Some(end) = end {
+      replay = self.transaction_mut(connector, local_tx_id)?.started_online;
+      if replay {
+        self.retain_completed_transaction(&end)?;
+      }
+      if end.ends_disconnected() {
+        outcome = TransactionEnd::Disconnected;
+      }
+    }
+    self.clear_transaction(connector, local_tx_id, outcome)?;
     self.log_transaction_stopped(connector);
-    self.log(LogLevel::Warn, "Transaction stop is local only.");
+    if !replay {
+      self.log(LogLevel::Warn, "Transaction stop is local only.");
+    }
     self.emit_runtime_state();
     Ok(())
   }
@@ -580,8 +597,8 @@ impl Engine {
       || self.queued_stop_index(connector, local_tx_id).is_some()
       || self
         .retained_calls
-        .iter()
-        .any(|call| call.context.stop_target() == target)
+        .positions((connector, local_tx_id))
+        .any(|index| self.retained_calls[index].context.stop_target() == target)
   }
 
   /// Resolves transaction-dependent payloads and checks session identity.
@@ -629,67 +646,77 @@ impl Engine {
         .is_ok_and(|tx| tx.stop == StopState::Queued)
     {
       self
-        .begin_stop(connector, local_tx_id, true)
+        .begin_stop(connector, local_tx_id, true, false)
         .expect("session checked before submission");
     }
     if let PendingContext::TxEvent {
       connector,
       local_tx_id,
-      seq_no,
+      event_type,
       credential_generation,
+      charging,
       ..
     } = *context
     {
       let tx = self
         .transaction_mut(connector, local_tx_id)
         .expect("session checked before submission");
-      // A trigger can pass older events during pending registration.
-      tx.highest_attempted_seq_no = tx.highest_attempted_seq_no.max(seq_no);
+      // Before submission a live trigger can still be resampled, and
+      // an uncommitted local end can still be withdrawn.
+      if let ChargingReport::Trigger(state) = charging {
+        tx.finalize_trigger(state.expect("sampled before submission"));
+      } else if event_type == TxEventType::Ended {
+        debug_assert_eq!(tx.pending_triggers, 0);
+        tx.seq_no += 1;
+      }
       if let Some(generation) = credential_generation {
         tx.attempted_credential_generation = Some(generation);
       }
     }
   }
 
-  /// Queues the final event with the effective trigger and stop reason.
-  fn stop_transaction_v2_x(
-    &mut self,
+  /// Describes the same stop boundary for online and offline delivery.
+  fn end_event(
+    &self,
     connector: u16,
     local_tx_id: u64,
     reason: Option<&str>,
     remote_stop: bool,
-  ) -> Result<()> {
-    let deauthorized = self
-      .connector_ref(connector)?
-      .transaction
-      .as_ref()
-      .is_some_and(|transaction| {
-        transaction.authorization == Authorization::Denied
-      });
-    let (trigger_reason, stopped_reason) = if deauthorized {
-      (
-        TransactionTriggerReason::Deauthorized,
-        StopReason::DeAuthorized,
-      )
-    } else {
-      let trigger_reason = if remote_stop {
-        TransactionTriggerReason::RemoteStop
-      } else {
-        TransactionTriggerReason::StopAuthorized
-      };
-      (
-        trigger_reason,
-        map_stop_reason_v2_x(self.config.protocol, reason, remote_stop),
-      )
+  ) -> TransactionEventRequest {
+    use TransactionTriggerReason as Trigger;
+
+    let stopped_reason =
+      map_stop_reason_v2_x(self.config.protocol, reason, remote_stop);
+    let v2_1 = self.config.protocol == OcppVersion::V2_1;
+    // E06.FR.15-16: prefer a known cause to a generic driver stop.
+    let trigger_reason = match stopped_reason {
+      StopReason::EvDisconnected => Trigger::EvCommunicationLost,
+      StopReason::DeAuthorized => Trigger::Deauthorized,
+      StopReason::Remote => Trigger::RemoteStop,
+      StopReason::EmergencyStop
+      | StopReason::GroundFault
+      | StopReason::OvercurrentFault
+      | StopReason::PowerLoss
+      | StopReason::PowerQuality
+      | StopReason::Reboot
+      | StopReason::ReqEnergyTransferRejected => Trigger::AbnormalCondition,
+      StopReason::EnergyLimitReached => Trigger::EnergyLimitReached,
+      StopReason::TimeLimitReached => Trigger::TimeLimitReached,
+      // Treat an explicit credit stop as a simulated cost limit (E16.FR.06).
+      StopReason::LocalOutOfCredit if v2_1 => Trigger::CostLimitReached,
+      StopReason::SocLimitReached if v2_1 => Trigger::SocLimitReached,
+      StopReason::ImmediateReset => Trigger::ResetCommand,
+      StopReason::Timeout => Trigger::EvConnectTimeout,
+      _ => Trigger::StopAuthorized,
     };
-    self.enqueue_transaction_event(&TransactionEventRequest {
+    TransactionEventRequest {
       connector,
       local_tx_id,
       event_type: TxEventType::Ended,
       trigger_reason,
       id_token: None,
       stopped_reason: Some(stopped_reason),
-    })
+    }
   }
 
   /// Identifies the connector whose transaction stopped locally.
@@ -754,8 +781,16 @@ impl Engine {
       self.connector_ref(connector)?.validate_change(change)?;
       None
     };
+    // An online transaction can still generate reports while disconnected.
+    // Preserve local controls that do not add to the offline backlog.
     if is_connected {
       self.ensure_status_capacity(Some(connector))?;
+    } else if protocol != OcppVersion::V1_6 && self.status_backlog_full() {
+      let mut proposed = self.connector_ref(connector)?.clone();
+      proposed.operate(change, protocol);
+      if proposed.charging_change_target(previous).is_some() {
+        self.ensure_status_capacity(Some(connector))?;
+      }
     }
     if registered {
       self.ensure_operation_capacity(
@@ -802,6 +837,8 @@ impl Engine {
     }
     if connector == 0 {
       self.reconcile_reservations(is_connected);
+    } else {
+      self.report_charging_change(connector, previous)?;
     }
     // Admission normally publishes work. A local command can instead
     // leave reports waiting for registration or queue capacity.

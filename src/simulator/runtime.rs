@@ -231,9 +231,14 @@ impl SimulatorHandle {
   /// Reducing the connector count requires every removed connector to be idle.
   /// An active transaction on a removed connector rejects the operation before
   /// any settings change, including when reconnecting to the same target.
+  /// The same protection applies until queued OCPP 2.x events from
+  /// a locally completed transaction have been submitted.
   /// Reconnecting to the same target must preserve unsent releases
   /// and leave room for cancellations on the remaining connectors.
   /// An incompatible change fails with [`ErrorKind::Unavailable`].
+  /// When the status backlog is full, resizing an OCPP 2.x station
+  /// fails with [`ErrorKind::QueueFull`] before settings change if the
+  /// new charging limits would generate a charging state report.
   /// A transaction reported to the CSMS must keep its charge point ID,
   /// protocol and effective URL. During an OCPP 1.6 security upgrade, both
   /// the configured URL and the last successfully negotiated URL are valid
@@ -418,6 +423,9 @@ impl SimulatorHandle {
   ///
   /// When connected and registered, the receipt covers the effective
   /// `StatusNotification`. Otherwise it completes locally.
+  /// For ongoing OCPP 2.x transactions started online, the simulator
+  /// separately reports changes in charging state, including changes
+  /// made while disconnected.
   /// During registration, the simulator retains admitted changes for
   /// delivery on the same connection. Idle connectors remain unavailable
   /// for new bookings until initial registration succeeds.
@@ -426,7 +434,8 @@ impl SimulatorHandle {
   ///
   /// An unknown connector or invalid controller status prevents the change.
   /// A full outbound queue prevents the change when registered. The
-  /// status backlog can also prevent admission during registration.
+  /// status backlog can also prevent admission during registration or
+  /// when an offline change would add a charging state report.
   /// A deauthorized transaction rejects `Charging` and `Occupied` until
   /// it ends.
   pub fn set_connector_status(
@@ -512,10 +521,14 @@ impl SimulatorHandle {
   /// unless a stop has already been queued. Samples taken during a pending
   /// or uncertain stop omit the transaction ID.
   /// The receipt covers the response to that request.
-  /// If an accepted remote stop follows a queued transaction sample,
-  /// disconnecting interrupts the receipt with [`crate::Delivery::NotSent`].
-  /// The simulator still reports that sample before the remote stop
-  /// when registration permits delivery again.
+  /// Disconnecting before submission interrupts the receipt with
+  /// [`crate::Delivery::NotSent`]. The simulator retains the sample for
+  /// an OCPP 2.x transaction started online or an accepted remote stop and
+  /// reports it when registration permits delivery again.
+  /// If the transaction start rolls back, the simulator discards its
+  /// unsent samples along with the start.
+  /// The replay retains the originating operation ID in observations.
+  /// The interrupted receipt remains final.
   ///
   /// # Errors
   ///
@@ -645,10 +658,15 @@ impl SimulatorHandle {
   }
 
   /// Stops an active transaction.
-  /// Offline stops complete locally unless an accepted remote stop is
-  /// awaiting reconnection. A remote request can reuse a queued local stop.
-  /// If the connection closes before transmission, the local receipt
-  /// reports [`crate::Delivery::NotSent`] and the remote stop remains due.
+  /// An offline stop completes locally. For an OCPP 2.x transaction
+  /// started online, the simulator keeps the end and earlier unsent
+  /// events for delivery to the same station and CSMS after reconnect.
+  /// Reusing the connector does not change these events or the receipt.
+  ///
+  /// An accepted remote stop or OCPP 2.x deauthorization can reuse a
+  /// queued local stop. If the connection closes before transmission,
+  /// its local receipt reports [`crate::Delivery::NotSent`] and the end
+  /// remains due.
   /// An OCPP 2.x transaction started offline also stops locally after
   /// reconnecting, including when the new connection uses OCPP 1.6.
   /// A registered station reports any resulting connector status change
@@ -668,8 +686,8 @@ impl SimulatorHandle {
   /// The receipt reports a missing transaction, a reason unsupported by the
   /// selected protocol, or an unsuccessful OCPP exchange.
   /// The receipt reports [`ErrorKind::Unavailable`] for a second stop during
-  /// an outstanding OCPP 2.x end or an offline stop while a remote stop
-  /// awaits reconnection.
+  /// an outstanding OCPP 2.x end or an offline stop while a remote or
+  /// mandatory stop awaits reconnection.
   pub fn stop_transaction(
     &self,
     connector: u16,

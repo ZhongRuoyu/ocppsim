@@ -613,9 +613,10 @@ impl Engine {
       dispatch: None,
       response_origin: None,
       local_auth_list_version: 0,
-      retained_calls: VecDeque::new(),
+      retained_calls: types::RetainedCalls::default(),
       queue: VecDeque::new(),
       queued_status_count: 0,
+      queued_charging_changes: 0,
       provisional_status_count: 0,
       #[cfg(test)]
       status_selection_work: 0,
@@ -1164,18 +1165,29 @@ impl Engine {
     {
       return Some("Cannot remove a connector with an active transaction.");
     }
-    let has_remote_transaction = self.connectors.values().any(|state| {
-      state.transaction.as_ref().is_some_and(|tx| {
-        tx.started_online
-          || tx.remote_start_id.is_some()
-          || tx.highest_attempted_seq_no > 0
-      })
+    // Locally completed events still belong to the old station. Do
+    // not send historical readings to a different CSMS or EVSE layout.
+    let mut has_remote_transaction = self.connectors.values().any(|state| {
+      state
+        .transaction
+        .as_ref()
+        .is_some_and(|tx| tx.started_online)
     });
+    for call in self.retained_calls.iter() {
+      if let PendingContext::CompletedTxEvent { connector, .. } = call.context {
+        if connector > target.connectors {
+          return Some(
+            "Cannot remove an EVSE with pending transaction events.",
+          );
+        }
+        has_remote_transaction = true;
+      }
+    }
     // An upgrade changes the configured scheme before the handshake.
     // Keep the transaction's previous endpoint reachable until it succeeds.
     (has_remote_transaction
       && !target.matches_target(&self.config, self.last_connected_url.as_ref()))
-    .then_some("An active transaction belongs to the current CSMS and station.")
+    .then_some("Transaction events belong to the current CSMS and station.")
   }
 
   /// Checks only identifiers and profile filters that survive resizing.
@@ -1258,6 +1270,21 @@ impl Engine {
     }
     if target.protocol != OcppVersion::V1_6 {
       self.validate_retained_integers(target)?;
+      // Settings survive a failed handshake. New connectors cannot
+      // supply headroom for their own resize, and removed connectors
+      // cannot supply it afterwards. Allow a reconnect that adds no work.
+      if target.connectors != self.config.connectors
+        && self.statuses_exceed_budget_for(
+          target.outbound_queue_limit,
+          usize::from(target.connectors.min(self.config.connectors)),
+        )
+        && self.resize_changes_charging(target.connectors)
+      {
+        return Err(OperationError::new(
+          ErrorKind::QueueFull,
+          "Earlier charging reports must drain before resizing the station.",
+        ));
+      }
     }
     for (&key, entry) in &self.configuration {
       if key != key.canonical()
@@ -1690,6 +1717,7 @@ impl Engine {
     self.pending = None;
     self.queue.clear();
     self.queued_status_count = 0;
+    self.queued_charging_changes = 0;
     self.incoming_message_ids.clear();
     self.log(
       LogLevel::Info,
@@ -1764,25 +1792,29 @@ impl Engine {
   fn unwind_queued_calls(&mut self) -> VecDeque<PendingOperation> {
     let calls = std::mem::take(&mut self.queue);
     self.queued_status_count = 0;
+    self.queued_charging_changes = 0;
     // Bulk rollback can end many sessions. Filter their retained work
     // once after all outcomes are known, instead of once per start.
-    let mut retained = std::mem::take(&mut self.retained_calls);
+    let mut retained = VecDeque::new();
+    let mut earlier = std::mem::take(&mut self.retained_calls).into_calls();
     let mut interrupted = VecDeque::new();
     // An accepted end owns its provisional status and unwritten
     // predecessors. Other 1.6 attempts cannot roll that status back.
     let stopping: BTreeSet<_> = calls
       .iter()
-      .filter(|call| call.remote_stop)
+      .filter(|call| call.committed_stop)
       .filter_map(|call| call.context.stop_target())
       .collect();
     // Keep the pending call visible during rollback. A queued duplicate
     // cannot undo an earlier stop that may already have reached the CSMS.
     let mut before_stop = false;
     for mut call in calls.into_iter().rev() {
+      // Interrupt the receipt once. Replaying the same sample still
+      // belongs to its original operation, even after a refused write.
       if let Some(operation) = call.operation.take() {
         interrupted.push_front(operation);
       }
-      before_stop |= call.remote_stop;
+      before_stop |= call.committed_stop;
       let ending = call
         .context
         .transaction_target()
@@ -1810,30 +1842,18 @@ impl Engine {
           }
           continue;
         }
-        PendingContext::TxEvent {
-          connector,
-          local_tx_id,
-          ..
-        } => {
-          let Ok(tx) = self.transaction_mut(connector, local_tx_id) else {
-            continue;
-          };
-          tx.seq_no = tx.highest_attempted_seq_no;
-          if !ending && !call.is_remote_start() {
+        PendingContext::TxEvent { event_type, .. } => {
+          if !ending && event_type == TxEventType::Ended {
             continue;
           }
-          // E11.FR.01-02 covers events generated during the outage. Keep
-          // the online event's metadata, freezing a live update at its
-          // end sample so it cannot bypass registration as a new trigger.
-          if call.triggered_by_csms {
-            self
-              .sample_triggered_report(&mut call)
-              .expect("retained transaction was just validated");
-            call.triggered_by_csms = false;
-          }
+          // E11.FR.07 applies to every transaction event still queued.
+          // A previous connection's trigger cannot bypass registration.
+          call.triggered_by_csms = false;
+          call.payload["offline"] = true.into();
         }
+        PendingContext::CompletedTxEvent { .. } => {}
         PendingContext::MeterValues { .. } if ending => {}
-        PendingContext::StopTxV1_6 { .. } if call.remote_stop => {}
+        PendingContext::StopTxV1_6 { .. } if call.committed_stop => {}
         // Keep the position of an admitted report, never its old wire
         // value. Reconciliation decides which occurrences still apply.
         PendingContext::StatusNotification { .. } if before_stop => {
@@ -1841,24 +1861,22 @@ impl Engine {
         }
         _ => continue,
       }
-      call.operation_id = None;
       retained.push_front(call);
     }
-    retained.retain(|call| {
-      let Some((id, local_tx_id)) = call.context.transaction_target() else {
-        return true;
-      };
-      let Ok(tx) = self.transaction_mut(id, local_tx_id) else {
-        return false;
-      };
-      // Retained events already own their sequence numbers, including
-      // while a new registration allows only explicitly triggered work.
-      if let PendingContext::TxEvent { seq_no, .. } = call.context {
-        tx.seq_no = tx.seq_no.max(seq_no);
-      }
-      true
+    // A second outage can interrupt registration before the earlier
+    // prefix was admitted. Newer transitions must follow that prefix.
+    earlier.append(&mut retained);
+    // Cancel only dependencies of starts rolled back above. Frozen
+    // events no longer depend on a connector's current transaction.
+    earlier.retain(|call| {
+      call
+        .context
+        .transaction_target()
+        .is_none_or(|(id, local_tx_id)| {
+          self.transaction_mut(id, local_tx_id).is_ok()
+        })
     });
-    self.retained_calls = retained;
+    self.retained_calls.replace(earlier);
     interrupted
   }
 
@@ -1874,6 +1892,9 @@ impl Engine {
     // the starting point for offline changes, in occurrence order.
     for id in 1..=self.config.connectors {
       self.remember_status(id, self.connectors[&id].status());
+      self
+        .recover_charging_changes(id)
+        .expect("retained connector");
     }
     self.disconnected_at = Some(Instant::now());
     self.log(LogLevel::Warn, message);
@@ -1888,7 +1909,7 @@ impl Engine {
     &mut self,
     write: &mut impl WsMessageSink,
   ) -> Option<NextSend> {
-    let error = match self.try_send_next(write).await {
+    let (index, error) = match self.try_send_next(write).await {
       Ok(next) => return Some(next),
       Err(error) => error,
     };
@@ -1896,7 +1917,7 @@ impl Engine {
     // publishes the final state before waking any interrupted callers.
     let failed = match &mut self.pending {
       Some(pending) => &mut pending.call,
-      None => self.queue.front_mut().expect("unsent CALL"),
+      None => &mut self.queue[index],
     };
     let operation = failed.operation.take();
     if error.is::<DisconnectRequested>() {
@@ -1924,11 +1945,12 @@ impl Engine {
     }
   }
 
-  /// Sends the first eligible CALL frame when no pending request exists.
+  /// Sends the first eligible CALL when no request is pending. On failure,
+  /// returns its queue index so a refused write fails the correct receipt.
   async fn try_send_next(
     &mut self,
     write: &mut impl WsMessageSink,
-  ) -> Result<NextSend> {
+  ) -> Result<NextSend, (usize, anyhow::Error)> {
     // Resolve the previous input before the next report or inbound CALL.
     self.update_status_pressure();
     let previous_depth = self.queue.len();
@@ -1948,7 +1970,7 @@ impl Engine {
     if self.pending.is_some() {
       return Ok(NextSend::OnEvent);
     }
-    let Some(mut call) = self.take_next_call() else {
+    let Some((index, mut call)) = self.take_next_call() else {
       return Ok(NextSend::OnEvent);
     };
     if self.superseded_release_correction(&call) {
@@ -1968,7 +1990,10 @@ impl Engine {
       );
       return Ok(NextSend::Immediate);
     }
-    self.send_call_frame(write, call).await?;
+    self
+      .send_call_frame(write, index, call)
+      .await
+      .map_err(|error| (index, error))?;
     self.admit_waiting_calls();
     self.enqueue_pending_security_event_notifications();
     self.emit_runtime_state();
@@ -1980,9 +2005,24 @@ impl Engine {
     Ok(NextSend::OnEvent)
   }
 
-  /// Records a possible transmission before the next suspension point.
+  /// Bypasses scheduling in tests while sampling the actual submitted call.
+  #[cfg(test)]
   fn begin_call_write(&mut self, message_id: String) {
-    let call = self.remove_queued_call(0).expect("selected CALL");
+    let mut call = self.remove_queued_call(0).expect("queued CALL");
+    self
+      .prepare_transaction_write(&mut call)
+      .expect("valid CALL");
+    self.record_submitted_call(call, message_id);
+  }
+
+  /// Records a possible transmission before the next suspension point.
+  fn begin_call_write_at(&mut self, index: usize, message_id: String) {
+    let call = self.remove_queued_call(index).expect("selected CALL");
+    self.record_submitted_call(call, message_id);
+  }
+
+  /// Commits the prepared sample and starts tracking the pending request.
+  fn record_submitted_call(&mut self, call: QueuedCall, message_id: String) {
     self.record_transaction_write(&call.context);
     if let Some(operation) = &call.operation {
       let transaction_uid = match call.context {
@@ -2050,10 +2090,12 @@ impl Engine {
     {
       return false;
     }
-    // During Pending a trigger may pass ordinary updates, but the
-    // next event must carry any accepted remote start ID (F01.FR.25).
-    if self.boot_registration_status == BootRegistrationStatus::Pending
-      && call.triggered_by_csms
+    // A trigger during Pending or a state change during recovery can
+    // pass ordinary traffic. The next event must still carry an accepted
+    // remote start ID, even if its call awaits a free slot (F01.FR.25).
+    if (call.context.is_charging_change()
+      || (self.boot_registration_status == BootRegistrationStatus::Pending
+        && call.triggered_by_csms))
       && let PendingContext::TxEvent {
         connector,
         local_tx_id,
@@ -2134,6 +2176,7 @@ impl Engine {
         ..
       } => {
         let changes = self.fail_stop(context, stop_outcome);
+        self.recover_charging_changes(*connector)?;
         self
           .report_transaction_status(*connector, changes)
           .map(|seq| {
@@ -2141,6 +2184,7 @@ impl Engine {
           })
       }
       PendingContext::TxEvent { .. }
+      | PendingContext::CompletedTxEvent { .. }
       | PendingContext::Heartbeat
       | PendingContext::DataTransfer
       | PendingContext::DiagnosticsStatusNotification

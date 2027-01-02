@@ -308,7 +308,7 @@ fn denial_supersedes_charging_overrides_even_with_a_queued_stop() {
       );
 
       if failure == "unsent" {
-        station.handle_disconnect("stop discarded");
+        station.handle_disconnect("unsent stop");
       } else {
         station.pending = Some(PendingCall {
           message_id: "stop".into(),
@@ -329,7 +329,15 @@ fn denial_supersedes_charging_overrides_even_with_a_queued_stop() {
       }
       for status in ["Charging", "Occupied"] {
         assert!(station.set_connector_status(1, status, false).is_err());
-        assert_deauthorized_transaction(&station);
+        if !legacy && failure == "unsent" {
+          assert_eq!(
+            station.connectors[&1].status(),
+            ConnectorStatus::Finishing
+          );
+          assert_deauthorized_end(protocol, &station.retained_calls[0].payload);
+        } else {
+          assert_deauthorized_transaction(&station);
+        }
       }
       if failure == "error" {
         // The change observed at denial preceded the assignment.
@@ -1111,21 +1119,61 @@ fn stop_transaction_v1_6_remote_reason_is_preserved() {
 }
 
 #[test]
-fn stop_transaction_v2_x_remote_reason_is_preserved() {
-  for_each_v2_x_simulator(|_, mut simulator| {
-    simulator
-      .start_transaction(1, "TOKEN".to_string(), false, None, true)
-      .expect("start should succeed");
-    simulator.queue.clear();
-
-    simulator
-      .stop_transaction(1, Some("Remote"), false, true)
-      .expect("stop should enqueue");
-
-    let payload = queued_payload(&simulator, "TransactionEvent");
-    assert_eq!(payload["eventType"], json!("Ended"));
-    assert_eq!(payload["transactionInfo"]["stoppedReason"], json!("Remote"));
-  });
+fn explicit_end_causes_use_their_own_triggers_and_ordinary_slots() {
+  for protocol in v2_x_protocols() {
+    let schema =
+      schema_path(v2_x_schema_dir(protocol), "TransactionEventRequest.json");
+    let mut cases = vec![
+      ("Local", "StopAuthorized", "EVConnected"),
+      ("DeAuthorized", "Deauthorized", "EVConnected"),
+      ("Remote", "RemoteStop", "EVConnected"),
+      ("GroundFault", "AbnormalCondition", "EVConnected"),
+      ("OvercurrentFault", "AbnormalCondition", "EVConnected"),
+      ("ImmediateReset", "ResetCommand", "EVConnected"),
+      ("TimeLimitReached", "TimeLimitReached", "EVConnected"),
+      ("EnergyLimitReached", "EnergyLimitReached", "EVConnected"),
+      ("EVDisconnected", "EVCommunicationLost", "Idle"),
+      ("Timeout", "EVConnectTimeout", "Idle"),
+    ];
+    if protocol == OcppVersion::V2_1 {
+      cases.push(("LocalOutOfCredit", "CostLimitReached", "EVConnected"));
+      cases.push(("SOCLimitReached", "SoCLimitReached", "EVConnected"));
+      cases.push((
+        "ReqEnergyTransferRejected",
+        "AbnormalCondition",
+        "EVConnected",
+      ));
+    } else {
+      cases.push(("LocalOutOfCredit", "StopAuthorized", "EVConnected"));
+    }
+    for (reason, trigger, state) in cases {
+      let mut station = simulator_for_tests_with_protocol(protocol);
+      station.config.outbound_queue_limit = 1;
+      station
+        .start_transaction(1, "driver".into(), false, None, true)
+        .unwrap();
+      // A reason supplied by the operator never reserves the capacity of
+      // a real CSMS request. Refusal must leave the vehicle connected.
+      assert!(
+        station
+          .stop_transaction(1, Some(reason), false, true)
+          .is_err()
+      );
+      assert_eq!(station.connectors[&1].charging_state(), "Charging");
+      station.queue.clear();
+      station
+        .stop_transaction(1, Some(reason), false, true)
+        .unwrap();
+      let event = queued_payload(&station, "TransactionEvent");
+      assert_eq!(event["eventType"], "Ended");
+      assert_eq!(event["triggerReason"], trigger);
+      assert_eq!(event["transactionInfo"]["stoppedReason"], reason);
+      assert_eq!(event["transactionInfo"]["chargingState"], state);
+      assert!(!station.queue[0].committed_stop);
+      assert_eq!(station.queued_charging_changes, 0);
+      assert_schema_valid(&schema, &event);
+    }
+  }
 }
 
 #[test]
@@ -1761,7 +1809,7 @@ fn v1_6_denial_distinguishes_initial_and_new_suspensions() {
     }
     for (id, status) in expected {
       station.admit_waiting_calls();
-      let call = station.take_next_call().unwrap();
+      let (_, call) = station.take_next_call().unwrap();
       assert_eq!(call.payload["connectorId"], id);
       assert_eq!(call.payload["status"], status);
       if id == 1 {
@@ -1855,6 +1903,7 @@ fn v2_x_deauthorization_survives_end_failures() {
     for event_type in [TxEventType::Started, TxEventType::Updated] {
       for failure in ["timeout", "error", "invalid"] {
         let mut simulator = pending_v2_x_authorization(protocol, event_type);
+        simulator.connected = true;
         simulator.config.request_timeout = Duration::ZERO;
         simulator
           .handle_call_result(
@@ -1884,7 +1933,11 @@ fn v2_x_deauthorization_survives_end_failures() {
           apply_test_limit(&mut simulator, limit);
           assert_deauthorized_transaction(&simulator);
         }
-        simulator.queue.clear();
+        assert_eq!(
+          simulator.queued_charging_changes,
+          usize::from(failure == "error")
+        );
+        while simulator.remove_queued_call(0).is_some() {}
         simulator
           .stop_transaction(1, Some("Remote"), true, true)
           .expect("retry retains deauthorization reason");
@@ -1918,6 +1971,7 @@ fn v2_x_deauthorization_reuses_queued_end_snapshot() {
       let mut expected = simulator.queue[0].payload.clone();
       expected["triggerReason"] = json!("Deauthorized");
       expected["transactionInfo"]["stoppedReason"] = json!("DeAuthorized");
+      expected["transactionInfo"]["chargingState"] = json!("EVConnected");
       simulator
         .set_meter_value(1, MeterReading::energy(5678))
         .expect("change current reading");
@@ -1941,8 +1995,10 @@ fn v2_x_deauthorization_reuses_queued_end_snapshot() {
       simulator.handle_disconnect("connection lost before the end was sent");
       assert_eq!(
         simulator.connectors[&1].status(),
-        ConnectorStatus::SuspendedEvse
+        ConnectorStatus::Finishing
       );
+      expected["offline"] = true.into();
+      assert_eq!(simulator.retained_calls[0].payload, expected);
     }
   }
 }
@@ -1978,15 +2034,11 @@ async fn v2_x_deauthorization_keeps_connection_when_queue_full() {
       .handle_ws_text(response, &mut write)
       .await
       .expect("valid rejection must not disconnect on queue pressure");
-    assert_deauthorized_transaction(&simulator);
     assert_eq!(
-      simulator.connectors[&1]
-        .transaction
-        .as_ref()
-        .unwrap()
-        .seq_no,
-      seq_no
+      simulator.connectors[&1].status(),
+      ConnectorStatus::Finishing
     );
+    assert_eq!(simulator.queue[1].payload["seqNo"], seq_no + 1);
     simulator
       .try_send_next(&mut write)
       .await
@@ -2016,6 +2068,21 @@ async fn v2_x_deauthorization_keeps_connection_when_queue_full() {
       ..
     } = read_ocpp_frame(&mut server_read).await
     else {
+      panic!("expected the mandatory end");
+    };
+    assert_eq!(action, "TransactionEvent");
+    assert_deauthorized_end(protocol, &payload);
+    simulator
+      .handle_call_result(&message_id, &json!({}))
+      .unwrap();
+    simulator.try_send_next(&mut write).await.unwrap();
+    let crate::ocpp::OcppFrame::Call {
+      message_id,
+      action,
+      payload,
+      ..
+    } = read_ocpp_frame(&mut server_read).await
+    else {
       panic!("expected retained occupancy");
     };
     assert_eq!(action, "StatusNotification");
@@ -2024,10 +2091,7 @@ async fn v2_x_deauthorization_keeps_connection_when_queue_full() {
     simulator
       .handle_call_result(&message_id, &json!({}))
       .unwrap();
-    simulator
-      .stop_transaction(1, None, false, true)
-      .expect("retry after queue drains");
-    assert_deauthorized_end(protocol, &simulator.queue[0].payload);
+    assert!(simulator.connectors[&1].transaction.is_none());
   }
 }
 
@@ -2120,6 +2184,7 @@ fn assert_deauthorized_transaction(simulator: &Engine) {
 fn assert_deauthorized_end(protocol: OcppVersion, payload: &Value) {
   assert_eq!(payload["eventType"], json!("Ended"));
   assert_eq!(payload["triggerReason"], json!("Deauthorized"));
+  assert_eq!(payload["transactionInfo"]["chargingState"], "EVConnected");
   assert_eq!(
     payload["transactionInfo"]["stoppedReason"],
     json!("DeAuthorized")

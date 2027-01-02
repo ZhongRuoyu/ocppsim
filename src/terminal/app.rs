@@ -862,10 +862,16 @@ impl TerminalApp {
       });
 
     let work = &self.runtime_state;
-    let deferred = match work.deferred_statuses {
-      0 => String::new(),
-      count => format!(" deferred={count}"),
-    };
+    let mut backlog = String::new();
+    for (label, count) in [
+      ("retained", work.retained_calls),
+      ("deferred", work.deferred_statuses),
+    ] {
+      if count > 0 {
+        write!(backlog, " {label}={count}")
+          .expect("formatting a string cannot fail");
+      }
+    }
     let pending = work.pending.as_ref().map_or_else(
       || "-".to_string(),
       |request| format!("{} ({})", request.action, request.message_id),
@@ -873,7 +879,7 @@ impl TerminalApp {
     self.push_log(
       LogLevel::Info,
       format!(
-        "CP {} protocol={} connected={} heartbeat={} queue={}{deferred} \
+        "CP {} protocol={} connected={} heartbeat={} queue={}{backlog} \
          pending={pending}{controller}",
         display_taskbar_value(snapshot.cp_id.as_deref().unwrap_or("")),
         snapshot.protocol.label(),
@@ -940,10 +946,11 @@ fn display_heartbeat(value: Option<u64>) -> String {
   value.map_or_else(|| "-".to_string(), |seconds| format!("{seconds}s"))
 }
 
-/// Includes unsent reservation releases retained across a disconnect.
+/// Includes transaction reports and releases waiting for reconnection.
 fn exit_requires_confirmation(state: &SimulatorRuntimeState) -> bool {
   state.active_transactions > 0
     || state.pending_reconnect
+    || state.retained_calls > 0
     || state.deferred_statuses > 0
     || (state.connected && (state.queue_depth > 0 || state.pending.is_some()))
 }

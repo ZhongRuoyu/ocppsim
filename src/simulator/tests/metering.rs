@@ -762,6 +762,15 @@ fn continuing_transaction_keeps_soc_through_pause_disconnect_and_failed_stop() {
     );
 
     simulator.connected = true;
+    if protocol != OcppVersion::V1_6 {
+      simulator.restore_retained_calls(0);
+      let update = simulator.remove_queued_call(0).unwrap();
+      assert_eq!(update.payload["offline"], true);
+      assert_eq!(
+        update.payload["transactionInfo"]["chargingState"],
+        "SuspendedEV"
+      );
+    }
     simulator.stop_transaction(1, None, false, true).unwrap();
     let stop = simulator.queue.pop_front().unwrap();
     simulator
